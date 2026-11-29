@@ -880,6 +880,45 @@ proc lowPolyCli*(args: seq[string]): int =
     except IOError: discard
     1
 
+proc countTrianglesCli*(args: seq[string]): int =
+  ## catwalk --count-triangles RESULT WORK FILE...: each model's triangles (a
+  ## quad is two, as the converter counts them), for the converter's list of
+  ## sources; in its own process so a big model doesn't stop the editor.
+  ## RESULT gets {"counts": {file: n}, "errors": {file: why}}.
+  if args.len < 3:
+    stderr.writeLine "usage: catwalk --count-triangles RESULT.json WORK FILE..."
+    return 2
+  let (resultFile, work) = (args[0], args[1])
+  var counts = newJObject()
+  var errors = newJObject()
+  for src in args[2 .. ^1]:
+    try:
+      if dirExists(work): removeDir(work)
+      createDir(work)
+      counts[src] = %readModel(src, work).triangleCount
+    except CatchableError as e:
+      errors[src] = %e.msg
+  try:
+    if dirExists(work): removeDir(work)
+  except OSError: discard
+  try:
+    writeFile(resultFile & ".part", $(%*{"counts": counts, "errors": errors}))
+    moveFile(resultFile & ".part", resultFile)
+    0
+  except CatchableError:
+    1
+
+proc readTriangleCounts*(resultFile: string, files: seq[string]): seq[(int, string)] =
+  ## countTrianglesCli's result for each of files: (triangles, "") or (0, why).
+  var j: JsonNode = nil
+  try: j = parseFile(resultFile)
+  except CatchableError: discard
+  for f in files:
+    if j != nil and j{"counts"}.hasKey(f): result.add (j["counts"][f].getInt, "")
+    else:
+      let why = if j != nil: j{"errors"}{f}.getStr else: ""
+      result.add (0, if why.len > 0: why else: "couldn't count them")
+
 proc lowPolyJob*(files: seq[(string, string)], keep: float, logPath, work: string,
                  onDone: proc(rs: seq[LowPolyResult])): Job =
   ## Reads each (source, output) pair's source, keeps about keep (0..1) of its

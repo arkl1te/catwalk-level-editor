@@ -8690,6 +8690,46 @@ proc lowPolyPairs(srcs: seq[string], output: string): seq[(string, string)] =
     used.incl name.toLowerAscii
     result.add (src, output / name)
 
+proc countStamp(path: string): string =
+  ## A file's size and modification time ("" when it can't be read).
+  try: $getFileSize(path) & ":" & $getLastModificationTime(path).toUnixFloat
+  except CatchableError: ""
+
+proc pollTriangleCounts*(a: App, srcs: seq[string]) =
+  ## Counts the triangles of the converter's source models in a catwalk
+  ## --count-triangles process (lowpoly.countTrianglesCli), one batch at a
+  ## time, so a big model doesn't stop the editor. Counted again when a file
+  ## changes. srcs empty: only collects a count that is running.
+  let resultFile = if a.proj != nil: a.proj.buildDir / "import" / "count.json" else: ""
+  if a.triangleCounting != nil:
+    if a.triangleCounting.peekExitCode == -1: return
+    a.triangleCounting.close()
+    a.triangleCounting = nil
+    let counts = readTriangleCounts(a.triangleCountResult, a.triangleCountFiles.mapIt(it[0]))
+    for i, (f, st) in a.triangleCountFiles:
+      a.triangleCounts[f] = TriangleCount(stamp: st, count: counts[i][0], error: counts[i][1])
+    a.triangleCountFiles.setLen 0
+    try: removeFile(a.triangleCountResult)
+    except CatchableError: discard
+  if a.proj == nil: return
+  var todo: seq[(string, string)]
+  for f in srcs:
+    if not fileExists(f) or not f.isModelFile: continue
+    let st = countStamp(f)
+    if f notin a.triangleCounts or a.triangleCounts[f].stamp != st: todo.add (f, st)
+  if todo.len == 0: return
+  try:
+    createDir(resultFile.parentDir)
+    if fileExists(resultFile): removeFile(resultFile)
+    var args = @["--count-triangles", resultFile, a.proj.buildDir / "import" / "count"]
+    for (f, _) in todo: args.add f
+    a.triangleCounting = startProcess(getAppFilename(), args = args,
+                                      options = when defined(windows): {poDaemon} else: {})
+    a.triangleCountResult = resultFile
+    a.triangleCountFiles = todo
+  except CatchableError as e:
+    for (f, st) in todo: a.triangleCounts[f] = TriangleCount(stamp: st, error: "couldn't count them: " & e.msg)
+
 proc drawLowPoly*(a: App) =
   ## Run > Add-Ons > High-to-Low Poly Converter (lowpoly.nim): models with
   ## fewer faces written as OBJs (one to a file, several into a folder), and
@@ -8700,12 +8740,17 @@ proc drawLowPoly*(a: App) =
   let ui = a.ui
   let firstStop = ui.tabStops.len
   let innerW = BoxW - Pad * 2
-  let srcs = parseFileList(a.lowPolyFile)
+  const (ListRowH, ListRows) = (22'f32, 8)
+  var srcs = parseFileList(a.lowPolyFile)
   let many = srcs.len > 1
   # A typed output was for one model (a file) or several (a folder).
   if a.lowPolyOutTyped and a.lowPolyOutMany != many: a.lowPolyOutTyped = false
   if not a.lowPolyOutTyped: a.lowPolyOut = lowPolyDefaultOut(srcs)
-  let boxH = 352 + (if a.lowPolyImport: a.creditsHeight(a.lowPolyCreditOn, a.lowPolyCredit, innerW) else: 0)
+  a.pollTriangleCounts(srcs)
+  # The list of sources under the field: at most ListRows rows, then it scrolls.
+  let listH = min(srcs.len, ListRows).float32 * ListRowH
+  let boxH = 352 + listH +
+             (if a.lowPolyImport: a.creditsHeight(a.lowPolyCreditOn, a.lowPolyCredit, innerW) else: 0)
   ui.sk.pushLayer(PopupsLayer)
   ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
   let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - boxH) / 2)), BoxW, boxH)
@@ -8722,7 +8767,56 @@ proc drawLowPoly*(a: App) =
     a.dialog = startDialog(dkOpenFiles, "lowpolysrc", "Models to convert",
                            if srcs.len > 0: srcs[0].parentDir else: a.cfg.importDir("models"),
                            @ModelFormats, "Models (OBJ, glTF, Collada, FBX)")
-  y += 40
+  y += 34
+  # Each source with its triangles (kept of all) and a cross that takes it out.
+  if srcs.len > 0:
+    let area = rect(x, y, innerW, listH)
+    let contentH = srcs.len.float32 * ListRowH
+    ui.scrollArea("lowpoly.list", area, a.lowPolyListScroll)
+    if ui.hover(area) and not ui.scrollConsumed: a.lowPolyListScroll += ui.wheelNotches * ListRowH * 2
+    a.lowPolyListScroll = clamp(a.lowPolyListScroll, 0, max(0'f32, contentH - area.h))
+    ui.pushClip(area)
+    let keep = clamp(a.lowPolyKeep / 100, 0, 1)
+    var remove = -1
+    for i, f in srcs:
+      let ry = area.y + i.float32 * ListRowH - a.lowPolyListScroll
+      if ry + ListRowH <= area.y or ry >= area.y + area.h: continue
+      # Room on the right for the cross and the scrollbar.
+      let row = rect(area.x, ry, area.w - 32, ListRowH)
+      var note = ""
+      var bad = true
+      if not fileExists(f): note = "(not found)"
+      elif not f.isModelFile: note = "(not a model Catwalk reads)"
+      elif f in a.triangleCounts and a.triangleCounts[f].stamp == countStamp(f):
+        let c = a.triangleCounts[f]
+        if c.error.len > 0: note = "(can't read it: " & c.error & ")"
+        elif c.count == 0: note = "(no faces)"
+        else:
+          let kept = max(1, int(round(c.count.float * keep)))
+          note = &"({min(kept, c.count)} of {c.count} triangles)"
+          bad = false
+      else:
+        note = "(counting triangles...)"
+        bad = false
+      let name = ui.ellipsize(f.extractFilename, row.w * 0.6)
+      let nameW = ui.textSize(name).x
+      ui.textIn(name, rect(row.x, ry, nameW + 2, ListRowH), colText)
+      let noteX = row.x + nameW + 8
+      ui.textIn(ui.ellipsize(note, row.x + row.w - noteX, FontSmall), rect(noteX, ry, row.x + row.w - noteX, ListRowH),
+                if bad: colError else: colTextDim, FontSmall)
+      ui.tip(rect(row.x, ry, row.w, ListRowH), f)
+      if ui.iconButton("lowpoly.remove." & $i, rect(area.x + area.w - 32, ry + 1, 20, 20), "close16",
+                       "Take " & f.extractFilename & " out of the source models", focusable = false):
+        remove = i
+    ui.popClip()
+    ui.scrollbar("lowpoly.list", area, a.lowPolyListScroll, contentH)
+    if remove >= 0:
+      srcs.delete remove
+      a.lowPolyFile = fileListText(srcs)
+      a.lowPolyError = ""
+      a.lowPolyAsk = false
+    y += listH
+  y += 6
   # How much stays.
   ui.text("Triangles kept", vec2(x, y), colTextDim, FontSmall)
   y += 18

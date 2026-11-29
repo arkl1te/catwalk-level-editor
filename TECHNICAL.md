@@ -213,7 +213,11 @@ job runs `catwalk --lowpoly KEEP RESULT.json WORK SRC DST [SRC DST ...]` so the 
 keeps drawing; the result file carries each model's counts or error (the process fails
 only when every model does). Several sources go into one folder as `<name>_low.obj`
 (`_low_2` for a repeated name). Import (optional) then goes through
-importModels with the dialog's credit.
+importModels with the dialog's credit. The dialog's list of sources gets each model's
+triangles (as triangleCount: a quad is two) from `catwalk --count-triangles RESULT.json
+WORK FILE...`, one batch at a time (panels.pollTriangleCounts), cached by path and
+recounted when a file's size or time changes; kept = round(total x Triangles kept), the
+target simplify aims at.
 
 Round shapes: findGrids splits the mesh into connected parts and tries each on the axes of
 its points' spread and its face normals' spread (the center moved to where the normals'

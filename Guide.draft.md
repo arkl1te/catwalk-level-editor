@@ -220,7 +220,9 @@ ships with the map. The credit stays with the model in the Entity Browser too.
 
 **Run > Add-Ons > High-to-Low Poly Converter...** makes models with fewer faces: pick
 the models, how many of their triangles to keep, and the OBJ to write (its textures are
-copied next to it); several models go into one folder, each as `<name>_low.obj`. Every corner it keeps is one of the model's own, so the textures stay
+copied next to it); several models go into one folder, each as `<name>_low.obj`. The
+models are listed under the field, each with the triangles it keeps of all it has, and a
+cross takes one out of the list. Every corner it keeps is one of the model's own, so the textures stay
 where they were; UV seams, open edges and material borders keep their shape, and pairs of
 triangles that lie flat become quads again. Round shapes (cylinders, pipes, tires,
 cones) lose whole sides and rings at a time, so they stay round with fewer sides. Some models can't go as low as asked without

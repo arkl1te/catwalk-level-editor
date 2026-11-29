@@ -10,6 +10,7 @@ import collada, levelobjects, project, jobs, camera, render, geometry, geomops, 
   presets, library, fieldchoices, lighting, files, scriptedit, particlesim, modelimport,
   importedmodels
 from music import setMusicVolume, setProjectAmbients
+from std/osproc import Process
 import ambients, credits
 
 const
@@ -340,6 +341,12 @@ type
     projBefore*, projAfter*: ProjSettings   ## ckProject.
     visBefore*, visAfter*: VisState         ## ckVisibility.
     merge*: string              ## Widget whose further changes amend this step (see editProject).
+
+  TriangleCount* = object
+    ## A source model's triangles for the High-to-Low Poly Converter's list.
+    stamp*: string              ## Its size and time when counted: a change counts it again.
+    count*: int
+    error*: string              ## Why it couldn't be read ("" = counted).
 
   LogLine* = object
     text*: string
@@ -769,6 +776,11 @@ type
     lowPolyCredit*: string
     lowPolyError*: string
     lowPolyAsk*: bool               ## lowPolyError is the "Convert again to replace" note (yellow).
+    lowPolyListScroll*: float32     ## Its list of source models.
+    triangleCounts*: Table[string, TriangleCount]  ## Source models' triangles, by path.
+    triangleCounting*: Process      ## The catwalk --count-triangles counting them, nil = none.
+    triangleCountFiles*: seq[(string, string)]     ## ...its (file, stamp) pairs...
+    triangleCountResult*: string    ## ...and the file it writes them to.
     splitOpen*: bool                ## Run > Add-Ons > Model Splitter is up.
     splitFile*: string              ## Its source models (panels.fileListText).
     splitOut*: string               ## The folder it writes the pieces into.

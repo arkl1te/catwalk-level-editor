@@ -9,7 +9,7 @@ import theme, ui, icons, dialogs, menutree, xwin, colorpick
 import project, camera, render, appstate, viewtools, panels, objtemplates, music, pie, mcp, mcptools,
        screenshot, crashlog, setupwin, frameprof
 from library import renderPreviewsCli
-from lowpoly import lowPolyCli
+from lowpoly import lowPolyCli, countTrianglesCli
 from splitmodel import splitCli
 from fieldchoices import SoundGroup
 
@@ -87,6 +87,7 @@ proc frame(a: App) =
           a.modelImportError = ""
         of "lowpolysrc":
           a.lowPolyFile = fileListText(res)
+          a.lowPolyListScroll = 0
           a.lowPolyError = ""
         of "lowpolyout":
           a.lowPolyOut = if dir.splitFile.ext.len == 0: dir & ".obj" else: dir
@@ -123,6 +124,8 @@ proc frame(a: App) =
     a.pendingModelImports.delete(0)
     a.importModels(files, credit = credit)
   a.syncCredits()
+  # Triangle counts still running after the converter closed: collect them.
+  if a.triangleCounting != nil and not a.lowPolyOpen: a.pollTriangleCounts(@[])
   if a.pendingSave[0].len > 0 and not a.busy:
     let (purpose, dir) = a.pendingSave
     a.pendingSave = ("", "")
@@ -309,6 +312,8 @@ proc main() =
     return
   if args.len > 0 and args[0] == "--lowpoly":   # The High-to-Low Poly Converter's work (lowpoly.nim).
     quit lowPolyCli(args[1 .. ^1])
+  if args.len > 0 and args[0] == "--count-triangles":   # The converter's triangle counts (lowpoly.nim).
+    quit countTrianglesCli(args[1 .. ^1])
   if args.len > 0 and args[0] == "--split":    # The Model Splitter's work (splitmodel.nim).
     quit splitCli(args[1 .. ^1])
   if args.len > 0 and args[0] == "--render-previews":   # The library build's helpers.

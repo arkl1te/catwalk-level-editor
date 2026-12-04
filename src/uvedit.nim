@@ -491,17 +491,73 @@ proc uvBeginDrag(a: App, kind: UvTool, l: UvLook, hit: UvHit) =
 proc uvTurnFaces(a: App, deg: float) =
   ## UvEditor's Rotate UV 90° buttons, about each face's middle.
   let app = a
+  let selected = a.selectedFaceSet
+  if selected.len > 1:
+    let pivot = a.geo.uvCenter(selected)
+    a.applyToFaces("Rotate texture", proc(fi: int) =
+      app.geo.transformUVs(fi, pivot, vec2(0, 0), vec2(1, 1), deg.float32))
+    return
   var squashed = 0
   a.applyToFaces("Rotate texture", proc(fi: int) =
     if not app.geo.turnUvs(fi, deg): inc squashed)
   if squashed > 0:
     a.say(&"{squashed} face(s) have their UVs squashed to a line: Face align or World align them first", true)
 
+proc editTileMapping(a: App, faces: HashSet[int], label: string, previous: TileMapping) =
+  let key = a.faceKey(faces)
+  let current = a.uvView.tile
+  var start = previous
+  a.faceEdit(label, key, proc(original: Geometry, merge: bool) =
+    if merge: start = a.undoStack[^1].tileBefore
+    let m = tileMatrix(start, current)
+    let delta = [current.shift[0] - start.shift[0], current.shift[1] - start.shift[1]]
+    for fi in key:
+      a.geo.faces[fi].mapUvs(original.faces[fi].uvs, m, start.shift, delta))
+  a.undoStack[^1].hasTileMapping = true
+  a.undoStack[^1].tileBefore = start
+  a.undoStack[^1].tileAfter = current
+
 proc drawUvEditor(a: App, x: float32, y: var float32, w: float32, faces: HashSet[int], first: int) =
   ## The UV view (one face selected), then its buttons, which work on every
   ## selected face, and the grid's subdivisions.
   let ui = a.ui
   var v = addr a.uvView
+  let previous = v.tile
+  var editLabel: string
+  for shift in [false, true]:
+    let label = if shift: "Tile offset" else: "Tile size"
+    let tip = if shift: "Live U/V offset in repeats. 0.25 moves a quarter tile; 1 repeats the pattern."
+              else: "Width and height of one texture repeat in world units"
+    let row = a.propName(label, x, y, w, tip)
+    let half = (row.w - 2) / 2
+    for i in 0 .. 1:
+      let field = rect(row.x + i.float32 * (half + 2), y, half, 26)
+      if shift:
+        if ui.numberField("uv.tile.shift." & $i, field, v.tile.shift[i], 0.125, -65536, 65536, 3, axis = i, live = true):
+          editLabel = ["Tile offset U", "Tile offset V"][i]
+      else:
+        if ui.numberField("uv.tile.size." & $i, field, v.tile.size[i], 1, 0.01, 65536, 2, axis = i, live = true):
+          editLabel = ["Tile width", "Tile height"][i]
+      ui.tip(field, tip)
+    y += 30
+  let angleField = a.propName("Tile angle", x, y, w, "Rotation of the repeating pattern in degrees")
+  if ui.numberField("uv.tile.angle", angleField, v.tile.angle, 15, -360, 360, 2, live = true):
+    editLabel = "Tile angle"
+  if editLabel.len > 0:
+    a.editTileMapping(faces, editLabel, previous)
+  y += 30
+  let apply = rect(x, y, w, 26)
+  if ui.textButton("face.tileSelection", apply, "Tile selection"):
+    let before = a.geo.clone
+    let root = if a.lastFace in a.selFaces and a.lastFace in faces: a.lastFace else: -1
+    a.geo.tileFaces(faces, root, vec2(v.tile.size[0].float32, v.tile.size[1].float32),
+                    vec2(v.tile.shift[0].float32, v.tile.shift[1].float32), v.tile.angle.float32)
+    a.geo.bump()
+    a.push geoCmd("Tile selection", before, a.geo)
+    v.fitted = false
+    v.originSet = false
+  ui.tip(apply, "Replace the selected UVs with a repeating grid that folds across shared edges")
+  y += 30
   let r = rect(x, y, w, v.height)
   let grip = rect(x, r.y + r.h, w, UvGripH)
   y += v.height + UvGripH + 4
@@ -790,15 +846,15 @@ proc drawUvEditor(a: App, x: float32, y: var float32, w: float32, faces: HashSet
   let rr = [rect(x, y, qw, 26), rect(x + qw + 4, y, qw, 26), rect(x + 2 * (qw + 4), y, qw, 26),
             rect(x + 3 * (qw + 4), y, qw, 26)]
   if ui.textButton("face.flipu", rr[0], "Flip U"):
-    a.applyToFaces("Flip texture", proc(fi: int) = app.geo.transformUVs(fi, vec2(0, 0), vec2(-1, 1), 0))
+    a.flipTextures(true)
   ui.tip(rr[0], "Mirror the texture along U")
   if ui.textButton("face.flipv", rr[1], "Flip V"):
-    a.applyToFaces("Flip texture", proc(fi: int) = app.geo.transformUVs(fi, vec2(0, 0), vec2(1, -1), 0))
+    a.flipTextures(false)
   ui.tip(rr[1], "Mirror the texture along V")
   if ui.textButton("face.turnleft", rr[2], "90° left"): a.uvTurnFaces(90)
-  ui.tip(rr[2], "Rotate the texture 90° counter-clockwise about the face's middle")
+  ui.tip(rr[2], "Rotate the texture 90° counter-clockwise about the selection center")
   if ui.textButton("face.turnright", rr[3], "90° right"): a.uvTurnFaces(-90)
-  ui.tip(rr[3], "Rotate the texture 90° clockwise about the face's middle")
+  ui.tip(rr[3], "Rotate the texture 90° clockwise about the selection center")
   y += 30
   # Grid X and Y (1–16 lines per repeat): the view's grid and what it snaps to.
   let gr = a.propName("Grid", x, y, w, "Grid lines per texture repeat along U and V, in the view " &

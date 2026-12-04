@@ -8,6 +8,7 @@ from pixie/fileformats/svg import parseSvg, newImage
 import theme, ui, icons, dialogs, menutree, xwin, colorpick
 import project, camera, render, appstate, viewtools, panels, objtemplates, music, pie, mcp, mcptools,
        screenshot, crashlog, setupwin, frameprof
+from geomops import TileMapping
 from library import renderPreviewsCli
 from lowpoly import lowPolyCli
 from splitmodel import splitCli
@@ -316,6 +317,8 @@ proc main() =
     return
   moveOldDataDir()   # Before the session log opens in the logs folder.
   initLog(AppVersion, args)
+  let previewFx = "--preview-fx" in args
+  args.keepItIf(it != "--preview-fx")
   let forceMcp = "--mcp-server" in args
   args.keepItIf(it != "--mcp-server")
   let a = App(cfg: loadConfig(), mcpForced: forceMcp, gridIndex: GridKeyBase + 3, snap: true, multiSnap: true, showGrid: true,
@@ -329,7 +332,7 @@ proc main() =
               spinAxis: 1, spinAngle: 90, spinSegments: 4,
               treeAnchor: -1,
               extrudeHover: -1, browserPress: (-1, vec2(0, 0)), scaleBySize: true, rotAxis: 1, newSky: Skies[0],
-              uvView: UvView(face: -1, height: DefaultUvViewH, grid: [1, 1]))
+              uvView: UvView(face: -1, height: DefaultUvViewH, grid: [1, 1], tile: TileMapping(size: [64.0, 64.0])))
   for c in Categories: a.browserOpen.incl c.generic
   a.loadLayout()
   a.loadPresets()
@@ -379,6 +382,9 @@ proc main() =
   # First run (or no AE folder chosen yet): ask where Oni is.
   if a.cfg.aeDir.len == 0: a.openSetup(newImage(parseSvg(IconSvg, 128, 128)))
   if args.len > 0: a.openProjectDir(args[0].absolutePath)
+  if previewFx:
+    a.previewParts.incl ppParticles
+    if not a.realtime: a.toggleRealtime()
   a.applyMcp()
 
   a.window.onFrame = proc() =

@@ -3,7 +3,7 @@
 ## A "brush" is a piece whose faces bound a closed convex solid; any piece can be
 ## moved, clipped and vertex-edited, but CSG needs brushes.
 
-import std/[math, tables, sets, algorithm, sequtils, strutils]
+import std/[math, tables, sets, algorithm, sequtils, strutils, heapqueue]
 import vmath
 import geometry, camera
 
@@ -24,6 +24,10 @@ type
     rot*: float               ## Degrees, in (-90, 90] when derived.
     shear: float
     offset: array[2, float]   ## Exact offset.
+
+  TileMapping* = object
+    size*, shift*: array[2, float]
+    angle*: float
 
   FaceAttr* = object
     texture*: string
@@ -108,13 +112,16 @@ proc projectUVs*(g: Geometry, fi: int, density: float32, offset = vec2(0, 0),
                  scale = vec2(1, 1), rotation = 0'f32) =
   g.projectFaceUVs(g.faces[fi], density, offset, scale, rotation)
 
-proc transformUVs*(g: Geometry, fi: int, offset = vec2(0, 0), scale = vec2(1, 1), rotation = 0'f32) =
-  ## Edits the UVs a face already has: scale and rotate about their center, then shift.
+proc uvCenter*(g: Geometry, faces: HashSet[int]): Vec2 =
+  var count = 0
+  for fi in faces:
+    for uv in g.faces[fi].uvs:
+      result += uv
+      inc count
+  if count > 0: result /= count.float32
+
+proc transformUVs*(g: Geometry, fi: int, c, offset, scale: Vec2, rotation: float32) =
   var f = addr g.faces[fi]
-  if f.uvs.len == 0: return
-  var c = vec2(0, 0)
-  for uv in f.uvs: c += uv
-  c /= f.uvs.len.float32
   let r = rotation.float64.degToRad
   let (cs, sn) = (cos(r).float32, sin(r).float32)
   for uv in f.uvs.mitems:
@@ -409,6 +416,13 @@ proc mapUvs*(f: var Face, start: seq[Vec2], t: array[4, float], pivot: array[2, 
 proc rotationM*(deg: float): array[4, float] =
   let r = deg.degToRad
   [cos(r), -sin(r), sin(r), cos(r)]
+
+proc tileMatrix*(old, next: TileMapping): array[4, float] =
+  ## Undo the old tile dimensions in UV space, turn in world units, then
+  ## apply the new dimensions. This also handles non-square repeats.
+  let r = rotationM(old.angle - next.angle)
+  [r[0] * old.size[0] / next.size[0], r[1] * old.size[1] / next.size[0],
+   r[2] * old.size[0] / next.size[1], r[3] * old.size[1] / next.size[1]]
 
 proc turnUvs*(g: Geometry, fi: int, deg: float): bool =
   ## Turns the texture on face fi by deg (counter-clockwise from the face's
@@ -2084,6 +2098,84 @@ proc wrapAcross*(g: Geometry, m: UVMap, sf, tf: Face, p, q, dir: Vec3): (UVMap, 
 proc pieceUVMaps*(g: Geometry, faces: seq[int]): seq[UVMap] =
   for fi in faces: result.add g.uvMapOf(g.faces[fi])
 
+proc polyArea(g: Geometry, f: Face): float32 =
+  if f.verts.len < 3: return 0
+  let a = g.points[f.verts[0]]
+  var c = vec3(0, 0, 0)
+  for k in 1 ..< f.verts.len - 1:
+    c += (g.points[f.verts[k]] - a).cross(g.points[f.verts[k + 1]] - a)
+  c.length * 0.5
+
+proc tileFaces*(g: Geometry, selected: HashSet[int], first: int, size, offset: Vec2, angle: float32) =
+  ## Lay one metric UV grid over connected faces. Cross coplanar edges first so a
+  ## necessary seam on a closed solid falls at a fold, not across a split quad.
+  if selected.len == 0 or min(size.x, size.y) <= 0: return
+  type Edge = tuple[a, b: int]
+  var pointIds: Table[array[3, float32], int]
+  var borders: Table[Edge, seq[int]]
+  var edges: Table[int, seq[Edge]]
+  var planes: Table[int, Plane]
+  let ordered = selected.toSeq.sorted()
+  for fi in ordered:
+    let f = g.faces[fi]
+    if f.verts.len < 3: continue
+    planes[fi] = g.facePlane(f)
+    var ids: seq[int]
+    for v in f.verts:
+      let p = g.points[v]
+      ids.add pointIds.mgetOrPut([p.x, p.y, p.z], pointIds.len)
+    for i, a in ids:
+      let b = ids[(i + 1) mod ids.len]
+      if a == b: continue
+      let edge: Edge = (min(a, b), max(a, b))
+      edges.mgetOrPut(fi, @[]).add edge
+      borders.mgetOrPut(edge, @[]).add fi
+  var mapped: Table[int, UVMap]
+  let radians = angle.degToRad
+  let (cs, sn) = (cos(radians), sin(radians))
+  if planes.len == 0: return
+  var main = first
+  if main notin planes:
+    main = -1
+    var bestArea = -1'f32
+    for fi in ordered:
+      if fi notin planes: continue
+      let area = g.polyArea(g.faces[fi])
+      if area > bestArea:
+        bestArea = area
+        main = fi
+  for root in @[main] & ordered:
+    if root notin planes or root in mapped: continue
+    let plane = planes[root]
+    let (u, v) = parallelAxes(plane.n)
+    let seed = UVMap(ok: true, n: plane.n, p0: plane.n * plane.d,
+                     e1: u * cs + v * sn, e2: v * cs - u * sn, uv0: offset,
+                     d1: vec2(1 / size.x, 0), d2: vec2(0, 1 / size.y))
+    var queue: HeapQueue[tuple[folds, hops, face, parent: int]]
+    if root == main:
+      # Split edges and T-junctions need not appear in the edge graph. Every
+      # parallel panel samples the same grid, even across a break in topology.
+      for fi in ordered:
+        if fi in planes and abs(planes[fi].n.dot(plane.n)) >= 0.99999:
+          queue.push((0, 0, fi, -1))
+    else:
+      queue.push((0, 0, root, -1))
+    while queue.len > 0:
+      let (folds, hops, fi, parent) = queue.pop()
+      if fi in mapped: continue
+      let m = if parent < 0: seed else: wrapUVMap(mapped[parent], planes[parent], planes[fi])
+      mapped[fi] = m
+      var f = addr g.faces[fi]
+      f.uvs.setLen(f.verts.len)
+      for i, vtx in f.verts: f.uvs[i] = m.mapUV(g.points[vtx])
+      for edge in edges.getOrDefault(fi):
+        let neighbors = borders[edge]
+        if neighbors.len != 2: continue  # Non-manifold edges have no unique continuation.
+        let other = if neighbors[0] == fi: neighbors[1] else: neighbors[0]
+        if other notin mapped:
+          let fold = int(abs(planes[fi].n.dot(planes[other].n)) < 0.99999)
+          queue.push((folds + fold, hops + 1, other, fi))
+
 proc bestMap(maps: seq[UVMap], n: Vec3): int =
   ## The original face whose normal is closest to n.
   result = -1
@@ -2144,14 +2236,6 @@ proc addHull*(g: Geometry, points: seq[Vec3], attr: FaceAttr,
   if not g.replacePiece(result, planes, maps, densityOf, attr):
     g.pieces.setLen result
     return -1
-
-proc polyArea(g: Geometry, f: Face): float32 =
-  if f.verts.len < 3: return 0
-  let a = g.points[f.verts[0]]
-  var c = vec3(0, 0, 0)
-  for k in 1 ..< f.verts.len - 1:
-    c += (g.points[f.verts[k]] - a).cross(g.points[f.verts[k + 1]] - a)
-  c.length * 0.5
 
 proc hullLike*(g: Geometry, points: seq[Vec3], src: seq[int], densityOf: proc(tex: string): float32,
                remove = initHashSet[int32](), group = 0'i32): int32 =

@@ -26,11 +26,21 @@ import vmath
 import jobs, geometry, geomops, objtemplates, levelobjects, pictures, skyconvert, skyfit, skygrade, tga
 export skygrade
 import fieldtypes, ambients, textmatch, credits
+from bslparse import lexBsl, TokKind
 export RecordingPrefix, splitRecording
 from mcp import DefaultMcpPort
 when defined(windows): import std/winlean
 
 type
+  EnvParticle* = object
+    cls*, tag*: string
+    pos*: Vec3
+    axes*: array[3, Vec3]
+    decalScale*: Vec2
+    flags*: int
+
+  PreviewEvent* = enum peCreate, peStart, pePulse, peExplode, peBackground
+
   Config* = object
     aeDir*: string            ## Oni AE install (has Tools/OniSplit.exe and GameDataFolder)
     projectsDir*: string
@@ -594,7 +604,7 @@ proc projectInfo*(dir: string): tuple[title: string, level: int, scratch: bool] 
   except CatchableError:
     result = (dir.lastPathPart, 0, false)
 
-proc gameTextures(gameData: string, first: int): Table[string, (string, int)] =
+proc gameTextures*(gameData: string, first: int): Table[string, (string, int)] =
   ## Every texture the game has, by upper-case name: (its name, its level).
   ## Level 0 and then the project's own level win, as in the game.
   var levels = @[0, first]
@@ -1784,6 +1794,88 @@ proc mainBody(s: string): (int, int) =
     else: discard
     inc i
   (open + 1, s.len)
+
+proc readEnvParticles*(p: Project): seq[EnvParticle] =
+  ## ENVP records attached to the ONLV include the world transforms of furniture effects.
+  var d: string
+  for path in walkFiles(p.oniDir / "ONLV*.oni"):
+    try: d = readFile(path)
+    except IOError: return
+    break
+  proc u32(o: int): int =
+    if o < 0 or o + 4 > d.len: return 0
+    int(d[o].byte) or int(d[o + 1].byte) shl 8 or int(d[o + 2].byte) shl 16 or int(d[o + 3].byte) shl 24
+  proc f32(o: int): float32 = cast[float32](uint32(u32(o)))
+  proc cstr(o, n: int): string =
+    for i in o ..< min(o + n, d.len):
+      if d[i] == '\0': break
+      result.add d[i]
+  proc vector(o: int): Vec3 = vec3(f32(o), f32(o + 4), f32(o + 8))
+  if d.len < 0x40: return
+  let dataAt = u32(0x20)
+  for i in 0 ..< min(u32(0x14), (d.len - 0x40) div 20):
+    let o = 0x40 + 20 * i
+    if d[o ..< o + 4] != "PVNE": continue
+    let size = u32(o + 12)
+    let s = dataAt + u32(o + 4) - 8
+    if size < 32 or s < 0 or s + size > d.len: continue
+    let count = int(d[s + 30].byte) or int(d[s + 31].byte) shl 8
+    for k in 0 ..< min(count, (size - 32) div 208):
+      let r = s + 32 + k * 208
+      result.add EnvParticle(cls: cstr(r, 64), tag: cstr(r + 64, 48),
+        pos: vector(r + 148), axes: [vector(r + 112), vector(r + 124), vector(r + 136)],
+        decalScale: vec2(f32(r + 160), f32(r + 164)),
+        flags: int(d[r + 168].byte) or int(d[r + 169].byte) shl 8)
+
+proc placedParticleEvents*(p: Project): Table[string, set[PreviewEvent]] =
+  ## In a stock level preview there is no player to enter a room trigger. Collect
+  ## the activating commands once, without executing the campaign or changing its files.
+  if not p.preview and (p.scratch or p.levelNumber notin OriginalLevels): return
+  for path in walkFiles(p.dir / "IGMD" / p.envName / "*.bsl"):
+    var script: string
+    try: script = readFile(path)
+    except IOError: continue
+    for line in script.splitLines:
+      let toks = lexBsl(@[line])
+      for i, t in toks:
+        if t.kind != tkIdent or t.text != "particle": continue
+        var words: seq[string]
+        for j in i + 1 ..< toks.len:
+          let tok = toks[j]
+          if tok.kind in {tkIdent, tkString, tkNumber}: words.add tok.text.strip(chars = {'"'})
+          elif tok.kind != tkPunct or tok.text notin ["(", ","]: break
+        if not (words.len == 2 or (words.len == 3 and words[1] == "do")): continue
+        let event = case words[^1]
+          of "create": peCreate
+          of "start": peStart
+          of "pulse": pePulse
+          of "explode": peExplode
+          of "bgfx_start": peBackground
+          else: continue
+        result.mgetOrPut(words[0], {}).incl event
+
+proc startupParticleTags*(p: Project): HashSet[string] =
+  ## Immediate particle events in main's straight-line startup sequence.
+  ## Leave timed or conditional effects to the particle panel's Play control.
+  for file in walkFiles(p.dir / "IGMD" / p.envName / "*.bsl"):
+    var script: string
+    try: script = readFile(file)
+    except IOError: continue
+    let (a, b) = mainBody(script)
+    if a < 0: continue
+    for line in script[a ..< b].splitLines:
+      for statement in line.split('#', 1)[0].split(';'):
+        let words = statement.strip.splitWhitespace
+        if words.len == 0: continue
+        if words[0] in ["if", "while", "sleep", "return", "iterate"] or '{' in statement: return
+        if words[0] != "particle": continue
+        if words.len == 3 or (words.len == 4 and words[2] == "do"):
+          let tag = words[1].strip(chars = {'"'})
+          case words[^1]
+          of "start": result.incl tag
+          of "stop", "kill": result.excl tag
+          else: discard
+    return
 
 proc fogText(v: float32): string =
   result = formatFloat(v.float, ffDecimal, 4)

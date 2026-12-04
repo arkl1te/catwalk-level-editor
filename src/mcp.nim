@@ -58,6 +58,8 @@ proc mcpTools*(): JsonNode =
     tool("list_projects", "Projects in the projects folder, and the game levels that can be imported."),
     tool("open_project", "Opens a project (folder name or path). Refused with unsaved changes.",
       %*{"path": {"type": "string"}}, @["path"]),
+    tool("preview_level", "Opens a read-only game level preview (a job: watch status).",
+      %*{"level": {"type": "integer"}}, @["level"]),
     tool("import_level", "Imports a game level as a new project (a job: watch status).",
       %*{"level": {"type": "integer"}, "name": {"type": "string"}}, @["level", "name"]),
     tool("new_level", "Creates an empty level project (a job: watch status).",

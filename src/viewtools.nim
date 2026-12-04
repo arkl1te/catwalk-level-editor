@@ -1310,8 +1310,23 @@ proc buildOverlays*(a: App) =
   if fresh or stamp != objLookStamp:
     objLooks.clear()
     objLookStamp = stamp
+  var partNth: Table[int, int]
   for o in a.objects:
     if not a.visible(o): continue
+    if o.tag == "PART" and a.particleSim != nil:
+      partNth.mgetOrPut(o.id, -1).inc
+      let source = (o.id, partNth[o.id])
+      if source in a.particleSim.visibleSources:
+        if a.entityGizmo(o):
+          let k = o.corners
+          if o.selected:
+            let color = sel(rgba(255, 140, 50))
+            r.overlayLines.wireBox(k, color)
+            r.overlayLines.line(o.pos, a.particleSim.visibleSources[source], color)
+          else:
+            r.lines.wireBox(k, rgba(255, 110, 255))
+            r.tris.solidBox(k, rgba(255, 110, 255, 65))
+        continue
     let ol = a.objLook(o)
     let l = ol.look
     let k = o.lookCorners(ol)
@@ -1879,6 +1894,24 @@ proc drawNotes(a: App, vi: int) =
     for j, l in lines:
       ui.text(l, vec2(r.x + 6, r.y + 3 + lh * j.float32), pm(255, 236, 170, al), FontSmall)
 
+proc drawSoundAreas(a: App, vi: int) =
+  let ui = a.ui
+  let body = a.views[vi].viewBody
+  for o in a.objects:
+    if o.tag != "SNDG" or not a.visible(o) or not a.entityGizmo(o): continue
+    let (box, lo, hi) = o.extentBox
+    let center = if box: (lo + hi) / 2 else: o.pos
+    let (ok, p) = a.toScreen(vi, center)
+    if not ok or not p.inside(body): continue
+    let cam = a.views[vi].cam
+    if cam.kind == vk3D and not o.selected and
+       ((center - cam.pos).length > a.notesRange or a.hiddenFrom(center, cam.pos, o.objectCode)): continue
+    let badge = rect(floor(p.x - 12), floor(p.y - 28), 24, 24)
+    ui.roundedRect(badge, colPanel, 4)
+    ui.roundedBorder(badge, if o.selected: colAccent else: colBorder, 4)
+    ui.icon("music20", badge.xy + badge.wh / 2, colWhite)
+    ui.tip(badge, "Sound area: " & o.node.xpath("OSD/Class").str)
+
 proc drawViewOverlays*(a: App) =
   ## View headers, handles, labels and the lasso (drawn by the UI layer).
   let ui = a.ui
@@ -2121,6 +2154,7 @@ proc drawViewOverlays*(a: App) =
         if n > 300: break
     else:
       a.drawNotes(i)
+    if a.soundEffectsOn: a.drawSoundAreas(i)
     ui.popClip()
   if a.drag.kind in {dkBox, dkSelRect}:
     let v = a.views[a.drag.view]
@@ -2142,7 +2176,7 @@ proc particlePanelRect*(a: App): Rect =
     if view < 0 or a.views[i].cam.kind == vk3D and a.views[view].cam.kind != vk3D: view = i
   if view < 0: return
   let b = a.views[view].viewBody
-  let (w, h) = (3 * 36 + 2 * 4 + 12 + 12'f32, 38 + 12'f32)
+  let (w, h) = (140'f32, 50'f32)
   if b.w < w + 24 or b.h < h + 24: return
   rect(b.x + b.w - w - 12, b.y + b.h - h - 12, w, h)
 
@@ -2196,6 +2230,14 @@ proc dragDelta(a: App, mouse: Vec2, shift: bool): Vec3 =
       n = if n.length > 1e-3: n.normalize else: vec3(0, 0, 1)
       let (ok, p) = r.planeHit(d.startWorld, n)
       if ok: result = vec3(0, p.y - d.startWorld.y, 0)
+    elif d.kind == dkMove and d.objs.len > 0 and d.objs.allIt(it.tag in LightTags) and
+        d.startPoints.len == 0:
+      # Dragging the body of a light follows the cursor at the depth where it
+      # was picked. Axis and plane handles still constrain the move explicitly.
+      let n = cam.forward
+      let (hit, p) = r.planeHit(d.startWorld, n)
+      let (started, q) = a.viewRay(d.view, d.startMouse).planeHit(d.startWorld, n)
+      if hit and started: result = p - q
     else:
       let (ok, p) = r.planeHit(d.startWorld, vec3(0, 1, 0))
       if ok: result = vec3(p.x - d.startWorld.x, 0, p.z - d.startWorld.z)
@@ -2348,7 +2390,8 @@ proc startGeometryDrag(a: App, kind: DragKind, vi: int, mouse: Vec2, world: Vec3
     a.drag.objs.add o
     a.drag.startPose.add (o.pos, o.rot)
   a.drag.objBefore = snapshotObjects(a.drag.objs)
-  if a.geo != nil:
+  if a.geo != nil and (points.len > 0 or a.drag.objs.len == 0 or
+      not a.drag.objs.allIt(it.tag in LightTags)):
     a.drag.geoBefore = a.geo.clone
     for v in points: a.drag.startPoints[v] = a.geo.points[v]
     if kind in {dkMove, dkRotate, dkScale}:
@@ -2376,8 +2419,9 @@ proc beginObjScale(a: App, vi: int, mouse: Vec2, handle: string) =
 
 proc beginMove(a: App, vi: int, mouse: Vec2, world: Vec3) =
   var points: HashSet[int32]
-  let geoBefore = if a.geo != nil: a.geo.clone else: nil
+  var geoBefore: Geometry
   if a.geo != nil and (a.selPieces.len > 0 or a.selFaces.len > 0):
+    geoBefore = a.geo.clone
     let faces = a.selectedFaceSet
     a.geo.detachPoints(faces)
     points = a.geo.pointsOf(faces)
@@ -2464,9 +2508,9 @@ proc finishDrag(a: App, label: string) =
         a.undoStack[^1].hasGroups = true
         a.undoStack[^1].grpAfter = move.grpAfter
       a.undoStack[^1].label = "Duplicate"
-  elif d.geoBefore != nil and a.geo != nil:
+  else:
     # Nothing moved: drop the point detaching done at the start.
-    a.restoreGeometry(d.geoBefore)
+    if d.geoBefore != nil and a.geo != nil: a.restoreGeometry(d.geoBefore)
     if d.dup: a.undo()
   a.drag = Drag(kind: dkNone, face: -1, piece: -1)
 
@@ -4823,7 +4867,8 @@ proc moveTextures(a: App, d: Vec2, rot: float32) =
   let faces = a.selectedFaceSet
   if faces.len == 0 or a.geo == nil: return
   let before = a.geo.clone
-  for fi in faces: a.geo.transformUVs(fi, d, vec2(1, 1), rot)
+  let pivot = a.geo.uvCenter(faces)
+  for fi in faces: a.geo.transformUVs(fi, pivot, d, vec2(1, 1), rot)
   a.geo.bump()
   a.push geoCmd("Move texture", before, a.geo)
 
@@ -4831,7 +4876,8 @@ proc flipTextures*(a: App, u: bool) =
   let faces = a.selectedFaceSet
   if faces.len == 0 or a.geo == nil: return
   let before = a.geo.clone
-  for fi in faces: a.geo.transformUVs(fi, vec2(0, 0), (if u: vec2(-1, 1) else: vec2(1, -1)), 0)
+  let pivot = a.geo.uvCenter(faces)
+  for fi in faces: a.geo.transformUVs(fi, pivot, vec2(0, 0), (if u: vec2(-1, 1) else: vec2(1, -1)), 0)
   a.geo.bump()
   a.push geoCmd("Flip texture", before, a.geo)
 

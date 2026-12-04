@@ -742,6 +742,11 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
            "", hasProj and (a.realtime or a.realtimeWaits.len == 0), a.realtime,
            action = proc() = a.switchRealtime()),
       item("Gizmos", "", hasProj, a.showGizmos, action = proc() = a.showGizmos = not a.showGizmos),
+      item("Sound effect", "", hasProj, a.soundEffectsOn, action = proc() =
+        if a.realtime: a.togglePreviewPart(ppSounds)
+        else:
+          a.previewParts.incl ppSounds
+          a.switchRealtime()),
       sep(),
       item("Editor-only", "", true, a.showEditorOnly, action = proc() = a.switchEditorOnly()),
       item("Marker faces", "", true, a.opts.markers, action = proc() =
@@ -835,6 +840,8 @@ proc realtimeTree(a: App): MenuNode =
   proc partItem(menu: MenuNode, p: PreviewPart) =
     menu.check($p, checked = p in a.previewParts, action = proc() = a.togglePreviewPart(p))
   for p in PreviewPart: partItem(result, p)
+  result.check("Preview dormant emitters", checked = a.previewDormant, action = proc() =
+    a.previewDormant = not a.previewDormant)
   result.sep()
   result.item("Enable all", enabled = a.previewParts != {PreviewPart.low .. PreviewPart.high},
               action = proc() = a.previewParts = {PreviewPart.low .. PreviewPart.high})
@@ -2241,7 +2248,7 @@ proc updateRealtime*(a: App) =
       if a.proj.music.len > 0: a.previewMusic() else: stopMusic()
   setPreviewGains(a.previewMusicVolume, a.previewSoundVolume)
   let on = a.realtime and a.proj != nil
-  let sounds = on and ppSounds in a.previewParts
+  let sounds = a.proj != nil and a.soundEffectsOn
   let music = if on and ppMusic in a.previewParts: a.proj.music else: ""
   if a.sceneKey.len > 0 and (not on or (not sounds and a.sceneKey == "playing")):
     stopSoundScene()
@@ -2264,7 +2271,7 @@ proc updateRealtime*(a: App) =
   try: a.updateSoundScene()
   except CatchableError as e:
     a.say(e.msg, true)
-    a.realtime = false
+    a.previewParts.excl ppSounds
     stopSoundScene()
     a.sceneKey = ""
 
@@ -2305,7 +2312,7 @@ proc updateParticles*(a: App) =
     a.particleEditKey = ""
     a.particleEditStamp = (-1, -1, -1)
     a.particleClock = now
-    let dir = levelTextureDir(a.proj.oniDir)
+    let dir = levelTextureDir(a.proj)
     if fileExists(dir / "done"): a.particleSim.levelTextures = dir
   let stamp = (a.pushCount, a.undoStack.len, a.redoStack.len)
   if stamp != a.particleEditStamp:
@@ -2338,21 +2345,22 @@ proc updateParticles*(a: App) =
     if id notin a.particleSim.played and not a.particleSim.alive(id): a.particlePlaying.excl id
   let cam = a.camera3D
   let camPos = if cam != nil: cam.pos else: vec3(0, 0, 0)
-  a.rend.sprites = a.particleSim.sprites(camPos)
+  a.rend.sprites = a.particleSim.sprites(camPos, if cam != nil: cam[].forward else: vec3(0, 0, 0))
   a.rend.particleTris = a.particleSim.triangles(camPos)
   # Decal textures are the level's own: extracted from the project, once.
   let sim = a.particleSim
-  if sim.missingTextures.len > 0 and not a.busy and a.particleLevelJob != a.proj.oniDir:
-    a.particleLevelJob = a.proj.oniDir
+  if sim.missingTextures.len > 0 and not a.busy:
     var names: seq[string]
     for n in sim.missingTextures:
-      if fileExists(a.proj.oniDir / "TXMP" & n & ".oni"): names.add n
+      if n in a.particleTextureAttempts: continue
+      a.particleTextureAttempts.incl n
+      if a.previewDormant or fileExists(a.proj.oniDir / "TXMP" & n & ".oni"): names.add n
     if names.len > 0:
-      let oniDir = a.proj.oniDir
+      let project = a.proj
       try:
-        a.startJob(levelTextureJob(a.cfg, oniDir, names, particleDir() / "level.log"), proc() =
-          if a.particleSim != nil:
-            a.particleSim.levelTextures = levelTextureDir(oniDir)
+        a.startJob(levelTextureJob(a.cfg, project, names, particleDir() / "level.log"), proc() =
+          if a.particleSim != nil and a.proj == project:
+            a.particleSim.levelTextures = levelTextureDir(project)
             a.particleSim.forgetMissingTextures())
       except CatchableError as e: a.say(e.msg, true)
 
@@ -4804,6 +4812,8 @@ proc drawEntityBrowser(a: App, br: Rect) =
         let col = LevelObject(tag: p.tag).look.col
         let typeCol = rgbx(col[0], col[1], col[2], 255)
         ui.rect(cell, if hov: colHover else: colPanelRaised)
+        let sounds = if p.tag == "PART": a.particleSounds(p.presetClass) else: @[]
+        let showNote = p.tag == "SNDG"
         if tiles:
           let img = rect(cell.x + (cw - tile) / 2, cell.y, tile, tile)
           let key = a.previewKey(p)
@@ -4816,10 +4826,15 @@ proc drawEntityBrowser(a: App, br: Rect) =
             # No model: the type's color, as the views draw the object.
             let b = tile * 0.3
             ui.rect(rect(img.x + (tile - b) / 2, img.y + (tile - b) / 2, b, b), typeCol)
+          if showNote:
+            let badge = rect(img.x + img.w - 21, img.y + 2, 19, 19)
+            ui.roundedRect(badge, colPanel, 3)
+            ui.icon("music16", badge.xy + badge.wh / 2, colAccent)
           ui.textIn(ui.ellipsize(p.label, cell.w - 6, FontSmall), rect(cell.x + 3, cell.y + tile, cell.w - 6, LabelH),
                     colText, FontSmall, h = CenterAlign)
         else:
-          ui.rect(rect(cell.x + 6, cell.y + 7, 10, 10), typeCol)
+          if showNote: ui.icon("music16", vec2(cell.x + 11, cell.y + cell.h / 2), colAccent)
+          else: ui.rect(rect(cell.x + 6, cell.y + 7, 10, 10), typeCol)
           ui.textIn(ui.ellipsize(p.label, cell.w - 26, FontSmall), rect(cell.x + 22, cell.y, cell.w - 22, cell.h),
                     colText, FontSmall)
         var tip = p.label
@@ -4827,6 +4842,7 @@ proc drawEntityBrowser(a: App, br: Rect) =
         if not p.generic: tip.add " (" & typeName(p.tag) & ")"
         if p.imported.len > 0: tip.add ". Right click to remove it from the browser"
         elif p.prefab.len > 0: tip.add ", with its geometry"
+        if sounds.len > 0: tip.add "\nReferenced sound: " & sounds.join(", ")
         ui.tip(cell, tip)
       if hov and ui.pressed() and a.proj != nil:
         ui.consumeClick()
@@ -5828,23 +5844,26 @@ proc faceKey(a: App, faces: HashSet[int]): seq[int] =
   result = faces.toSeq
   result.sort
 
-proc faceEdit(a: App, label: string, fn: proc(fi: int)) =
+proc faceEdit(a: App, label: string, key: seq[int], change: proc(original: Geometry, merge: bool)) =
   ## A live edit from a Face tab field. Repeats of the same edit on the same
   ## faces (wheel steps, typing) merge into one undo step.
-  let faces = a.selectedFaceSet
-  if faces.len == 0 or a.geo == nil: return
-  let key = a.faceKey(faces)
+  if key.len == 0 or a.geo == nil: return
   let u = a.faceUndo
   let merge = u.label == label and u.geo == a.geo and u.version == a.geo.version and
               u.faces == key and u.depth == a.undoStack.len and a.undoStack.len > 0 and
               a.cleanAt != a.undoStack.len and a.redoStack.len == 0 and
               a.undoStack[^1].geoBefore != nil
   let before = if merge: nil else: a.geo.clone
-  for fi in key: fn(fi)
+  change((if merge: a.undoStack[^1].geoBefore else: before), merge)
   a.geo.bump()
   if merge: a.amendLast()
   else: a.push geoCmd(label, before, a.geo)
   a.faceUndo = (label, a.geo, a.geo.version, a.undoStack.len, key)
+
+proc faceEdit(a: App, label: string, fn: proc(fi: int)) =
+  let key = a.faceKey(a.selectedFaceSet)
+  a.faceEdit(label, key, proc(original: Geometry, merge: bool) =
+    for fi in key: fn(fi))
 
 include uvedit
 
@@ -5971,15 +5990,16 @@ proc drawFaceProps(a: App, x, y0, w: float32): float32 =
         let app = a
         let (val, idx) = (v, i)
         a.faceEdit(names[i], proc(fi: int) =
-          let old = app.texFrames.getOrDefault(fi)
+          let old = shown
           if not old.ok: return
           var t = old
           case idx
           of 0, 1: t.shift[idx] = val
           of 2, 3: t.scale[idx - 2] = val
           else: t.rot = val
-          app.texFrames[fi] = app.geo.setTexFrame(fi, old, t))
-        a.texFramesFor.version = a.geo.version
+          let updated = app.geo.setTexFrame(fi, old, t)
+          if key.len == 1: app.texFrames[fi] = updated)
+        if key.len == 1: a.texFramesFor.version = a.geo.version
     if i mod 2 == 1 or i == 4: y += 30
   # Script id and shade.
   let sr = a.propName("Script id", x, y, w, "For env_show and friends; 0 = none")
@@ -6470,7 +6490,12 @@ proc drawTextureBrowser(a: App, br: Rect) =
     if faces.len > 0:
       let app = a
       a.applyToFaces("Apply texture", proc(fi: int) =
-        app.geo.retexture(fi, t, app.densityFn))
+        let face = app.geo.faces[fi]
+        if faces.len > 1 and app.geo.fitUvAffine(face, faceAxes(app.geo.normal(face))).ok:
+          # Replacing a material on a mapped surface keeps its common UV grid.
+          app.geo.faces[fi].texture = t
+        else:
+          app.geo.retexture(fi, t, app.densityFn))
   # One Tab stop: the arrow keys move through the textures, Space/Enter apply one.
   let listFocused = ui.tabStop("tex.list", list)
   # Group headings: a click folds or unfolds the group.

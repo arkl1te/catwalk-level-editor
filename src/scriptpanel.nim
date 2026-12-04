@@ -114,7 +114,6 @@ proc objectIndex(a: App): ObjIndex =
 # (OT_Furniture.c). Those have no object in Catwalk, only a class and a place.
 
 type
-  EnvParticle = tuple[cls, tag: string, pos: Vec3]
   PartTargets = object
     parts: seq[LevelObject]     ## PART objects with the tag.
     envs: seq[EnvParticle]      ## The level's own particles with it.
@@ -122,8 +121,6 @@ type
     caseOf: string              ## Nothing has the tag, but this one differs only in case.
 
 var
-  envParts: tuple[path: string, stamp: Time, list: seq[EnvParticle]]
-  envPartsAt = -1.0
   partIdx: tuple[at: float, tags: Table[string, seq[LevelObject]], furn: seq[(string, LevelObject)]]
 
 const ParticleCommandDocs = {
@@ -131,53 +128,6 @@ const ParticleCommandDocs = {
   "kill": "Removes the particles with the tag (create brings them back).",
   "reset": "Kills the particles with the tag and creates them again, as the level started them: ones flagged Not initially created stay gone.",
   "do": "Sends the event after it to the particles with the tag: particle tag do start. Writing the event alone does the same."}.toTable
-
-proc levelEnvParticles(a: App): seq[EnvParticle] =
-  ## The ENVP array of the project's ONLV*.oni (none in a level made from
-  ## scratch). Records of 208 bytes after 32 (instance id, 22 pad, u16 count):
-  ## class [64], tag [48], a 4x3 matrix (position last), decal scale, flags.
-  if a.proj == nil: return
-  let now = epochTime()
-  if now - envPartsAt < 1.0: return envParts.list
-  envPartsAt = now
-  var path = ""
-  for f in walkFiles(a.proj.oniDir / "ONLV*.oni"):
-    path = f
-    break
-  if path.len == 0:
-    envParts = ("", Time(), @[])
-    return
-  var stamp: Time
-  try: stamp = getLastModificationTime(path)
-  except OSError: return
-  if path == envParts.path and stamp == envParts.stamp: return envParts.list
-  envParts = (path, stamp, @[])
-  var d: string
-  try: d = readFile(path)
-  except IOError: return
-  proc u32(o: int): int =
-    if o < 0 or o + 4 > d.len: return 0
-    int(d[o].byte) or int(d[o + 1].byte) shl 8 or int(d[o + 2].byte) shl 16 or int(d[o + 3].byte) shl 24
-  proc f32(o: int): float32 = cast[float32](uint32(u32(o)))
-  proc cstr(o, n: int): string =
-    for i in o ..< min(o + n, d.len):
-      if d[i] == '\0': break
-      result.add d[i]
-  if d.len < 0x40: return
-  let count = u32(0x14)
-  let dataAt = u32(0x20)
-  for i in 0 ..< count:
-    let o = 0x40 + 20 * i
-    if o + 20 > d.len: break
-    if d[o ..< o + 4] != "PVNE" or u32(o + 12) < 32: continue   # tags are stored backwards
-    let s = dataAt + u32(o + 4) - 8
-    if s < 0 or s + 32 > d.len: continue
-    let n = int(d[s + 30].byte) or int(d[s + 31].byte) shl 8
-    for k in 0 ..< n:
-      let r = s + 32 + 208 * k
-      if r + 208 > d.len: break
-      envParts.list.add (cstr(r, 64), cstr(r + 64, 48), vec3(f32(r + 148), f32(r + 152), f32(r + 156)))
-  envParts.list
 
 proc partIndex(a: App) =
   let now = epochTime()
@@ -198,7 +148,7 @@ proc particleTargets(a: App, tag: string): PartTargets =
   if tag.len == 0: return
   a.partIndex()
   result.parts = partIdx.tags.getOrDefault(tag)
-  for e in a.levelEnvParticles:
+  for e in a.envParticles:
     if e.tag == tag: result.envs.add e
   # The furniture they came from: the longest Particle that prefixes the tag,
   # near one of them when the level has them.
@@ -216,7 +166,7 @@ proc particleTargets(a: App, tag: string): PartTargets =
     let low = tag.toLowerAscii
     for t in partIdx.tags.keys:
       if t.toLowerAscii == low: return PartTargets(caseOf: t)
-    for e in envParts.list:
+    for e in a.envParticles:
       if e.tag.toLowerAscii == low: return PartTargets(caseOf: e.tag)
 
 proc found(p: PartTargets): bool = p.parts.len > 0 or p.envs.len > 0 or p.furn.len > 0
@@ -668,7 +618,7 @@ proc particleItems(a: App, an: Analysis, ci, arg: int): seq[CompItem] =
     var tags: seq[string]
     a.partIndex()
     for t in partIdx.tags.keys: tags.add t
-    for e in a.levelEnvParticles:
+    for e in a.envParticles:
       if e.tag.len > 0 and e.tag notin tags: tags.add e.tag
     tags.sort(cmpIgnoreCase)
     for t in tags:

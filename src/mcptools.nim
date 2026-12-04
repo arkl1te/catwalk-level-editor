@@ -78,6 +78,8 @@ proc status(a: App): JsonNode =
     result["loading"] = newJArray()
     for l in a.loads: result["loading"].add %l.loadState
   if a.proj == nil: return
+  if a.particleSim != nil:
+    result["particle_preview"] = %*{"sprites": a.rend.sprites.len, "sources": a.particleSim.visibleSources.keys.toSeq.mapIt([it.id, it.nth]), "missing_classes": a.particleSim.missingClasses.toSeq, "missing_textures": a.particleSim.missingTextures.toSeq}
   let p = a.proj
   result["project"] = %*{"dir": p.dir, "title": p.title, "env": p.envName, "level": p.levelNumber,
                          "sky": p.sky, "music": p.music, "scratch": p.scratch}
@@ -485,6 +487,12 @@ proc callTool(a: App, name: string, j: JsonNode): JsonNode =
   of "log": %*{"lines": a.logLines(clamp(j{"lines"}.getInt(50), 1, 2000))}
   of "list_projects": a.listProjects
   of "open_project": a.openProjectTool(j)
+  of "preview_level":
+    a.needFree()
+    let level = j{"level"}.getInt(-1)
+    if level notin a.cfg.gameLevels: fail "Unknown level"
+    a.previewLevel(level)
+    a.status
   of "import_level":
     a.replaceProject()
     a.importLevel(j{"level"}.getInt, j.strArg("name"))

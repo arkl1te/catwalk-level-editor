@@ -1,7 +1,7 @@
 ## Baked vertex lighting from the lights placed in the level (point, spot and
 ## directional lights, in lights.xml): their light, with shadows, is summed into
 ## every visible face corner's color, on top of an ambient color. The game shows
-## those colors as the level's lighting (texture × vertex color). Corners set to
+## those colors as the level's lighting (texture Р“вЂ” vertex color). Corners set to
 ## override the lights (CornerAnim.manual) keep their own color.
 ##
 ## Faces set Emissive (Face.light) light their surroundings too: the bake puts
@@ -185,7 +185,7 @@ proc buildGrid*(g: Geometry, keep: proc(f: Face): bool {.nimcall.}): Grid =
           inc fill[c]
 
 proc hitTri(t: Tri, o, d: Vec3, tmax: float32): float32 {.inline.} =
-  ## Möller–Trumbore, either side: the distance along d to the triangle, or -1.
+  ## MР“В¶llerРІР‚вЂњTrumbore, either side: the distance along d to the triangle, or -1.
   result = -1
   let p = cross(d, t.e2)
   let det = dot(t.e1, p)
@@ -231,7 +231,7 @@ iterator cellsAlong(gr: ptr Grid, o, d: Vec3, len: float32): int32 =
     if cellI[axis] < 0 or cellI[axis] >= gr.dims[axis]: break
     tNext[axis] += tDelta[axis]
 
-proc blocked(gr: ptr Grid, o, target: Vec3, stamp: var seq[int32], ray: int32): bool =
+proc blocked*(gr: ptr Grid, o, target: Vec3, stamp: var seq[int32], ray: int32): bool =
   ## Whether a triangle lies between o and target.
   var d = target - o
   let len = d.length
@@ -368,7 +368,7 @@ proc shade(w: ptr Work, first, last: int) =
           if lt.face >= 0 and w.faceOf != nil and w.faceOf[i] == lt.face: continue
           if dot(lt.facing, toL) > 0: continue        # behind an emissive face
           l = toL / sqrt(d2)
-          fall = 1 - d2 / (lt.radius * lt.radius)   # (1 - (d/r)²)², smooth to zero at the radius
+          fall = 1 - d2 / (lt.radius * lt.radius)   # (1 - (d/r)Р’Р†)Р’Р†, smooth to zero at the radius
           fall *= fall
           if lt.kind == lkSpot:
             let off = -dot(l, lt.dir)                # cosine of the angle off the spot's axis
@@ -658,7 +658,8 @@ proc sampleLight*(g: Geometry, lights: seq[Light], ambient: Vec3, pos, nrm: seq[
   shade(w.addr, 0, pos.len)
 
 proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
-                   bounce = Bounce()): int =
+                   bounce = Bounce(), affected: seq[Light] = @[],
+                   calibrateImported = false): int =
   ## Sets every lit face corner's color to ambient (0..1) plus the lights'
   ## light (and, with bounce.passes, the light bouncing off the faces), and its
   ## light layers to the animated lights' (corners that override the lights
@@ -678,10 +679,25 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
   var faceBase = newSeq[int32](g.faces.len)
   var faceColored = newSeq[int32](g.faces.len)
   var faceTwo = newSeq[bool](g.faces.len)
+  let regional = affected.len > 0 and bounce.passes == 0 and not calibrateImported
+  var touched = newSeq[bool](if regional: g.faces.len else: 0)
   for fi, f in g.faces:
     faceBase[fi] = -1
     faceTwo[fi] = (f.flags and gfTwoSided) != 0
     if not f.isLit: continue
+    if regional:
+      var nearby = false
+      for light in affected:
+        let reach = light.radius + max(soft, UncoverSteps[^1]) + CornerInset
+        for vertex in f.verts:
+          let d = g.points[vertex] - light.pos
+          if dot(d, d) <= reach * reach:
+            nearby = true
+            break
+        if nearby: break
+      if not nearby: continue
+      touched[fi] = true
+    if calibrateImported: g.faces[fi].lightOffsets.setLen(0)
     let n = g.normal(f)
     let c = g.center(f)
     faceBase[fi] = allPos.len.int32
@@ -707,7 +723,7 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
   var layers = newSeq[seq[LightLayer]](g.faces.len)
   if pos.len == 0:
     for fi in 0 ..< g.faces.len:
-      if g.faces[fi].lightAnims.len > 0:
+      if (not regional or touched[fi]) and g.faces[fi].lightAnims.len > 0:
         g.faces[fi].lightAnims.setLen 0
         inc result
     if result > 0: g.bump()
@@ -811,6 +827,16 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
       arrive = move next
       arriveAnim = move nextAnim
   for i, (fi, k) in at:
+    if calibrateImported:
+      var offset: array[3, int16]
+      for channel in 0..2:
+        offset[channel] = clamp(int(g.faces[fi].colors[k][channel]) -
+          int(floor(total[i][channel] * 255)), -32768, 32767).int16
+      g.faces[fi].lightOffsets.add (g.faces[fi].verts[k], offset)
+    for entry in g.faces[fi].lightOffsets:
+      if entry.vertex == g.faces[fi].verts[k]:
+        for channel in 0..2: total[i][channel] += entry.rgb[channel].float32 / 255
+        break
     let c = rgb8(total[i])
     var col = addr g.faces[fi].colors[k]
     if col[0] != c[0] or col[1] != c[1] or col[2] != c[2]:
@@ -826,6 +852,7 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
       m.color = rgb8(total[i] + delta)
       if m.color != c: layers[fi].add LightLayer(corner: k, anim: m)
   for fi in 0 ..< g.faces.len:
+    if regional and not touched[fi]: continue
     if g.faces[fi].lightAnims != layers[fi]:
       g.faces[fi].lightAnims = move layers[fi]
       inc result

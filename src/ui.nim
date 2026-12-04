@@ -1197,9 +1197,9 @@ proc evalMath*(s: string): float =
       inc i
       return
     let start = i
-    while i < s.len and s[i] in Digits + {'.'}: inc i
+    while i < s.len and s[i] in Digits + {'.', ','}: inc i
     if i == start: raise newException(ValueError, "number expected")
-    result = parseFloat(s[start ..< i])
+    result = parseFloat(s[start ..< i].replace(',', '.'))
   proc term(): float =
     result = atom()
     skip()

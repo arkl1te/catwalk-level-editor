@@ -150,7 +150,7 @@ const
   PowerUpModels = {"Hypo": "powerup_hypo", "Ammo": "powerup_ammo", "EnergyCell": "powerup_cell",
     "Shield": "powerup_shield", "Invisibility": "powerup_invis"}.toTable
 
-proc presetClass(p: Preset): string =
+proc presetClass*(p: Preset): string =
   for (k, v) in p.fields:
     if k == "OSD/Class": return v
   if p.xml.len > 0: return p.label   # Library entries are named after their class.

@@ -168,11 +168,13 @@ proc thumbKey*(p: Preset): string =
   ## a model (generic objects, particles, the LSI).
   if p.generic: return ""
   if p.imported.len > 0: return "imported_" & p.imported.lastPathPart & "_" & p.importStamp
+  if p.picture.len > 0: return "decal_" & p.picture.splitFile.name & "_" & $getLastModificationTime(p.picture).toUnix
   if p.prefab.len > 0: return p.prefab.changeFileExt("")
   classKey(p.tag, p.presetClass)
 
 proc thumbPath*(p: Preset): string =
   if p.imported.len > 0: return p.imported / "preview.png"
+  if p.picture.len > 0: return p.picture
   let k = p.thumbKey
   if k.len > 0: thumbDir() / k & ".png" else: ""
 

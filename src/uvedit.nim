@@ -3,8 +3,8 @@
 ## for Catwalk's per-corner UVs. The one selected face is seen from its front,
 ## its texture spread over the whole view, and dragging on it:
 ##   - anywhere moves the texture (UvOffsetTool); Shift: along one axis only;
-##   - a grid line scales the texture from the origin (UvScaleTool); Shift:
-##     both axes alike;
+##   - a grid line scales the texture from the origin (UvScaleTool); Shift,
+##     or the Scale row's ratio lock: both axes alike;
 ##   - the ring around the origin, or anywhere with Ctrl, turns it about the
 ##     origin (UvRotateTool); Shift: in 15° steps;
 ##   - the origin's red lines or its dot move the origin (UvOriginTool), the
@@ -12,8 +12,8 @@
 ##   - Alt and a grid line shears it (UvShearTool);
 ##   - an edge or a corner of the face's outline resizes the outline over the
 ##     texture, which holds still meanwhile, the opposite side staying put: the
-##     face then shows what the outline framed (not TrenchBroom's; Shift: keeps
-##     the proportions);
+##     face then shows what the outline framed (not TrenchBroom's; Shift or
+##     the Scale row's ratio lock: keeps the proportions);
 ##   - the right or middle button pans the view and the wheel zooms it (UvCameraTool).
 ## Snapping is TrenchBroom's: the grid lines, the face's corners, edges and
 ## middle; Ctrl turns it off. Esc cancels a drag; each drag is one undo step.
@@ -297,7 +297,7 @@ proc uvUpdate(a: App, l: UvLook, r: Rect) =
       if abs(den) > 1e-12:
         let kk = (d.lines[i] - pivot[i]) / den
         if kk != 0 and kk.classify notin {fcInf, fcNegInf, fcNan}: k[i] = kk
-    if shift:
+    if shift or a.ratioLocked(FaceScaleLock):   # Scale's ratio lock: both axes alike.
       let same = if d.axes[0]: k[0] else: k[1]
       k = [same, same]
     t = [k[0], 0, 0, k[1]]
@@ -391,7 +391,7 @@ proc uvUpdate(a: App, l: UvLook, r: Rect) =
         if to != Inf: return (to - x0) / mn[i]
     var am = [1.0, 0, 0, 1]
     var b = [0.0, 0.0]
-    if shift:
+    if shift or a.ratioLocked(FaceScaleLock):   # Scale's ratio lock keeps the proportions too.
       # The same scale both ways, from the opposite corner or side.
       var k = 1.0
       var c: D2

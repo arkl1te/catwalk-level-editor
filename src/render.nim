@@ -6,7 +6,7 @@
 
 import std/[tables, sets, os, math, strutils, algorithm]
 import opengl, vmath
-import collada, tga, camera, geometry, thumbs, project
+import collada, tga, camera, geometry, thumbs, project, texanim, texfilter
 
 type
   FlatVert* = object
@@ -68,6 +68,7 @@ type
     fog*: FogLook                  ## Realtime preview's fog (setFog); off unless shown.
     fogNow: bool                   ## The draws being made now take it (level, models, particles).
     uLevelFog, uLevelFogColor, uLevelFogParams, uSpriteFog, uSpriteFogColor, uSpriteFogParams: GLint
+    uSpriteGain: GLint
     uLevelFacing, uLevelViewDir: GLint
     uOniLit, uNormalMat, uOniDir, uOniColor, uOniAmbient: GLint
     uFlatMvp: GLint
@@ -75,6 +76,8 @@ type
     models: Table[string, MeshLayer]   ## Model path -> uploaded mesh (empty if unreadable).
     modelInstances*: seq[ModelInstance]  ## Per frame: models to draw.
     textures: Table[string, (GLuint, bool)]   ## path -> (texture, has alpha)
+    texAnims: Table[GLuint, (TexAnim, seq[GLuint])]  ## An animated texture's frames (texanim.nim), the first itself.
+    animTicks*: int   ## Game time (60ths) animated textures show; -1: their first frame.
     brightTextures: Table[string, bool]       ## path -> TrenchBroom's "bright material" test
     textureLumas: Table[string, float32]      ## path -> luma of its average color (0..1)
     modelTextures: seq[string]     ## Texture paths the uploaded models use.
@@ -85,6 +88,7 @@ type
     overlayLines*: seq[FlatVert]   ## Drawn on top (selection outlines, tool feedback).
     gridLines*: seq[FlatVert]      ## Per 2D view, as triangles (lines with a width); drawn behind everything.
     fullbright: bool               ## Vertex colors ignored (set per view from its RenderMode).
+    decalsUnlit: bool              ## Decals drawn without their walls' light (ViewOptions, per view).
     showTint: bool                 ## With fullbright: faces in their tint instead of white (Unlit).
     uLevelShowTint: GLint
     cullBack: bool                 ## Skip back faces of one-sided draws (solid 3D geometry).
@@ -122,6 +126,16 @@ type
     uCavityDepth, uCavityOrigin, uCavityPixel, uCavityProj, uCavityNearFar: GLint
     uvProg, uvVao, uvVbo: GLuint   ## The Face tab's UV view (drawUvTexture); made on first use.
     uUvTex, uUvBrightness, uUvBack: GLint
+    texNames: Table[GLuint, string]   ## Each loaded texture's and animation frame's name, lowercase:
+                                      ## filters go by the texture's name (nameOfTexture).
+    texFilters: Table[string, TexFilter]  ## Lowercase texture name -> its filter (setTexFilters).
+    filterSeconds*: float          ## The filters' clock (updateFilters).
+    filtered: Table[GLuint, (GLuint, GLint, GLint)]  ## A filtered texture -> its copy with the
+                                                     ## filter drawn (updateFilters), and its size.
+    filterShown*: bool             ## A filtered copy was drawn (the app clears it): frames must keep coming.
+    filterProg, filterFbo, filterVao: GLuint   ## Made on first use.
+    uFilterSrc, uFilterSize, uFilterLines, uFilterLcolor, uFilterLblend, uFilterSweep,
+      uFilterScolor, uFilterSblend: GLint
 
   DirArrow* = object
     ## An entity's direction, in the translation gizmo's arrow shape (sized per view).
@@ -153,6 +167,8 @@ type
     sky*: bool                     ## DrawAsSky: never fogged, like the sky.
     edgeFade*, oneSided*: bool     ## Fades out seen edge-on, between edgeMin and edgeMax.
     edgeMin*, edgeMax*: float32
+    shades*: seq[array[3, uint8]]  ## A decal: its wall's light on a grid of shadeN cells a side
+    shadeN*: int                   ## (particlesim shadeDecal), row by row from corner 0; empty: none.
 
   ParticleTri* = object
     ## A triangle of a contrail or geometry particle (particlesim.nim), in world space.
@@ -174,6 +190,7 @@ type
     rooms*, markers*: bool
     models*: bool                  ## Entity models at their objects.
     sky*: bool                     ## The level's skybox behind the 3D view.
+    decalsUnlit*: bool             ## Decals without their walls' light (as a full bright decal).
 
 const
   View3DBackground* = vec4(0.05, 0.055, 0.065, 1)   ## Behind the 3D views (and their photos).
@@ -366,6 +383,7 @@ in vec2 vUv;
 in vec4 vCol;
 in float vDepth;
 uniform sampler2D uTex;
+uniform float uGain;        // Decals: the view's Brightness, as the walls under them get it.
 uniform int uFog;           // Realtime preview's fog, as Oni draws it (FogLook).
 uniform vec3 uFogColor;
 uniform vec4 uFogParams;    // Start, end (projected depth), Oni's near and far planes.
@@ -384,6 +402,7 @@ float oniFog(float d) {
 out vec4 fragColor;
 void main() {
   fragColor = texture(uTex, vUv) * vCol;
+  fragColor.rgb = min(fragColor.rgb * uGain, vec3(1.0));
   // As fixed-function fog: the color only. Additive textures are never fogged
   // (drawSprites turns it off for them, as Oni does).
   if (uFog == 1) fragColor.rgb = mix(uFogColor, fragColor.rgb, oniFog(vDepth));
@@ -510,6 +529,26 @@ void main() {
   fragColor = vec4(mix(uBack, min(t.rgb * uBrightness, vec3(1.0)), t.a), 1.0);
 }
 """
+  filterVs = """
+#version 410 core
+// A texture filter's pass (updateFilters): one triangle over the whole copy.
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+  filterFs = """
+#version 410 core
+uniform sampler2D uSrc;
+uniform vec2 uSize;
+out vec4 fragColor;
+""" & FilterGlsl & """
+void main() {
+  vec2 uv = gl_FragCoord.xy / uSize;
+  vec4 t = texture(uSrc, uv);
+  fragColor = vec4(cwf_filter(t.rgb, uv.y), t.a);
+}
+"""
 
 proc compile(kind: GLenum, src: string): GLuint =
   result = glCreateShader(kind)
@@ -535,7 +574,7 @@ proc wireframe*(m: RenderMode): bool = m in {rmWireframe, rmLitWireframe}
 
 proc newRenderer*(): Renderer =
   result = Renderer(geometryVersion: -1, gridAlpha: 0.5, gridThickness: 1, brightness: 1, linearFilter: true,
-                    showTriangles: true, gridColor: vec3(1, 1, 1))
+                    showTriangles: true, gridColor: vec3(1, 1, 1), animTicks: -1)
   result.levelProg = link(levelVs, levelFs)
   result.uLevelMvp = glGetUniformLocation(result.levelProg, "uMvp")
   result.uLevelTex = glGetUniformLocation(result.levelProg, "uTex")
@@ -570,6 +609,7 @@ proc newRenderer*(): Renderer =
   result.uSpriteMvp = glGetUniformLocation(result.spriteProg, "uMvp")
   result.uSpriteTex = glGetUniformLocation(result.spriteProg, "uTex")
   result.uSpriteFog = glGetUniformLocation(result.spriteProg, "uFog")
+  result.uSpriteGain = glGetUniformLocation(result.spriteProg, "uGain")
   result.uSpriteFogColor = glGetUniformLocation(result.spriteProg, "uFogColor")
   result.uSpriteFogParams = glGetUniformLocation(result.spriteProg, "uFogParams")
   result.cavityProg = link(cavityVs, cavityFs)
@@ -646,6 +686,10 @@ proc setTextureFilter*(r: Renderer, linear: bool) =
     if tex != 0:
       glBindTexture(GL_TEXTURE_2D, tex)
       setFilter(linear)
+  for _, (_, ids) in r.texAnims:
+    for i in 1 ..< ids.len:
+      glBindTexture(GL_TEXTURE_2D, ids[i])
+      setFilter(linear)
 
 proc forgetMissingTexture*(r: Renderer, path: string) =
   ## A texture file that wasn't there when last looked for is read again on
@@ -653,6 +697,9 @@ proc forgetMissingTexture*(r: Renderer, path: string) =
   if path in r.textures and r.textures[path][0] == 0:
     r.textures.del path
     r.geometryVersion = -1
+
+proc dropAnim(r: Renderer, tex: GLuint)
+proc loadAnim(r: Renderer, path: string, tex: GLuint)
 
 proc reloadTexture*(r: Renderer, path: string): bool =
   ## The file of a loaded texture changed: its pixels go into the same GL
@@ -672,9 +719,172 @@ proc reloadTexture*(r: Renderer, path: string): bool =
     r.textures[path] = (tex, img.seeThrough)
     r.brightTextures[path] = isBrightForGrid(img.rgba)
     r.textureLumas[path] = averageLuma(img.rgba)
+    r.dropAnim(tex)
+    r.loadAnim(path, tex)
     r.geometryVersion = -1
     result = true
   except CatchableError: discard
+
+proc uploadTexture(r: Renderer, img: TgaImage): GLuint =
+  glGenTextures(1, result.addr)
+  glBindTexture(GL_TEXTURE_2D, result)
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8.GLint, img.width.GLsizei, img.height.GLsizei, 0,
+    GL_RGBA, GL_UNSIGNED_BYTE, img.rgba[0].unsafeAddr)
+  glGenerateMipmap(GL_TEXTURE_2D)
+  setFilter(r.linearFilter)
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.GLint)
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.GLint)
+
+proc nameOfTexture(path: string): string =
+  ## The texture a file shows, lowercase: its own name, an animation frame's
+  ## (anim/<NAME>/<k>.tga) texture's, or a particle or decal texture's as OniSplit
+  ## extracts them beside TXMP<NAME>.xml (TXMP<NAME>.tga, frames TXMP<NAME>_000.tga).
+  let dir = path.parentDir
+  if dir.parentDir.lastPathPart == "anim": return dir.lastPathPart.toLowerAscii
+  var name = path.splitFile.name
+  if name.startsWith("TXMP"):
+    if fileExists(dir / name & ".xml"): return name[4 .. ^1].toLowerAscii
+    let us = name.rfind('_')
+    if us > 4 and us == name.len - 4 and name[us + 1 .. ^1].allCharsInSet(Digits) and
+       fileExists(dir / name[0 ..< us] & ".xml"):
+      return name[4 ..< us].toLowerAscii
+  name.toLowerAscii
+
+proc forgetTexture(r: Renderer, tex: GLuint) =
+  ## A texture being deleted: its name and filtered copy go.
+  r.texNames.del tex
+  if tex in r.filtered:
+    var t = r.filtered[tex][0]
+    glDeleteTextures(1, t.addr)
+    r.filtered.del tex
+
+proc loadAnim(r: Renderer, path: string, tex: GLuint) =
+  ## The frames kept beside an animated texture (texanim.nim), as textures of their own.
+  if tex == 0: return
+  let (anim, imgs) = loadFrames(path)
+  if imgs.len == 0: return
+  var ids = @[tex]
+  for img in imgs:
+    let id = r.uploadTexture(img)
+    ids.add id
+    r.texNames[id] = nameOfTexture(path)
+  r.texAnims[tex] = (anim, ids)
+
+proc dropAnim(r: Renderer, tex: GLuint) =
+  if tex notin r.texAnims: return
+  let ids = r.texAnims[tex][1]
+  for i in 1 ..< ids.len:
+    var t = ids[i]
+    r.forgetTexture(t)
+    glDeleteTextures(1, t.addr)
+  r.texAnims.del tex
+
+proc filteredOf(r: Renderer, tex: GLuint): GLuint {.inline.} =
+  ## tex's copy with its filter drawn (updateFilters), else tex itself.
+  if r.filtered.len == 0 or tex notin r.filtered: return tex
+  r.filterShown = true
+  r.filtered[tex][0]
+
+proc shownTexture*(r: Renderer, tex: GLuint): GLuint {.inline.} =
+  ## The frame an animated texture shows now (r.animTicks), else tex itself;
+  ## with a filter, that one's filtered copy.
+  if r.animTicks < 0 or r.texAnims.len == 0 or tex notin r.texAnims: return r.filteredOf(tex)
+  let (anim, ids) = r.texAnims[tex]
+  r.filteredOf(ids[min(anim.frameAt(r.animTicks), ids.high)])
+
+proc setTexFilters*(r: Renderer, filters: Table[string, TexFilter]) =
+  ## The project's texture filters (texfilter.nim), those that draw anything.
+  var lower: Table[string, TexFilter]
+  for n, f in filters:
+    if f.active: lower[n.toLowerAscii] = f
+  if lower != r.texFilters: r.texFilters = lower
+
+proc updateFilters*(r: Renderer) =
+  ## Draws every loaded texture that has a filter again, its own pixels with the
+  ## filter's lines at r.filterSeconds, into its copy (shownTexture draws that).
+  ## Arklite does the same to the game's texture (texture_filter.c).
+  var gone: seq[GLuint]
+  for src in r.filtered.keys:
+    if src notin r.texNames or r.texNames[src] notin r.texFilters: gone.add src
+  for src in gone:
+    var t = r.filtered[src][0]
+    glDeleteTextures(1, t.addr)
+    r.filtered.del src
+  if r.texFilters.len == 0: return
+  if r.filterProg == 0:
+    r.filterProg = link(filterVs, filterFs)
+    r.uFilterSrc = glGetUniformLocation(r.filterProg, "uSrc")
+    r.uFilterSize = glGetUniformLocation(r.filterProg, "uSize")
+    r.uFilterLines = glGetUniformLocation(r.filterProg, "u_lines")
+    r.uFilterLcolor = glGetUniformLocation(r.filterProg, "u_lcolor")
+    r.uFilterLblend = glGetUniformLocation(r.filterProg, "u_lblend")
+    r.uFilterSweep = glGetUniformLocation(r.filterProg, "u_sweep")
+    r.uFilterScolor = glGetUniformLocation(r.filterProg, "u_scolor")
+    r.uFilterSblend = glGetUniformLocation(r.filterProg, "u_sblend")
+    glGenFramebuffers(1, r.filterFbo.addr)
+    glGenVertexArrays(1, r.filterVao.addr)
+  var prevFbo, prevProg, prevTex, prevActive: GLint
+  var vp: array[4, GLint]
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, prevFbo.addr)
+  glGetIntegerv(GL_CURRENT_PROGRAM, prevProg.addr)
+  glGetIntegerv(GL_ACTIVE_TEXTURE, prevActive.addr)
+  glActiveTexture(GL_TEXTURE0)
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, prevTex.addr)
+  glGetIntegerv(GL_VIEWPORT, vp[0].addr)
+  let wasOn = [glIsEnabled(GL_SCISSOR_TEST), glIsEnabled(GL_BLEND), glIsEnabled(GL_DEPTH_TEST),
+               glIsEnabled(GL_CULL_FACE)]
+  for cap in [GL_SCISSOR_TEST, GL_BLEND, GL_DEPTH_TEST, GL_CULL_FACE]: glDisable(cap)
+  glBindFramebuffer(GL_FRAMEBUFFER, r.filterFbo)
+  glUseProgram(r.filterProg)
+  glBindVertexArray(r.filterVao)
+  glUniform1i(r.uFilterSrc, 0)
+  for src, name in r.texNames:
+    if name notin r.texFilters: continue
+    var w, h, wrapS, wrapT: GLint
+    glBindTexture(GL_TEXTURE_2D, src)
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, w.addr)
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, h.addr)
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapS.addr)
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapT.addr)
+    if w <= 0 or h <= 0: continue
+    var (dst, dw, dh) = r.filtered.getOrDefault(src)
+    if dst == 0: glGenTextures(1, dst.addr)
+    glBindTexture(GL_TEXTURE_2D, dst)
+    if dw != w or dh != h:
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8.GLint, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nil)
+    setFilter(r.linearFilter)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapS)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapT)
+    r.filtered[src] = (dst, w, h)
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0)
+    if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE: continue
+    glViewport(0, 0, w, h)
+    glBindTexture(GL_TEXTURE_2D, src)
+    var u = filterUniforms(r.texFilters[name], r.filterSeconds)
+    glUniform2f(r.uFilterSize, w.float32, h.float32)
+    glUniform4fv(r.uFilterLines, 1, u.lines[0].addr)
+    glUniform4fv(r.uFilterLcolor, 1, u.lcolor[0].addr)
+    glUniform1f(r.uFilterLblend, u.lblend)
+    glUniform4fv(r.uFilterSweep, 1, u.sweep[0].addr)
+    glUniform4fv(r.uFilterScolor, 1, u.scolor[0].addr)
+    glUniform1f(r.uFilterSblend, u.sblend)
+    glDrawArrays(GL_TRIANGLES, 0, 3)
+    glBindTexture(GL_TEXTURE_2D, dst)
+    glGenerateMipmap(GL_TEXTURE_2D)
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0)
+  glBindVertexArray(0)
+  glBindFramebuffer(GL_FRAMEBUFFER, prevFbo.GLuint)
+  glUseProgram(prevProg.GLuint)
+  glBindTexture(GL_TEXTURE_2D, prevTex.GLuint)
+  glActiveTexture(prevActive.GLenum)
+  glViewport(vp[0], vp[1], vp[2], vp[3])
+  for i, cap in [GL_SCISSOR_TEST, GL_BLEND, GL_DEPTH_TEST, GL_CULL_FACE]:
+    if wasOn[i]: glEnable(cap)
+
+proc textureAnim*(r: Renderer, path: string): TexAnim =
+  ## A loaded texture's animation (frames 0: none).
+  if path in r.textures and r.textures[path][0] in r.texAnims: r.texAnims[r.textures[path][0]][0]
+  else: TexAnim()
 
 proc texture*(r: Renderer, path: string): (GLuint, bool) =
   if path in r.textures: return r.textures[path]
@@ -682,18 +892,12 @@ proc texture*(r: Renderer, path: string): (GLuint, bool) =
   if path.len > 0 and fileExists(path):
     try:
       let img = readTga(readFile(path))
-      var tex: GLuint
-      glGenTextures(1, tex.addr)
-      glBindTexture(GL_TEXTURE_2D, tex)
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8.GLint, img.width.GLsizei, img.height.GLsizei, 0,
-        GL_RGBA, GL_UNSIGNED_BYTE, img.rgba[0].unsafeAddr)
-      glGenerateMipmap(GL_TEXTURE_2D)
-      setFilter(r.linearFilter)
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.GLint)
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.GLint)
+      let tex = r.uploadTexture(img)
       result = (tex, img.seeThrough)
+      r.texNames[tex] = nameOfTexture(path)
       r.brightTextures[path] = isBrightForGrid(img.rgba)
       r.textureLumas[path] = averageLuma(img.rgba)
+      r.loadAnim(path, tex)
     except CatchableError:
       discard
   r.textures[path] = result
@@ -912,7 +1116,10 @@ proc clearModels*(r: Renderer) =
   for path in r.modelTextures:
     if path in r.textures:
       var t = r.textures[path][0]
-      if t != 0: glDeleteTextures(1, t.addr)
+      if t != 0:
+        r.dropAnim(t)
+        r.forgetTexture(t)
+        glDeleteTextures(1, t.addr)
       r.textures.del path
       r.brightTextures.del path
   r.modelTextures.setLen 0
@@ -982,6 +1189,8 @@ proc clearAll*(r: Renderer) =
   for _, (tex, _) in r.textures:
     if tex != 0:
       var t = tex
+      r.dropAnim(t)
+      r.forgetTexture(t)
       glDeleteTextures(1, t.addr)
   r.textures.clear()
   r.brightTextures.clear()
@@ -1048,7 +1257,7 @@ proc drawMesh(r: Renderer, m: MeshLayer, mvp: M4, tint: Vec4, textured: bool, li
     glUniform1i(r.uLevelUseTex, (if useTex: 1 else: 0))
     glUniform1i(r.uLevelAlphaTest, (if useTex and d.alphaTest: 1 else: 0))
     glUniform1i(r.uLevelBlend, (if useTex and d.blend: 1 else: 0))
-    if useTex: glBindTexture(GL_TEXTURE_2D, d.tex)
+    if useTex: glBindTexture(GL_TEXTURE_2D, r.shownTexture(d.tex))
     if r.cullBack and not d.twoSided: glEnable(GL_CULL_FACE) else: glDisable(GL_CULL_FACE)
     glDrawArrays(prim, d.first, d.count)
   glDisable(GL_CULL_FACE)
@@ -1154,7 +1363,7 @@ proc drawModels(r: Renderer, mvp: M4, is3D, textured: bool) =
       if at != lastAlpha:
         glUniform1i(r.uLevelAlphaTest, at.GLint)
         lastAlpha = at
-      if useTex: glBindTexture(GL_TEXTURE_2D, d.tex)
+      if useTex: glBindTexture(GL_TEXTURE_2D, r.shownTexture(d.tex))
       glDrawArrays(GL_TRIANGLES, d.first, d.count)
   if not is3D: glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
   glUniform1i(r.uOniLit, 0)   # The level and the sky share the program.
@@ -1255,7 +1464,8 @@ proc spriteQuad(sp: SpriteInst, camPos, right, up: Vec3): (bool, array[4, Vec3],
   of 3: (x, y) = (sp.ax[1], sp.ax[2])                # Arrow: along the heading and up.
   of 4: (x, y) = (sp.ax[0], sp.ax[2])                # Flat: across the heading.
   of 7: (x, y) = (sp.ax[1], sp.ax[0])                # Discus: along the heading and to the side.
-  of 8: (x, y) = (sp.ax[0], -sp.ax[2])               # Decal: on its surface; drawSprites turns the texture.
+  of 8: (x, y) = (-sp.ax[0], -sp.ax[2])              # Decal: on its surface, U from its +X to its -X
+                                                     # (P3rCreateDecal); drawSprites turns the texture.
   else: (x, y) = (right, up)
   if sp.mode != 8 and sp.rot != 0:
     let a = sp.rot.degToRad
@@ -1273,6 +1483,13 @@ proc spriteQuad(sp: SpriteInst, camPos, right, up: Vec3): (bool, array[4, Vec3],
   let (hx, hy) = (x * sp.scale, y * sp.yscale)
   (true, [sp.pos + hx * x0 - hy, sp.pos + hx * x1 - hy, sp.pos + hx * x1 + hy, sp.pos + hx * x0 + hy],
    [vec2(u0, 0), vec2(u1, 0), vec2(u1, 1), vec2(u0, 1)], keep)
+
+proc decalCorners*(sp: SpriteInst): array[4, Vec3] =
+  ## A decal's corners, as spriteQuad has them (no camera needed for one).
+  let (x, y) = (-sp.ax[0], -sp.ax[2])
+  let (x0, x1) = ((1 - sp.xShorten) * (sp.xOffset - 1), (1 - sp.xShorten) * (sp.xOffset + 1))
+  let (hx, hy) = (x * sp.scale, y * sp.yscale)
+  [sp.pos + hx * x0 - hy, sp.pos + hx * x1 - hy, sp.pos + hx * x1 + hy, sp.pos + hx * x0 + hy]
 
 proc spriteTexture(r: Renderer, path: string): GLuint =
   let (tex, _) = r.texture(path)
@@ -1340,6 +1557,7 @@ proc drawSprites(r: Renderer, cam: Camera, mvp: M4) =
       flush()
       if ps != curPass:
         curPass = ps
+        glUniform1f(r.uSpriteGain, if ps == 0: r.brightness else: 1'f32)
         if ps == 0:
           glEnable(GL_POLYGON_OFFSET_FILL)
           glPolygonOffset(-2, -2)
@@ -1351,13 +1569,13 @@ proc drawSprites(r: Renderer, cam: Camera, mvp: M4) =
     let ps = passOf[i]
     if i >= ns:
       let t = r.particleTris[i - ns]
-      let tex = if t.wrap: r.texture(t.tex)[0] else: r.spriteTexture(t.tex)
+      let tex = r.filteredOf(if t.wrap: r.texture(t.tex)[0] else: r.spriteTexture(t.tex))
       if tex == 0: continue
       use(ps, tex, t.additive, not (t.sky or t.additive))
       for k in 0 .. 2: verts.add SpriteVert(pos: t.p[k], uv: t.uv[k], col: t.col[k])
       continue
     let sp = r.sprites[i]
-    let tex = r.spriteTexture(sp.tex)
+    let tex = r.filteredOf(r.spriteTexture(sp.tex))
     if tex == 0: continue
     var (ok, c, uvs, keep) = spriteQuad(sp, cam.pos, right, up)
     if not ok: continue
@@ -1367,6 +1585,24 @@ proc drawSprites(r: Renderer, cam: Camera, mvp: M4) =
     if sp.mode == 8:
       let k = ((int(round(sp.rot / 90)) mod 4) + 4) mod 4
       for j in 0 ..< k: uvs = [uvs[3], uvs[0], uvs[1], uvs[2]]
+      let m = sp.shadeN
+      if not r.decalsUnlit and not r.fullbright and m > 0 and sp.shades.len == (m + 1) * (m + 1):
+        # Lit by its wall (the game's vertex shades, Gouraud): a grid of cells,
+        # each corner with its shade; the alpha stays the decal's.
+        proc at(i, j: int): SpriteVert =
+          let (fu, fv) = (i.float32 / m.float32, j.float32 / m.float32)
+          let sh = sp.shades[j * (m + 1) + i]
+          SpriteVert(pos: c[0] + (c[1] - c[0]) * fu + (c[3] - c[0]) * fv,
+                     uv: uvs[0] * ((1 - fu) * (1 - fv)) + uvs[1] * (fu * (1 - fv)) +
+                         uvs[2] * (fu * fv) + uvs[3] * ((1 - fu) * fv),
+                     col: [uint8((sh[0].int * col[0].int + 127) div 255),
+                           uint8((sh[1].int * col[1].int + 127) div 255),
+                           uint8((sh[2].int * col[2].int + 127) div 255), col[3]])
+        for j in 0 ..< m:
+          for i in 0 ..< m:
+            let q = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]
+            for k in [0, 1, 2, 0, 2, 3]: verts.add q[k]
+        continue
     for j in [0, 1, 2, 0, 2, 3]:
       verts.add SpriteVert(pos: c[j], uv: uvs[j], col: col)
   flush()
@@ -1443,6 +1679,7 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
   let mode = if is3D: opts.mode else: rmWireframe
   let (textured, wire) = (mode.textured, mode.wireframe)
   r.fullbright = mode in {rmUnlit, rmSolid}
+  r.decalsUnlit = opts.decalsUnlit and not r.photo   # A photo is what the game draws.
   r.showTint = mode == rmUnlit
   # Realtime preview's fog, in the textured modes: on what the game fogs (the
   # level, objects, particles), not the sky or what only the editor draws.

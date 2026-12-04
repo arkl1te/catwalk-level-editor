@@ -28,6 +28,7 @@ type
     imported*: string                 ## A model imported as furniture: its folder (importedmodels.nim).
     importStamp*: string              ## ...and when it was saved (a re-import gets a new preview).
     credit*: string                   ## ...and its credit (credits.nim), "" = none.
+    picture*: string                  ## A decal imported from a picture: its preview PNG.
 
 const
   ## (group, class, label, team, weapon, flags). Characters start in the level
@@ -238,26 +239,26 @@ const
   ("Markers & effects", "arrow", "1 1"), ("Markers & effects", "barwave_e01", "1 1"),
   ("Markers & effects", "forcefield_e01", "1 1"), ("Markers & effects", "item_e01", "1 1"),
   ("Markers & effects", "objective_e01", "1 1"),
-  # Decals
-  ("Decals", "d_MC_CRACK", "10 10"), ("Decals", "d_MC_DCBLUJIG", "3 3"),
-  ("Decals", "d_MC_DCBLUMON", "1.5 3"), ("Decals", "d_MC_DCCYL", "1.5 1.5"),
-  ("Decals", "d_MC_DCFIBGLAS", "3 3"), ("Decals", "d_MC_DCLILTE", "1.5 1.5"),
-  ("Decals", "d_MC_DCLOGO", "5 5"), ("Decals", "d_MPC_DCLTSWTCH", "0.7 1"),
-  ("Decals", "d_MPC_DC_CAUTN", "11 2"), ("Decals", "d_PPII_DC1006", "3 3"),
-  ("Decals", "d_PPII_DCALUMX", "3 3"), ("Decals", "d_PPII_DCLIGHTSW", "1.2 1.3"),
-  ("Decals", "d_PPII_DCMACHFAC", "7 3"), ("Decals", "d_PPII_DCMECHBOX", "2 2"),
-  ("Decals", "d_PPII_DCSEALED", "5 5"), ("Decals", "d_PPII_DCVENT", "10 7.5"),
-  ("Decals", "d_PPII_DCVENT_SM", "3 1.7"), ("Decals", "d_RW_DC01", "8 8"),
-  ("Decals", "d_RW_DCLABCYL", "12 2"), ("Decals", "d_RW_DCLABHC", "12 2"),
-  ("Decals", "d_RW_DCLABPRE", "12 2"), ("Decals", "d_RW_DCLABRK", "12 2"),
-  ("Decals", "d_RW_DCN52", "8 4"), ("Decals", "d_RW_SPRK", "5 5"), ("Decals", "d_SCORCH", "20 20"),
-  ("Decals", "d_WH_DCEXT", "3 6"), ("Decals", "d_WH_DCRSTMET", "5 6"),
-  ("Decals", "d_WH_DCTRBND", "13 2.5"), ("Decals", "d_WH_DCTRCT1", "6 4"),
-  ("Decals", "d_WH_DCTRCT2", "6 4"), ("Decals", "d_WH_DCTRCT3", "6 4"),
-  ("Decals", "d_WH_DCTRCT4", "6 4"), ("Decals", "d_WH_DCTRCT5", "6 4"),
-  ("Decals", "d_WH_DCTRCT6", "6 4"), ("Decals", "d_WH_DCTRCT7", "6 4"),
-  ("Decals", "d_WH_DCVENT", "3 1.7"), ("Decals", "d_WH_DCVENTM", "10 10"),
-  ("Decals", "d__BULLETHOLE", "1 1"), ("Decals", "d__PHASEBURN2", "1 1")]
+  # Decals (their own heading in the browser)
+  ("Game decals", "d_MC_CRACK", "10 10"), ("Game decals", "d_MC_DCBLUJIG", "3 3"),
+  ("Game decals", "d_MC_DCBLUMON", "1.5 3"), ("Game decals", "d_MC_DCCYL", "1.5 1.5"),
+  ("Game decals", "d_MC_DCFIBGLAS", "3 3"), ("Game decals", "d_MC_DCLILTE", "1.5 1.5"),
+  ("Game decals", "d_MC_DCLOGO", "5 5"), ("Game decals", "d_MPC_DCLTSWTCH", "0.7 1"),
+  ("Game decals", "d_MPC_DC_CAUTN", "11 2"), ("Game decals", "d_PPII_DC1006", "3 3"),
+  ("Game decals", "d_PPII_DCALUMX", "3 3"), ("Game decals", "d_PPII_DCLIGHTSW", "1.2 1.3"),
+  ("Game decals", "d_PPII_DCMACHFAC", "7 3"), ("Game decals", "d_PPII_DCMECHBOX", "2 2"),
+  ("Game decals", "d_PPII_DCSEALED", "5 5"), ("Game decals", "d_PPII_DCVENT", "10 7.5"),
+  ("Game decals", "d_PPII_DCVENT_SM", "3 1.7"), ("Game decals", "d_RW_DC01", "8 8"),
+  ("Game decals", "d_RW_DCLABCYL", "12 2"), ("Game decals", "d_RW_DCLABHC", "12 2"),
+  ("Game decals", "d_RW_DCLABPRE", "12 2"), ("Game decals", "d_RW_DCLABRK", "12 2"),
+  ("Game decals", "d_RW_DCN52", "8 4"), ("Game decals", "d_RW_SPRK", "5 5"), ("Game decals", "d_SCORCH", "20 20"),
+  ("Game decals", "d_WH_DCEXT", "3 6"), ("Game decals", "d_WH_DCRSTMET", "5 6"),
+  ("Game decals", "d_WH_DCTRBND", "13 2.5"), ("Game decals", "d_WH_DCTRCT1", "6 4"),
+  ("Game decals", "d_WH_DCTRCT2", "6 4"), ("Game decals", "d_WH_DCTRCT3", "6 4"),
+  ("Game decals", "d_WH_DCTRCT4", "6 4"), ("Game decals", "d_WH_DCTRCT5", "6 4"),
+  ("Game decals", "d_WH_DCTRCT6", "6 4"), ("Game decals", "d_WH_DCTRCT7", "6 4"),
+  ("Game decals", "d_WH_DCVENT", "3 1.7"), ("Game decals", "d_WH_DCVENTM", "10 10"),
+  ("Game decals", "d__BULLETHOLE", "1 1"), ("Game decals", "d__PHASEBURN2", "1 1")]
 
   ## Decals whose texture isn't in level 0: the library keeps a copy of each
   ## TXMP (from the level that has it), packed with any level that uses the decal.
@@ -308,7 +309,8 @@ proc builtinPresets*(): seq[Preset] =
                       fields: @[("OSD/Class", cls), ("OSD/TargetedTeams", "Konoko")])
   for (group, cls, scale) in Particles:
     # Flags 12: created with the level, as the game's always-on particles are.
-    var p = Preset(group: "Particles: " & group, label: cls, tag: "PART",
+    let heading = if group == "Game decals": group else: "Particles: " & group
+    var p = Preset(group: heading, label: cls, tag: "PART",
                    fields: @[("OSD/Class", cls), ("OSD/Flags", "12"), ("OSD/DecalScale", scale)])
     if cls in DecalTextures: p.oniFiles = @["TXMP" & DecalTextures[cls] & ".oni"]
     if not cls.startsWith("d_"): p.fields.add ("OSD/Tag", AutoStartTag)

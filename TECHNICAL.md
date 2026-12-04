@@ -82,6 +82,28 @@ and every `vendor/*` path by hand: `config.nims` breaks under `--os:windows`) an
 reading the C that `--compileOnly` generates (its `nimLoadLibrary` calls must name only
 Windows' DLLs); the workflow's start check is the one run on Windows.
 
+## Hidden things
+
+Whatever is hidden in Catwalk is left out of the game. Hidden pieces are marked in geometry.json (`"h": true` on the piece);
+hidden objects (`[tag, id]`, lights too) and the Map panel's hidden layers (`GEOM`, an
+object tag, or `DECAL` for decals, see Decals) are in `hidden.json`, written on every save
+and removed when nothing is hidden.
+Hiding or showing is an unsaved change, so Build (which saves first) always sees it.
+
+- Build (project.nim): `builtGeometry` drops the faces of hidden pieces, of hidden
+  objects (by objectCode) and, with `GEOM` hidden, all of them (`withoutHidden`, which
+  keeps pieces and points so group and piece numbers still match). `classSources` compiles
+  each object list without its hidden objects; doors, light ambients, light sounds,
+  respawn times, console messages and autostart particles skip them too. A game level's
+  environment is rebuilt when something hidden owns geometry, even with its geometry
+  unedited. The build log says what was left out.
+- Face numbers in the build log are the editor's (`BuiltGeometry.oldIndex`), so its
+  Issues still link to the right face; the editor's own checks skip what's left out.
+- Spinning groups turn around the center of all their faces and particles, hidden ones
+  too (as the editor shows them), then lose the hidden ones.
+- Bake light: hidden lights don't light; hidden pieces cast no shadow, bounce and emit
+  nothing and keep their colors (lighting.nim `inHiddenPiece`).
+
 ## Limits
 
 - CSG works on convex brushes only (brushes you draw, or pieces shaped like one).
@@ -140,11 +162,234 @@ Windows' DLLs); the workflow's start check is the one run on Windows.
   from a leaf face (some furniture strips) or a sloped one can still be left out:
   check a built level with `tools/octree_scan.py <project>/build/geometry/xml/AKEV<name>.xml`.
 
-## Models as furniture
+## .bslx scripts
 
-File > Import > Models as furniture (src/modelimport.nim; MCP `import_model`) makes each
-file a FURN object owning the model's faces, as the game's own furniture is made (there
-are no furniture classes; the class is the file's name).
+A `.bslx` in `IGMD/<env>/` is BSL with more to it (src/bslx.nim; the language is in
+[docs/bslx.md](docs/bslx.md)). Build compiles every `.bslx` of the level together into a `.bsl`
+of the same name (a `.bsl` already named so is an error) before it adds the level's fog and
+music to `main()`; the game, Oni.exe and players need nothing new. The Scripts panel checks
+`.bslx` with the same compiler as you type, and its BSL preview (status bar) shows the `.bsl`
+Build writes, keeping the last error-free one while the file has errors.
+
+The output uses only forms that ran right in retail Oni.exe (hidden runs, 2026-11-20 and -29):
+
+- No `var` in function bodies: running one makes every skipped assignment run until the
+  script sleeps. Locals and the compiler's own values are extra trailing parameters (callers
+  leave them out, so they start at 0), past 8 parameters globals of that function, `main`'s
+  always globals. A function with no parameters of its own gets `string bx_name` first, for
+  the character name callbacks pass.
+- No `else` and no nested `{ }` (else also runs when the taken branch holds an `if`; the 7th
+  nested brace crashes): each block keeps whether it runs in an int flag, and its statements
+  are `if (flag) statement;`. An early `return` clears the flags of the blocks around it; the
+  function's only `return` is its last line.
+- One operation per line into temporaries (the evaluator pops one operator, takes 4, and a
+  call inside an argument list replaces the outer call), ints made floats before mixing,
+  bools stored as ints (bool variables keep 3 garbage bytes), operators spaced (`x-1` doesn't
+  lex). `&&`, `||`, `and`, `or` and `?:` evaluate only the side they need.
+- A `.bslx` function a plain `.bsl` calls gets a wrapper that detects that caller's `var`
+  (a skipped assignment that ran) and then runs the body through `fork`, which starts clean.
+- Checked at Build: calls nesting past 6 per script (commands count), 8192 words per file
+  (big files are split into `_partN.bsl`), the level's 32 KB word table, names the game
+  reads as numbers (`f1x`), unknown commands and argument types.
+
+## Decals
+
+A decal is a PART whose class has `Appearance/DisplayType` Decal (44 of level 0's 921
+classes, all named `d_*`). levelobjects.nim `decalInfo` reads that (and the class's
+Scale/YScale) from the project's `classes/` then the particle cache, falling back to the
+`d_` prefix before the cache exists; `layer` puts decals in the `DECAL` layer (no object
+type of its own: visibility, locks, gizmo types, Build's `leftOut` and the browser's
+Decals heading all go by layer).
+
+The game (OniFoxed BFW_EnvParticle.c `EPrNewDecal`, BFW_Particle3.c, BFW_Decal.c
+`P3rCreateDecal`): a ray along the object's -Y, 10 units (`EPcDecal_FindWallDistance`),
+skipping NoCollision/NoObjectCollision faces; no hit, or a NoDecals face, means no decal.
+The decal lies on the hit face's plane, up = the object's +Z, right = normal x up, half
+extents Scale x DecalScale.x and YScale x DecalScale.y, u = 0 at +right. appstate.nim
+`decalLanding` does the same (from half a unit in front: 3 of Level1's 119 decals sit
+up to 0.43 inside their wall), cached per geometry version and pose, a few per frame;
+viewtools.nim draws it and findIssues warns. The realtime preview drops decals with no
+wall in reach and draws U along -X (it was mirrored before 2026-12-04).
+
+Decals draw without Realtime preview too: `updateParticles` runs the visible decal objects
+(`ParticleSource.decal`) whenever their layer shows, and the rest only with it on (a switch
+starts the sim over). In the game a decal is a few wall triangles made once (P3rCreateDecal
+clips the quad to the faces it covers), drawn with the level; here it's one textured quad,
+less than a single level face's worth of work, and its wall ray runs once. P3rCreateDecal
+reads Scale, YScale, Alpha and Tint once; particlesim rolls a decal's look once too (seeded
+by its object, so a restart keeps it), not per frame: d__BULLETHOLE's and d__PHASEBURN2's
+random Scale and Alpha made them flicker. The gizmo frame takes a random range's Max
+(a bell curve's mean + 2 deviations). Level decal textures are extracted from `oni/` one
+by one as they turn up (placing a game decal copies its TXMP in), and again when the TXMP
+is newer than the extracted copy; the sim belongs to one project's `oni/` folder.
+
+Picking (appstate.nim `decalPickRay`, used by `candidates`, `pickAt`): not the particle box
+(1.5 + 1 around the origin: small next to most decals, and reaching into the wall, so a
+paint selection crossing a decal's picture picked the wall). A decal is hit on its
+landing rectangle 0.05 off the wall (before the wall from in front, after it from behind)
+or in the box from the object back to 0.05 short of the wall; 2D views give the
+rectangle half a unit each way, as they see walls edge-on. `decalBounds` (the drawn
+gizmo's box) stands in for pickBox for 2D area picking and rectangle selection; pickBox
+itself is unchanged (rotation pivots, focus, group bounds). A paint selection that starts
+on a decal (`Drag.paintDecals`) adds only decals: painting from one to the next crosses
+their wall, which TrenchBroom's rule (every node under the mouse) would select too.
+
+Dropping from the Entity Browser (viewtools.nim dkPlace): up the surface where
+|normal.y| < 0.99, else the world axis nearest the camera's level forward on a floor and
+nearest its level backward on a ceiling, which is what reads upright on screen (a
+ceiling's far side is toward the bottom of the screen). `decalUp`; it used to take the
+mouse ray, so a decal on a floor turned as it followed the mouse, and ceilings came out
+upside down. Alt
+holds it at `placeAt` and turns it about `placeN` toward the mouse (`placeTurn`, rotate
+tool steps, 6 px dead zone); the turn stays when Alt is let go.
+
+Light (OniFoxed BFW_Decal.c; the retail decompile's FUN_0044f070 is the same: the lighting
+flag from decal flag 0x10, then each vertex's shade or 0xffffffff): `P3gDecalDoLighting =
+!(flags & FullBright)`, FullBright being the class's DecalFullBrightness. Lit, each decal
+point takes the hit quad's (and each wrapped quad's) corner shades, `m3Quad.shades`, by
+barycentric interpolation over the quad's 0/1/2 or 0/2/3 triangle; unlit, white. They're
+copied into the decal when it's made, so Arklite's vertex_light.c, which rewrites the AGQG
+corner colors every frame, never reaches a decal. MSrGeomContext_Method_Decal_Draw sets the
+decal's Tint as the constant color and draws split-vertex triangles; OpenGL's
+`_geom_draw_mode_split` (gl_geometry_draw_method.c `SUBMIT_COLOR_SPLIT`) sends each vertex's
+shade with glColor4ub, which replaces that constant color: on the PC the tint never shows,
+only the alpha. particlesim.nim `shadeDecal` samples the wall on a grid over the decal
+(cells at most 2 units, 32 a side at most): from half a unit in front, the first face
+facing the decal's wall (dot > 0.5), its `shownColor` (what Build writes as the quad's
+shades: baked color, Unlit, tint) across the fan triangle holding the point, as the views
+draw that face; a point over no face takes the nearest spot of the wall (`wallFace`). Gouraud
+within a face is linear, so a cell inside one triangle matches exactly. The shades are
+recomputed when the decal moves or resizes and when the level changes (`updateGrid` also
+sends placed decals back to their objects to find their walls again: an edit or a bake).
+render.nim draws a lit decal as that grid, its colors times the texture, with the view's
+Brightness as the walls get it (`uGain` in the decal pass), and flat white for a full
+bright class, the Unlit and Solid modes and View > Render > Unlit decals
+(`ViewOptions.decalsUnlit`, kept in layout.json; Take Photo ignores it).
+
+A decal's Unlit row in Properties is its class's `Appearance/DecalFullBrightness`, the
+game's only switch for it: one undo step on the class, so every decal of that class
+follows. A stock class edited this way builds as `<name>_cw` like any edited particle
+class; an imported one (`d_CW_`, only in the project's classes/) opens in the Classes
+panel too, with no "Use game values" (its classOrig is "").
+
+Import (project.nim `importDecalsJob`, MCP `import_decals`): the picture fitted to powers
+of 2 (`decals/CW_DC_<NAME>.tga`, a square preview PNG and a JSON with the class, texture,
+source and starting half size), `-create:txmp` into `oni/` as BGRA4444 if any pixel is
+see-through, else BGR555 (the stock decals' formats), and `classes/BINA3RAPd_cw_<name>.xml`
+from the stock decal layout (every stock decal is d_WH_DCTRBND but its name and
+texture). TexGeom is 32 bytes, so `CW_DC_<NAME>` stays within 31 characters. The class
+is new to level 0, so Build packs it as an edited class (`d_CW_<NAME>_cw`); the texture is
+the project's own and ships as is.
+
+## Animated textures
+
+Oni keeps a texture's animation in the texture: TXMP +0x94 links a TXAN (+0x14 ticks per
+frame, +0x1c frame count, +0x20 the frames' TXMP links, the first being the texture itself),
+and the TXMP's flags (+0x88) say how it plays: bit 6 PingPong (OniSplit `AnimBackToBack`),
+7 RandomFrame (`AnimRandom`), 8 RandomStart (`AnimUseLocalTime`), 14 DontAnimate
+(`AnimIgnoreGlobalTime`). The game picks the frame wherever the texture is drawn
+(M3rDraw_State_Commit -> M3iResolveTexture), walls and decals alike; RandomStart adds a
+per-particle offset that walls don't have.
+
+The game's wall textures with an animation: ENV_GAS06 (level 10), GOO (3), GOO2 (13),
+NEWSGUY02 (12), PROP (6); ROTORBLADES (8, 19) is a model's. Level 0's 53 are particle and
+console textures.
+
+`-extract:dae` writes only the first frame, so texanim.nim reads the others straight from
+the level's .dat/.raw and keeps them beside the TGA: `<dir>/anim/<NAME>/anim.json` (ticks,
+frames, flags, source level) and `<k>.tga` for k >= 1 (checked pixel for pixel against
+OniSplit's `-extract:xml`). Lists of a folder's textures (`*.tga`) don't see them. They
+are written for the Texture Browser's level collections (marker `.anim`), for a project
+made from a game level, and for a new level's textures; adoptTexture copies them with
+the texture, dropUnusedAdopted removes them. A project from before (marker `env/images/.anim`
+missing) reads its own level's once, and takes a collection's for any texture whose TGA
+is the same bytes.
+
+The views load the frames as textures of their own (render.nim `texAnims`) and bind the
+one `frameAt` picks at draw time: on the game's 60ths of a second, always, as decals
+with an animated texture already played in the particle sim. The Texture Browser's
+Animated button lists them; their tiles show the frame count, their tip the frame rate.
+
+Build leaves the game's textures out of the package (dropGameTextures) and the game lends
+its own, frames and all: Arklite keeps the TXMP and TXAN instances of the levels named in
+level.ini `[textures] levels=` (checked in the game: NEWSGUY02 on a wall plays). A texture
+with frames that the game doesn't have (anim.json level 0) is made again after
+`-create:level` from OniSplit's XML of the one-frame version plus the frames, `<Speed>`
+and the flags (`animatedTextureSteps`).
+
+## Texture filters
+
+A texture can have a filter (texfilter.nim): scan lines (evenly spaced lines drifting down
+or up) and a sweep line (one line crossing the texture, then waiting Interval seconds),
+each with thickness, feather, speed, color, opacity and a layer mode (Normal, Add,
+Multiply, Screen, Overlay, Difference); the scan lines also have their spacing. Properties
+shows them under a selected face's texture, and under a decal's texture (its class's
+TexGeom); the Texture Browser marks filtered textures "Filter". They are saved in
+project.json `textureFilters` by texture name, as the level's settings are (one undo step
+per change), in texture heights (speed: heights a second), shown in the texture's pixels.
+
+Oni draws with fixed-function OpenGL, so Arklite (texture_filter.c) doesn't change how a
+surface is drawn: every frame it draws the texture itself again on the GPU, its own pixels
+(read back once) with the lines over them, into the GL texture Oni binds; walls, decals,
+furniture and animation frames then show it, lit, fogged and blended by Oni as before.
+The views do the same (render.nim `updateFilters`: a copy per filtered texture or frame,
+which `shownTexture` binds), with the same shader (`FilterGlsl`) and uniforms
+(`filterUniforms`); texture_filter.c has copies of both. "Down" is from the picture's top
+row; the game and the views agree on it (checked on a decal: the band moves the same way).
+While a filtered texture is in view, frames come 60 times a second instead of 10.
+
+Build writes `texfilters.bin` (magic `CWTF`, version 1, then one 104-byte record per
+texture with a filter on: TXMP name char[32], scan lines spacing/thickness/feather/speed
+(+ down), color, opacity, layer mode, sweep thickness/feather/speed/interval, color,
+opacity, layer mode). Arklite filters every loaded TXMP of that name (the level's, level
+0's, the lent game levels') and its animation frames; the clock is the PC's, stopped while
+the game is paused.
+
+## Ratio locks
+
+Every vector field that isn't a color has a lock (panels.nim, "ratio locks"): the Entity
+tab's pose rows, `isVecField` rows (three numbers: Center, Box Min/Max, Size, a patrol
+point's Point; attributes count too now, colors by name stay out), `fkPair` (DecalScale),
+`tripleOf` rows (three number fields named stem+X/Y/Z on one element or as attributes:
+patrol X/Y/Z, emitter Offset X/Y/Z, MoveDrift DirX/Y/Z; AvoidWalls' AxisX/Y/Z name
+variables, so they're text and have none; the lock shows on the X row), the Face tab's
+Shift and Scale, and the tool strip's x y z fields (Move by, Spin anchor, Rotate center,
+Scale furniture by, Scale objects). The key is the field's, for every object: "Position",
+"Rotation", "Scale", "<TAG> <path without indices>[ .attr]", "<TAG> <stem path>XYZ",
+"Face Shift", "Face Scale", "Tool <field>"; `App.ratioLocks`, saved in layout.json.
+
+appstate.nim `keepRatio`: component i set, the others times the same factor; from 0 only i
+changes, unless all were 0 (they stay alike); the factor stops where any component would
+leave the field's range (Scale: MinScale..MaxScale), so the ratio holds at the limits.
+Several objects: each scales its own. Locked Face fields drop `live` (a keystroke's "0" on
+the way to "0.5" would zero the ratio); a tool strip field compares its text with what it
+held when focused and scales only when one number changed. Handles: the furniture scale
+gizmo behaves as with Shift; `keepVolumeRatio` (viewtools.nim) keeps a TRGV Size's ratio,
+the axis that changed most leading and the others growing about their middle, and scales
+a sound's Box Min or Max as a whole; the UV view's grid-line scale and outline resize act
+as with Shift. The UV view's Grid (line counts) is a setting, not a vector: no lock.
+
+## Imported models
+
+File > Import > Models (src/modelimport.nim; MCP `import_model`) makes each file a FURN
+object owning the model's faces, as the game's own furniture is made (there are no
+furniture classes; the class is the file's name), or, with Import as: Level geometry
+(MCP `"as": "geometry"`), one new piece of the level's own geometry
+(appstate.addImportedGeometry).
+
+- Furniture or geometry: the faces are the same; geometry drops the Furniture and
+  NoOcclusion flags and has no owner. Oni's visibility rays stop at any quad without
+  NoOcclusion (BFW_Akira_Render.c, AKcGQ_Flag_Occlude_Skip), so geometry hides what's
+  behind it and furniture never does; sound occlusion also treats furniture apart
+  (Oni_Sound2.c). The renderer draws at most 8192 visible quads a frame
+  (AKcMaxVisibleGQs; the rest are dropped). Measured 2026-12-01 (software-rendered
+  hidden Oni, uncapped): a 300 x 120 wall in front of 8 hidden 8690-quad models, as
+  geometry 724 FPS; as furniture 170 FPS, with only the first model drawn and the wall
+  itself dropped. Geometry faces are edited face by face (face tool, clip, CSG); furniture
+  moves, turns, scales and tints as one object.
+- Each geometry face carries the model's name (Face.model, geometry.json `md`), kept by
+  copies, cuts, clips and CSG pieces (FaceAttr.model), not by brushes drawn in a face's
+  look (faceTemplate drops it). It is the model's key in the credits.
 
 - Formats: OBJ + MTL (`map_Kd`, `Kd`; a Blender MTL's colors are linear and converted to
   sRGB), glTF 2.0 (.gltf with its .bin or data URIs, .glb; node transforms, sparse
@@ -193,16 +438,77 @@ are no furniture classes; the class is the file's name).
   each texture into the project as a custom texture, or renames it `_2`, ... when the
   project has a different picture by that name, and points the faces at the new name.
 - Credits (src/credits.nim): the import window's Credits text is kept per furniture class
-  in project.json `credits` ({text, file}; blank lines dropped, they end an entry).
-  appstate.syncCredits runs each frame on a new objEpoch (every edit, undo, redo, load)
-  and makes `<project>/Third-party licenses.txt` list the credited classes that have FURN
-  objects: blocks are split by blank lines, a block starting `Model: <class>` is Catwalk's
+  (or geometry model name) in project.json `credits` ({text, file}; blank lines dropped,
+  they end an entry). appstate.syncCredits runs each frame on a new objEpoch (every edit,
+  undo, redo, load) and makes `<project>/Third-party licenses.txt` list the credited
+  classes that have FURN objects or faces (creditedModels): blocks are split by blank lines, a block starting `Model: <class>` is Catwalk's
   (added or removed, never rewritten), any other is the user's and stays; the file is
   deleted when empty. Additions and removals go to the Console. A credited import takes
-  `<class>_2`, ... when the class is already used by a differently credited model
+  `<class>_2`, ... when the class or model name is already used by a differently credited model
   (creditedClass), so two `scene.gltf` downloads don't share one entry. entry.json keeps
   the credit; placing from the Entity Browser adds it to the project when the class has
   none. Build copies the file into the CustomLevels folder (or removes a stale one).
+
+## TrenchBroom maps
+
+File > Import > TrenchBroom map (src/tbmap.nim; MCP `import_map`) adds a .map file's
+brushes to the open level where the map has them, as one undo step
+(appstate.addTbMap), and selects them.
+
+- Reading follows TrenchBroom's StandardMapParser: Standard and Valve 220 faces; the
+  numbers Quake 2/3, Hexen 2 and Daikatana add after a face are passed over; brush
+  primitives (brushDef) and patches (patchDef2/3) are left out and counted. Face points
+  snap to whole numbers within 0.001 (vm::correct); a face's outward normal is
+  (p3 - p1) x (p2 - p1).
+- Brushes are solved in float64 in TrenchBroom units (tbmap.tbSolid: corners of every
+  three planes inside all of them within 0.001), then scaled. geomops.solidFromPlanes
+  wasn't used: it works in float32 Oni units and merges corners 0.1 apart, which after
+  the scale bent and dented faces of small round brushes and gave linked copies different
+  corners (LevelTwo: 7 bad faces; an arc's copies 3912 vs 3900 corners). Corners closer
+  than 0.01 Oni units are one (Catwalk calls corners within 0.001 a repeated corner).
+- Axes and scale: TrenchBroom (x, y, z) is Oni (x, z, -y) times the scale (Oni units per
+  TrenchBroom unit, default 0.25). A turn, not a mirror, so faces keep their winding.
+- UVs as UvCoordSystem::uvCoords: ((p . u) / scale.u + offset.u) / picture width, same
+  for v, in TrenchBroom units before scaling, so a texture covers the same part of each
+  face at any scale. A scale within 0.001 of 0 counts as 1 (safeScale). Standard faces
+  take ParaxialUvCoordSystem's axes (first base normal with the greatest dot, turned by
+  the rotation around v x u). Checked against qbsp's rotation (200,000 random faces,
+  within TrenchBroom's own 0.001 rounding) and against map2glb renders in Blender.
+- Groups: func_group with `_tb_type` `_tb_group` (`_tb_name`, parent `_tb_group`,
+  `_tb_linked_group_id`, `_tb_transformation` row-major 4x4, converted as R A R^-1 and
+  s R t). The map stores every linked copy's brushes in world space, so they're read as
+  they are; the transformation only becomes Group.xform. Link ids become new Catwalk
+  links per import, so importing a map twice doesn't link the two. Open groups are closed
+  first, or the whole map would go into one (and its linked copies).
+- Layers (`_tb_layer`, the outermost group or entity names it; loose brushes are inside
+  the layer's entity): hidden layers' brushes start hidden (Piece.hidden, saved, so they
+  stay out of the build: see "Hidden things");
+  `_tb_layer_omit_from_export` layers are left out.
+- Textures: CW_<last part of the name> (pictures.safeName), fitted to 256, saved with
+  modelimport.saveTexture (an identical picture already in the project is reused).
+  Looked up in the dialog's folder, then the map's game (`// Game:` header,
+  TrenchBroom's Preferences.json `Games/<game>/Path` plus the `root` of its
+  GameConfig.cfg materials, else `textures`), then `textures` next to the map and two
+  folders up. Not found: a 64x64 checkerboard under the same name. WAD textures aren't
+  read.
+- Tool textures by name: skip, nodraw, caulk, clip, playerclip, monsterclip, botclip:
+  Invisible; hint, hintskip, origin, trigger: Invisible + No collision. A brush entity's
+  `collision_preset` "NoCollision" (the Generic game's UE collision property) gives No
+  collision. Point entities aren't imported (listed in the Console).
+- Linked groups (groups.nim) got cheaper for maps with hundreds of copies: faceSig hashes
+  the numbers instead of writing them as text, linkedSig takes each group's pieces from
+  GroupIndex.groupPieces instead of walking every piece, and subtree walks down a
+  children table instead of calling inside() (groupAt is a linear search) for every
+  group. On LevelTwo (279 linked copies) an edit went from about 300 to 100 ms (as
+  without links).
+
+Verified on LevelTwo.map (8031 brushes, 620 entities, 367 groups, 43 link sets):
+headless (tmp/tbmap/t: every brush closed and convex, no face problems but splits of
+faces over 4 corners, every linked copy on its copies through their xforms); GUI rig
+tmp/tbmap/rig (nested KWin cw-tbmap, MCP 47491): dialog with libei typing, import in
+1-2 s, undo/redo, an edit inside an open linked copy reaching the other three, Build
+(OniSplit, 60697 quads). Its look matches a Blender render of map2glb's GLB from the same
+camera. Not run in the game.
 
 ## High-to-Low Poly Converter
 
@@ -252,6 +558,21 @@ Import passes all the pieces (of every model) to one importModels call, so they 
 by side. The three windows' file fields hold one path, or several each in quotes
 (panels.fileListText / parseFileList).
 
+## Model Resizer
+
+Run > Add-Ons > Model Resizer (src/resizemodel.nim) writes each model scaled about the
+file's origin as an OBJ + MTL (lowpoly.writeObj, first line "... by Catwalk's Model
+Resizer"), as `catwalk --resize percent|height|width|depth VALUE RESULT.json WORK SRC DST
+[SRC DST ...]`. Sizes are Oni units as the import measures them: modelimport.modelSize,
+the bounds of the faces' points times unit times OniUnitsPerMeter. Height, width and
+depth set Y, X and Z; the factor is VALUE over that side, the same on all three axes,
+so normals and UVs stay. A flat model (that side under 1e-6) fails with its error.
+`catwalk --count-triangles` also writes each model's size ("sizes"), so the dialog's
+list shows each model's size now and after, and picking a side starts it at the first
+model's. Several models go into the output folder as `<name>_resized.obj`
+(panels.outputPairs, shared with the converter's `_low`); an existing output asks once
+more, a source is never replaced.
+
 - Quadric error half-edge collapse (Garland & Heckbert 1997): a point moves onto a
   neighbor, so every kept corner keeps its own UV, normal and color. Corners are wedges
   (point + UV + normal + color + material); a collapse must map each wedge of the point
@@ -265,6 +586,60 @@ by side. The three windows' file fields hold one path, or several each in quotes
   modelimport.flatConvex (the import's test, in Oni units) accepts them.
 - 62,976-triangle Suzanne (Smart UV Project): 3% in ~0.7 s, texture layout intact in a
   Blender render; heavily seamed models stop above the target (the Console says so).
+
+## Level Rescale
+
+Run > Add-Ons > Level Rescale (panels.drawRescaleLevel, appstate.rescaleLevel; MCP
+`rescale_level`) scales the whole level k times about an anchor, as one undo step:
+hidden and locked parts too. The anchor is the world origin, a corner of the box around
+the visible geometry (appstate.levelBounds: no hidden pieces, hidden objects' faces,
+hidden markers or invisible faces; min or max per axis), or the one selected object's
+position. Every point goes through p' = c + (p - c) k in float64 and is stored as float32.
+
+- Scaled: every face's points except those of objects that keep their size, with UVs
+  kept, so textures scale with the faces; an emissive face's radius. Furniture: position
+  scaled, its Scale field times k (clamped to MinScale..MaxScale, a warning when that cuts
+  it), its geometry already scaled with the rest. In object data: SNDG Box Min/Max, TRGV
+  Size, PART DecalScale, light Radius, PATR `Point` attributes (world points of
+  MoveToPoint, MoveThroughPoint, LookAtPoint). The project's soft shadows distance
+  (an extra ckProject step in the same command).
+- Moved only: every other object (characters, flags, weapons, power-ups, neutrals,
+  particles' emitters...) at its scaled position, rotation kept. Doors, consoles,
+  turrets and laser triggers are class models of a fixed size: their geometry moves
+  rigidly with them (setPose; detachPoints first, so shared corners stay with the
+  scaled side), a door's Center with it. Ranges that measure against characters stay:
+  NEUT Ranges, DOOR SquaredActivationRadius, light sound radii, patrol Distance.
+- Groups: every xform becomes S * xform (S the scale about c; open groups are closed
+  first). linkedSig sees a new xform, so syncLinkedGroups doesn't take the change for an
+  edit inside a linked copy.
+- Geometry.mapScales: each TrenchBroom import (appstate.addTbMap) records its file and
+  scale; a rescale multiplies them (12 significant digits). The dialog's "TrenchBroom map
+  scale" takes k = new / now, now from the picked map's record, so a map imported at
+  0.075 goes to 0.05 by k = 2/3 instead of 0.05 on top of 0.075. Maps imported before
+  this was recorded: type the scale they were imported at. Kept with the geometry
+  (geometry.json "mapScales"), so undo takes them back with the faces.
+- Game levels (not scratch): Build still reads the original level's AI rooms
+  (Project.bnvDae) and its AKEV, which a rescale doesn't touch. Geometry.origScale and
+  origOffset (geometry.json "orig") record where the rescales put them (p s + t,
+  composed: s' = s k, t' = t k + c (1 - k)). Build writes a scaled copy of the rooms
+  (collada.rescaledDae: position sources and node translations times s, matrix
+  translations times s, a translate t first in each top-level node; image paths made
+  relative to the copy) into build/geometry/rooms, and puts the original AKEV's points
+  through the same transform before remapLevelLinks matches door frames by corners.
+  The views draw the rooms scaled the same way (appstate.refreshRooms, reread when the
+  transform changes, undo included).
+- The 3D cameras' positions and the 2D views' focus and zoom go through the same scale,
+  so the views show the same spot.
+
+Verified (rig tmp/rescale/rig, nested KWin cw-rescale, MCP 47493): LevelTwo.map imported
+at 0.075, rescaled to 0.05: every point equals float32(p * 2/3) of the 0.075 import, UVs
+and faces unchanged, the 279 linked copies still on their xforms (linkcheck.py). A fresh
+import at 0.05 has ~1000 fewer sliver faces (the importer merges corners within 0.01 Oni
+units, a different TrenchBroom distance at each scale). Undo and redo give geometry.json
+back byte for byte. Level1 at 0.5 about Konoko: furniture Scale 0.5, sound boxes, trigger
+volumes and decals halved, door Centers kept 16.5 above their doors; Build: OniSplit read
+the 240 scaled rooms (within 1e-6 of the original times 0.5 plus the offset), all 29
+doors matched their frames. Dialog with libei clicks and typing. Not run in the game.
 
 ## Logs and crash reports
 

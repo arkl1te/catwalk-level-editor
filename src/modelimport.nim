@@ -957,6 +957,17 @@ proc readModel*(path, work: string): Model =
   of ".fbx": readFbx(path, work)
   else: raise newException(ValueError, "not a model Catwalk reads (" & ModelFormats.join(", ") & ")")
 
+proc modelSize*(m: Model): Vec3 =
+  ## m's bounds in Oni units, as the import measures them (zero when it has no faces).
+  var lo = vec3(Inf.float32)
+  var hi = vec3(-Inf.float32)
+  for p in m.polys:
+    for q in p.pos:
+      lo = min(lo, q)
+      hi = max(hi, q)
+  if lo.x > hi.x: return vec3(0)
+  (hi - lo) * (m.unit * OniUnitsPerMeter)
+
 # --- faces ----------------------------------------------------------------------------------------
 
 proc newell(ps: seq[Vec3]): Vec3 =
@@ -1143,7 +1154,11 @@ proc fitted(img: TgaImage): TgaImage =
   let (w, h) = fittedSize(img.width, img.height, ModelTextureSide)
   img.resized(w, h)
 
-proc saveTexture(p: Project, base: string, img: TgaImage, work: string, made: var seq[string]): string =
+proc fittedModelTexture*(img: TgaImage): TgaImage =
+  ## A picture as imported textures are: fitted to ModelTextureSide.
+  img.fitted
+
+proc saveTexture*(p: Project, base: string, img: TgaImage, work: string, made: var seq[string]): string =
   ## img as a texture of the project named base (or base_2, ...), unless an
   ## identical one is there already: then that one's name.
   let tmp = work / "texture.tga"

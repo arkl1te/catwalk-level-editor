@@ -11,6 +11,7 @@ import project, camera, render, appstate, viewtools, panels, objtemplates, music
 from library import renderPreviewsCli
 from lowpoly import lowPolyCli, countTrianglesCli
 from splitmodel import splitCli
+from resizemodel import resizeCli
 from fieldchoices import SoundGroup
 
 template staticBytes(path: string): untyped =
@@ -66,13 +67,15 @@ proc frame(a: App) =
         # Each import's dialog opens next time where this one took its files
         # (for a picked folder: the folder holding it).
         case purpose
-        of "textures", "texfile", "texfolder", "sky", "sounds", "models", "skysource":
+        of "textures", "texfile", "texfolder", "sky", "sounds", "models", "skysource", "decals":
           a.cfg.noteImportDir(purpose, dir.parentDir)
-        of "modelfile", "lowpolysrc", "lowpolyout", "lowpolyoutdir", "splitsrc", "splitout": a.cfg.noteImportDir("models", dir.parentDir)
+        of "modelfile", "lowpolysrc", "lowpolyout", "lowpolyoutdir", "splitsrc", "splitout", "resizesrc", "resizeout", "resizeoutdir": a.cfg.noteImportDir("models", dir.parentDir)
         of "fieldsound": a.cfg.noteImportDir("sounds", dir.parentDir)
+        of "tbmapfile": a.cfg.noteImportDir("maps", dir.parentDir)
         else: discard
         case purpose
         of "textures": a.importTextures(res)
+        of "decals": a.importDecals(res)
         of "texfile", "texfolder": a.addTextureSource(dir)
         of "texorigin": a.texOriginPicked(dir)
         of "sounds": a.importSounds(res)
@@ -85,6 +88,12 @@ proc frame(a: App) =
         of "modelfile":
           a.modelImportFile = fileListText(res)
           a.modelImportError = ""
+        of "tbmapfile":
+          a.tbMapFile = dir
+          a.tbMapError = ""
+        of "tbmaptextures":
+          a.tbMapTextures = dir
+          a.tbMapError = ""
         of "lowpolysrc":
           a.lowPolyFile = fileListText(res)
           a.lowPolyListScroll = 0
@@ -107,6 +116,20 @@ proc frame(a: App) =
           a.splitOutTyped = true
           a.splitOutMany = parseFileList(a.splitFile).len > 1
           a.splitError = ""
+        of "resizesrc":
+          a.resizeFile = fileListText(res)
+          a.resizeListScroll = 0
+          a.resizeError = ""
+        of "resizeout":
+          a.resizeOut = if dir.splitFile.ext.len == 0: dir & ".obj" else: dir
+          a.resizeOutTyped = true
+          a.resizeOutMany = false
+          a.resizeError = ""
+        of "resizeoutdir":
+          a.resizeOut = dir
+          a.resizeOutTyped = true
+          a.resizeOutMany = true
+          a.resizeError = ""
         of "setupae", "setupgame": a.setupPicked(purpose, dir)
         of "screenshot":
           # Read from this frame, once it's drawn.
@@ -118,14 +141,14 @@ proc frame(a: App) =
           a.pendingSave = (purpose, dir)
           if a.busy: a.say("Saving after " & a.job.title & " finishes")
         else: a.whenSaved(proc() = a.openProjectDir(dir))
-  # Models to import (the High-to-Low Poly Converter's and Model Splitter's Import), once their job is done.
+  # Models to import (the High-to-Low Poly Converter's, Model Splitter's and Model Resizer's Import), once their job is done.
   if a.pendingModelImports.len > 0 and not a.busy and a.proj != nil:
     let (files, credit) = a.pendingModelImports[0]
     a.pendingModelImports.delete(0)
     a.importModels(files, credit = credit)
   a.syncCredits()
-  # Triangle counts still running after the converter closed: collect them.
-  if a.triangleCounting != nil and not a.lowPolyOpen: a.pollTriangleCounts(@[])
+  # Triangle counts still running after the converter or resizer closed: collect them.
+  if a.triangleCounting != nil and not a.lowPolyOpen and not a.resizeOpen: a.pollTriangleCounts(@[])
   if a.pendingSave[0].len > 0 and not a.busy:
     let (purpose, dir) = a.pendingSave
     a.pendingSave = ("", "")
@@ -164,8 +187,11 @@ proc frame(a: App) =
   a.drawNamePrompt()
   a.drawSkyConvert()
   a.drawModelImport()
+  a.drawTbMapImport()
   a.drawLowPoly()
   a.drawSplitModel()
+  a.drawResizeModel()
+  a.drawRescaleLevel()
   a.drawSkyImport()
   a.drawAeMapImport()
   a.drawAmbientEditor()
@@ -176,6 +202,10 @@ proc frame(a: App) =
     a.drawPanels(panelsR)
   a.drawStatus()
   a.updateRealtime()
+  # Animated textures (texanim.nim) play on the game's 60ths of a second, as
+  # decals with one do (the particle sim): at the idle frame rate (10 a second)
+  # when nothing else moves.
+  a.rend.animTicks = if a.proj != nil: int((epochTime() mod 86400) * 60) else: -1
   a.updateParticles()
   if a.proj != nil:
     if not ui.captured or a.drag.kind != dkNone: a.handleViews(dt)
@@ -231,6 +261,7 @@ proc frame(a: App) =
 # (timers, tooltips, the MCP server). In between the loop sleeps until input.
 
 const IdleFrame = 0.1   ## Seconds between frames when nothing moves.
+const FilterFrame = 1 / 60   ## Between frames while a filtered texture is shown (its lines move).
 var wake = true         ## Input arrived since the last frame.
 var idle = false        ## The last onFrame drew nothing.
 var lastDraw = 0.0
@@ -243,6 +274,11 @@ proc moving(a: App): bool =
     return true
   for b in Button:
     if a.window.buttonDown[b]: return true   # a key or button held: flying, dragging
+
+proc frameGap(a: App): float =
+  ## Seconds between frames when nothing else moves: texture filters' lines
+  ## move on their own while one is in view.
+  if a.rend != nil and a.rend.filterShown: FilterFrame else: IdleFrame
 
 when defined(windows):
   proc msgWaitForMultipleObjects(n: int32, handles: pointer, waitAll: int32, ms: int32,
@@ -316,6 +352,8 @@ proc main() =
     quit countTrianglesCli(args[1 .. ^1])
   if args.len > 0 and args[0] == "--split":    # The Model Splitter's work (splitmodel.nim).
     quit splitCli(args[1 .. ^1])
+  if args.len > 0 and args[0] == "--resize":   # The Model Resizer's work (resizemodel.nim).
+    quit resizeCli(args[1 .. ^1])
   if args.len > 0 and args[0] == "--render-previews":   # The library build's helpers.
     renderPreviewsCli(args[1 .. ^1])
     return
@@ -388,7 +426,7 @@ proc main() =
 
   a.window.onFrame = proc() =
     let now = epochTime()
-    if not wake and now - lastDraw < IdleFrame and not a.moving:
+    if not wake and now - lastDraw < a.frameGap and not a.moving:
       idle = true
       return
     idle = false
@@ -401,7 +439,7 @@ proc main() =
     profFrame()
   while true:
     pollEvents()
-    if idle and not wake: waitForInput(IdleFrame - (epochTime() - lastDraw))
+    if idle and not wake: waitForInput(a.frameGap - (epochTime() - lastDraw))
     discard a.menuSys.pollInput()
     # Menus close when the window loses focus. Re-checked every iteration, so
     # menus opened or kept open after the focus left still close; the grace

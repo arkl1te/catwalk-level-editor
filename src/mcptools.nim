@@ -4,7 +4,7 @@
 import std/[algorithm, base64, json, math, os, sequtils, sets, strformat, strutils, tables]
 import vmath, bumpy, pixie
 import appstate, camera, geometry, geomops, jobs, levelobjects, mcp, objtemplates, panels,
-       project, screenshot, viewtools
+       project, screenshot, viewtools, tbmap
 
 const
   DefaultLimit = 200
@@ -147,9 +147,10 @@ proc runMenuTool(a: App, j: JsonNode): JsonNode =
   found[0].action()
   %*{"ran": want}
 
-proc objectJson(o: LevelObject): JsonNode =
+proc objectJson(a: App, o: LevelObject): JsonNode =
+  ## hidden: it can't be seen (and Build leaves it out), by itself or by its layer.
   %*{"tag": o.tag, "id": o.id, "name": o.label, "pos": arr(o.pos), "rot": arr(o.rot),
-     "scale": arr(o.scale), "hidden": o.hidden, "selected": o.selected}
+     "scale": arr(o.scale), "hidden": not a.visible(o), "selected": o.selected}
 
 proc listObjects(a: App, j: JsonNode): JsonNode =
   a.needProject()
@@ -160,7 +161,7 @@ proc listObjects(a: App, j: JsonNode): JsonNode =
     if (tag.len == 0 or o.tag == tag) and (not onlySel or o.selected): hits.add o
   let (first, last) = paged(j, hits.len)
   var objs = newJArray()
-  for o in hits[first ..< last]: objs.add o.objectJson
+  for o in hits[first ..< last]: objs.add a.objectJson(o)
   %*{"total": hits.len, "objects": objs}
 
 proc fieldKey(f: ObjectField): string =
@@ -169,7 +170,7 @@ proc fieldKey(f: ObjectField): string =
 proc getObject(a: App, j: JsonNode): JsonNode =
   a.needProject()
   let o = a.findObject(j.strArg("tag"), j{"id"}.getInt)
-  result = o.objectJson
+  result = a.objectJson(o)
   var fields = newJObject()
   for f in o.fields: fields[f.fieldKey] = %f.value
   result["fields"] = fields
@@ -217,7 +218,7 @@ proc setObject(a: App, j: JsonNode): JsonNode =
         fail "Unknown surface flag " & name
       discard a.setObjectFlag(o, bit, on.getBool)
   a.push editCmd("Edit object", @[o], before, geoBefore, a.geo)
-  o.objectJson
+  a.objectJson(o)
 
 proc createObject(a: App, j: JsonNode): JsonNode =
   a.needProject()
@@ -225,7 +226,7 @@ proc createObject(a: App, j: JsonNode): JsonNode =
   if tag notin Templates: fail "Unknown object type " & tag
   let o = a.addObject(tag, j.vecArg("pos"))
   if j.hasKey("rot"): a.setPose(o, o.pos, j.vecArg("rot"))
-  o.objectJson
+  a.objectJson(o)
 
 proc faceBounds(g: Geometry, f: Face): (Vec3, Vec3) =
   var lo = g.points[f.verts[0]]
@@ -530,8 +531,34 @@ proc callTool(a: App, name: string, j: JsonNode): JsonNode =
       if not fileExists(f): fail "No such file: " & f
       paths.add f.absolutePath
     if paths.len == 0: fail "paths is required"
+    let kind = j{"as"}.getStr("furniture")
+    if kind notin ["furniture", "geometry"]: fail "as is furniture or geometry"
     a.importModels(paths, if j.hasKey("pos"): j.vecArg("pos") else: vec3(0, 0, 0), j.hasKey("pos"),
-                   credit = j{"credit"}.getStr)
+                   credit = j{"credit"}.getStr, asGeometry = kind == "geometry")
+    a.status
+  of "import_decals":
+    if a.proj == nil: fail "No project is open"
+    if a.busy: fail "Busy: " & a.job.title
+    var paths: seq[string]
+    for p in j{"paths"}.getElems:
+      let f = p.getStr.expandTilde
+      if not fileExists(f): fail "No such file: " & f
+      paths.add f.absolutePath
+    if paths.len == 0: fail "paths is required"
+    a.importDecals(paths)
+    a.status
+  of "import_map":
+    a.needGeometry()
+    if a.busy: fail "Busy: " & a.job.title
+    let f = j{"path"}.getStr.expandTilde
+    if f.len == 0: fail "path is required"
+    if not fileExists(f): fail "No such file: " & f
+    if not f.isTbMap: fail "Not a .map file: " & f
+    let scale = j{"scale"}.getFloat(DefaultTbScale.float)
+    if not (scale >= MinTbScale and scale <= MaxTbScale): fail &"scale goes from {MinTbScale} to {MaxTbScale}"
+    let tex = j{"textures"}.getStr.expandTilde
+    if tex.len > 0 and not dirExists(tex): fail "No such folder: " & tex
+    a.importTbMap(f.absolutePath, scale.float32, if tex.len > 0: tex.absolutePath else: "")
     a.status
   of "set_object": a.setObject(j)
   of "list_pieces": a.listPieces(j)
@@ -546,6 +573,45 @@ proc callTool(a: App, name: string, j: JsonNode): JsonNode =
     a.moveSelection(j.vecArg("offset"))
     a.status{"selection"}
   of "set_camera": a.setCamera(j)
+  of "rescale_level":
+    a.needGeometry()
+    if a.busy: fail "Busy: " & a.job.title
+    var k = j{"factor"}.getFloat(0)
+    if not j.hasKey("factor"):
+      if not j.hasKey("to"): fail "Give factor, or to (and from)"
+      var src = j{"from"}.getFloat(0)
+      if not j.hasKey("from"):
+        let want = j{"map"}.getStr
+        for m in a.geo.mapScales:
+          if want.len == 0 or m.file == want:
+            src = m.scale
+            break
+        if src <= 0: fail (if want.len > 0: "No map " & want & " is recorded in this level"
+                           else: "No TrenchBroom map scale is recorded in this level: give from")
+      if not (src > 0): fail "from must be above 0"
+      k = j{"to"}.getFloat / src
+    if not (k >= MinRescale and k <= MaxRescale): fail &"The factor goes from {MinRescale} to {MaxRescale}"
+    if k == 1: fail "That's the size it is: nothing to rescale"
+    var c = vec3(0, 0, 0)
+    case j{"anchor"}.getStr("origin")
+    of "origin": discard
+    of "corner":
+      let (ok, lo, hi) = a.levelBounds
+      if not ok: fail "No geometry is visible to take a corner from"
+      let sides = j{"corner"}.getElems
+      for i in 0 .. 2:
+        let side = if i < sides.len: sides[i].getStr else: "min"
+        if side notin ["min", "max"]: fail "corner sides are min or max"
+        c[i] = if side == "max": hi[i] else: lo[i]
+    of "selection":
+      let sel = a.selection
+      if sel.len != 1: fail "Select one object to scale the level about it"
+      c = sel[0].pos
+    else: fail "anchor is origin, corner or selection"
+    let said = a.rescaleLevel(k, c)
+    var mapsNow = newJArray()
+    for m in a.geo.mapScales: mapsNow.add %*{"file": m.file, "scale": m.scale}
+    %*{"result": said, "factor": k, "anchor": [c.x, c.y, c.z], "maps": mapsNow}
   else: raise newException(KeyError, "Unknown tool " & name)
 
 proc handle(a: App, reqId: int, body: string, version: string) =

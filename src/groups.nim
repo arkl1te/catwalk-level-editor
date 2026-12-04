@@ -120,9 +120,21 @@ proc depth(a: App, gid: int32): int =
     inc result
 
 proc subtree(a: App, gid: int32): HashSet[int32] =
-  ## gid and every group inside it.
+  ## gid and every group inside it (none when gid isn't a group). Walks down
+  ## from gid: asking inside() of every group walked up through groupAt, a
+  ## linear search, which with an imported map's 367 groups made each edit
+  ## check of its linked groups slow.
+  var kids: Table[int32, seq[int32]]
+  var known = false
   for g in a.groups:
-    if a.inside(g.id, gid): result.incl g.id
+    if g.id == gid: known = true
+    if g.parent != 0: kids.mgetOrPut(g.parent, @[]).add g.id
+  if not known: return
+  var todo = @[gid]
+  while todo.len > 0:
+    let id = todo.pop
+    if result.containsOrIncl(id): continue
+    for k in kids.getOrDefault(id): todo.add k
 
 proc worldPieceSet(a: App): seq[bool] =
   ## Which pieces have level geometry (faces no object owns).
@@ -255,6 +267,7 @@ type GroupIndex = object
   byPiece: seq[seq[int]]
   owned: Table[int32, seq[int]]
   world: seq[bool]
+  groupPieces: Table[int32, seq[int]]   ## Per group: its own pieces with level geometry, in order.
 
 proc groupIndex(a: App): GroupIndex =
   var live: HashSet[LevelObject]
@@ -267,6 +280,9 @@ proc groupIndex(a: App): GroupIndex =
     result.world = a.worldPieceSet
     for i, f in a.geo.faces:
       if f.objectId != -1: result.owned.mgetOrPut(f.objectId, @[]).add i
+    for pc in 0 ..< result.world.len:
+      let pg = a.geo.pieces[pc].group
+      if result.world[pc] and pg != 0: result.groupPieces.mgetOrPut(pg, @[]).add pc
 
 proc preserved(o: LevelObject): seq[string] =
   ## Fields each linked copy keeps its own value of (TrenchBroom's protected
@@ -274,15 +290,18 @@ proc preserved(o: LevelObject): seq[string] =
   if o.tag in ScriptIdFields: result.add ScriptIdFields[o.tag]
   if o.tag == "CHAR": result.add "OSD/Name"
 
-proc faceSig(f: Face, g: Geometry): string =
+proc faceSig(f: Face, g: Geometry): Hash =
   ## A face as its link set shares it: corners and look. Baked colors stay
-  ## each copy's own (they depend on where it is).
-  result = f.texture & "|" & $f.flags & "|" & $f.scriptId & "|"
+  ## each copy's own (they depend on where it is). A hash of the numbers, not
+  ## their text: writing them out took 200 ms an edit with the 279 linked
+  ## copies of an imported TrenchBroom map.
+  var h = hash(f.texture) !& hash(f.flags) !& hash(f.scriptId) !& hash(f.verts.len)
   for v in f.verts:
     let p = g.points[v]
-    result.add $p.x & "," & $p.y & "," & $p.z & ";"
-  for uv in f.uvs: result.add $uv.x & "," & $uv.y & ";"
-  for m in f.anims: result.add $m & ";"
+    h = h !& hash(p.x) !& hash(p.y) !& hash(p.z)
+  for uv in f.uvs: h = h !& hash(uv.x) !& hash(uv.y)
+  for m in f.anims: h = h !& hash($m)
+  !$h
 
 proc linkedSig(a: App, gid: int32, ix: GroupIndex): LinkSig =
   ## The group's objects and geometry exactly as they are, and its xform. A
@@ -301,16 +320,20 @@ proc linkedSig(a: App, gid: int32, ix: GroupIndex): LinkSig =
       let e = n.xpath(path)
       if e != nil: e.setText("")
     objs.add o.tag & "|" & linkOf(og) & "|" & $n
-    for fi in ix.owned.getOrDefault(o.objectCode): objs.add "\n" & faceSig(a.geo.faces[fi], a.geo)
+    for fi in ix.owned.getOrDefault(o.objectCode): objs.add "\n" & $faceSig(a.geo.faces[fi], a.geo)
     objs.add "\n"
-  var geo = ""
-  for pc in 0 ..< ix.world.len:
+  var geo: Hash = 0
+  # The pieces of the groups in it, in piece order (no walk over every piece
+  # per linked group: a map can have hundreds of them).
+  var pcs: seq[int]
+  for id in set: pcs.add ix.groupPieces.getOrDefault(id)
+  pcs.sort
+  for pc in pcs:
     let pg = a.geo.pieces[pc].group
-    if not ix.world[pc] or pg == 0 or pg notin set: continue
-    geo.add "P" & $a.geo.pieces[pc].brush & "|" & linkOf(pg) & "\n"
+    geo = geo !& hash(a.geo.pieces[pc].brush) !& hash(linkOf(pg)) !& hash(ix.byPiece[pc].len)
     for fi in ix.byPiece[pc]:
-      if a.geo.faces[fi].objectId == -1: geo.add faceSig(a.geo.faces[fi], a.geo) & "\n"
-  (hash(objs), hash(geo), a.groups[a.groupAt(gid)].xform)
+      if a.geo.faces[fi].objectId == -1: geo = geo !& faceSig(a.geo.faces[fi], a.geo)
+  (hash(objs), !$geo, a.groups[a.groupAt(gid)].xform)
 
 proc linkedGroups(a: App): seq[int32] =
   ## Groups whose link set has more than one member.

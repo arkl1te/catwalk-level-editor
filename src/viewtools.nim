@@ -16,7 +16,7 @@ import silky, vmath, bumpy, pixie
 import theme, ui, menutree
 import levelobjects, camera, render, geometry, geomops, appstate, presets, library, objtemplates, sky, project
 import screenshot
-import spinextrude
+import spinextrude, texfilter
 from music import hasSoundCache
 from particlesim import hasParticleCache
 
@@ -141,8 +141,9 @@ proc candidates*(a: App, vi: int, mouse: Vec2): seq[Cand] =
   var byObj: Table[LevelObject, int]
   for o in a.objects:
     if not a.viewPickable(o): continue
-    let (lo, hi) = o.pickBox
-    let t = o.pickRay(r, (lo, hi))
+    let decal = o.isDecal
+    let (lo, hi) = if decal: a.decalBounds(o) else: o.pickBox
+    let t = if decal: a.decalPickRay(o, r, thick = not a.is3D(vi)) else: o.pickRay(r, (lo, hi))
     if t >= 0:
       byObj[o] = result.len
       result.add Cand(obj: o, piece: -1, face: -1, t: t, area: a.projectedArea(vi, lo, hi))
@@ -703,6 +704,38 @@ proc boxHandles(a: App, vi: int): seq[tuple[obj: LevelObject, face: int, pos: Ve
       p[ax] = if f mod 2 == 0: lo[ax] else: hi[ax]
       result.add (o, f, o.pos + turn * p)
 
+proc keepVolumeRatio(a: App, o: LevelObject, start: (Vec3, Vec3), lo, hi: var Vec3) =
+  ## A volume resized by its handles, with its field's ratio locked (the
+  ## Entity tab's lock): a trigger volume's Size keeps its proportions, the
+  ## other sides growing about their middle; a sound's Box Min or Max scales
+  ## as a whole when one of its values changed. The axis that changed most leads.
+  let (lo0, hi0) = start
+  proc lead(a0, a1: Vec3, rel: bool): int =
+    result = -1
+    var best = 1e-6'f32
+    for k in 0 .. 2:
+      let d = if rel: (if abs(a0[k]) > 1e-6: abs(a1[k] / a0[k] - 1) else: 0'f32) else: abs(a1[k] - a0[k])
+      if d > best: (best, result) = (d, k)
+  case o.tag
+  of "TRGV":
+    if not a.ratioLocked("TRGV OSD/Size"): return
+    let (s0, s1) = (hi0 - lo0, hi - lo)
+    let k = lead(s0, s1, true)
+    if k < 0: return
+    let s = keepRatio(s0, k, s1[k], 0, 100000)
+    for j in 0 .. 2:
+      if j == k: continue
+      let c = (lo0[j] + hi0[j]) / 2
+      (lo[j], hi[j]) = (c - s[j] / 2, c + s[j] / 2)
+  of "SNDG":
+    if a.ratioLocked("SNDG OSD/Box/Min"):
+      let k = lead(lo0, lo, false)
+      if k >= 0: lo = keepRatio(lo0, k, lo[k], -100000, 100000)
+    if a.ratioLocked("SNDG OSD/Box/Max"):
+      let k = lead(hi0, hi, false)
+      if k >= 0: hi = keepRatio(hi0, k, hi[k], -100000, 100000)
+  else: discard
+
 proc boxHandleAt(a: App, vi: int, m: Vec2): int =
   ## Index into boxHandles of the handle under the mouse, or -1.
   result = -1
@@ -742,7 +775,7 @@ proc rectObjects(a: App, r: Rect): seq[LevelObject] =
   ## Entities whose pick box, on screen, overlaps r.
   for o in a.objects:
     if not a.viewPickable(o): continue
-    let (lo, hi) = o.pickBox
+    let (lo, hi) = if o.isDecal: a.decalBounds(o) else: o.pickBox
     var (slo, shi) = (vec2(Inf.float32), vec2(-Inf.float32))
     var any = false
     for k in 0 .. 7:
@@ -1310,6 +1343,9 @@ proc buildOverlays*(a: App) =
   if fresh or stamp != objLookStamp:
     objLooks.clear()
     objLookStamp = stamp
+    forgetDecalClasses()   # A class may have been edited into or out of being a decal.
+  # Decals find their walls a few a frame: a level with many stays smooth while editing.
+  var decalBudget = 8
   for o in a.objects:
     if not a.visible(o): continue
     let ol = a.objLook(o)
@@ -1358,13 +1394,15 @@ proc buildOverlays*(a: App) =
       else:
         r.tris.solidSphere(o.pos, PointBall, [l.col[0], l.col[1], l.col[2], 70'u8])
         r.lines.wireSphere(o.pos, PointBall, l.col)
+    elif o.isDecal:
+      discard   # Its own gizmo below: a box would hide the picture on the wall.
     elif o.selected:
       if not hasModel: r.tris.solidBox(k, rgba(255, 60, 60, 70))
       r.overlayLines.wireBox(k, sel(rgba(255, 70, 70)))
     else:
       if not hasModel: r.tris.solidBox(k, [l.col[0], l.col[1], l.col[2], 70'u8])
       r.lines.wireBox(k, (if hasModel: [l.col[0], l.col[1], l.col[2], 150'u8] else: l.col))
-    if a.showDirections:
+    if a.showDirections and (o.selected or not o.isDecal):   # an arrow out of the wall covers it too
       let (points, dir) = if o.tag in [SpotLightTag, DirLightTag]: (true, o.lightDir) else: o.pointing
       if points:
         let base = if o.tag == "PART": objectMatrix(o.pos, o.rot) * vec3(0, l.lift, 0)
@@ -1385,6 +1423,30 @@ proc buildOverlays*(a: App) =
       let kk = o.volumeCorners(lo, hi)
       if o.selected: r.overlayLines.wireBox(kk, sel(rgba(255, 70, 70)))
       else: r.lines.wireBox(kk, [l.col[0], l.col[1], l.col[2], 110'u8])
+    if o.isDecal:
+      # Where the decal is drawn: the stretch behind it where the game looks
+      # for a wall (its -Y), as wide and tall as the decal, ending on the
+      # rectangle it lies on there. Yellow: no wall, or one with No decals.
+      let land = a.decalLanding(o, decalBudget)
+      let half = o.decalScale
+      let depth = if land.hit: land.dist else: DecalReach
+      let t = objectMatrix(o.pos, o.rot)
+      var box: array[8, Vec3]
+      for i, k in boxCorners(vec3(0, -depth / 2, 0), vec3(half.x, depth / 2, half.y), 0): box[i] = t * k
+      let warn = land.known and (not land.hit or land.noDecals)
+      let base = if warn: rgba(255, 210, 60) else: l.col
+      if o.selected: r.overlayLines.wireBox(box, sel(rgba(255, 70, 70, 140)))
+      else: r.lines.wireBox(box, [base[0], base[1], base[2], (if warn: 230'u8 else: 90'u8)])
+      if land.hit:
+        let c = land.center + land.normal * 0.05
+        let q = [c - land.right + land.up, c + land.right + land.up,
+                 c + land.right - land.up, c - land.right - land.up]
+        let col = if o.selected: sel(rgba(255, 70, 70)) else: base
+        for i in 0 .. 3:
+          if o.selected: r.overlayLines.line(q[i], q[(i + 1) mod 4], col)
+          else: r.lines.line(q[i], q[(i + 1) mod 4], col)
+        if o.selected:   # Tinted like other selected things; unselected, only its outline.
+          for i in [0, 1, 2, 0, 2, 3]: r.tris.add FlatVert(pos: q[i], col: [col[0], col[1], col[2], 45'u8])
     if o.selected and a.geo != nil and o.objectCode != -1:
       for fi in a.ownedFaces(o):
         r.tris.faceFill(a.geo, a.geo.faces[fi], rgba(255, 60, 60, 60))
@@ -1548,6 +1610,8 @@ proc buildGrid(a: App, vi: int, body: Rect) =
     strip(ax.right * lo.x + ax.up * y, ax.right * hi.x + ax.up * y, ax.up, col)
     y += g
 
+let filterEpoch = epochTime()   ## The texture filters' clock starts with Catwalk.
+
 proc drawViews*(a: App) =
   let s = a.sk.uiScale
   let fb = a.window.size
@@ -1569,6 +1633,11 @@ proc drawViews*(a: App) =
   a.rend.brightness = prefs.brightness.float32
   a.rend.setTextureFilter(prefs.linearFilter)
   let proj = a.proj
+  # Texture filters (texfilter.nim): the filtered textures drawn again for this frame.
+  a.rend.setTexFilters(if proj != nil: proj.texFilters else: initTable[string, TexFilter]())
+  a.rend.filterSeconds = epochTime() - filterEpoch
+  a.rend.filterShown = false
+  a.rend.updateFilters()
   a.rend.setSky(if proj != nil: proj.sky else: "", proc(sky, face: string): string = proj.skyImage(sky, face))
   if proj != nil: a.rend.skyGrade = proj.skyGrade
   for i in 0 .. 3:
@@ -3848,7 +3917,8 @@ proc startLeftDrag(a: App, vi: int, pressPos: Vec2) =
       if a.selFaces.len > 0: a.clearSelection()
       a.selectCand(c, true)
       a.drag = Drag(kind: dkPaint, view: vi, startMouse: pressPos, startTime: epochTime(),
-                    selBefore: snap, face: -1, piece: -1)
+                    selBefore: snap, face: -1, piece: -1,
+                    paintDecals: c.obj != nil and c.obj.isDecal)
       return
   # Rectangle selection while entities are selected (Ctrl toggles).
   if a.tool == toolSelect and a.selection.len > 0 and not md.s and not md.al:
@@ -4187,6 +4257,28 @@ proc endCarry(a: App, cancel = false) =
     a.finishDrag("Move")
   if a.window.buttonDown[MouseRight]: a.drag = Drag(kind: dkLook, view: view, moved: true)
 
+proc turnAbout(v, n: Vec3, deg: float32): Vec3 =
+  ## v turned deg degrees about the unit axis n (v at right angles to it).
+  let r = deg.degToRad
+  v * cos(r) + cross(n, v) * sin(r)
+
+proc decalUp(a: App, vi: int, n: Vec3): Vec3 =
+  ## A dropped decal's top on a surface with normal n (toward the camera),
+  ## before any Alt turn: up the surface on walls and slopes (as the game's own
+  ## decals stand); on a floor or ceiling the world axis that reads upright on
+  ## screen, which stays put while the decal follows the mouse. A floor's far
+  ## side is toward the top of the screen, a ceiling's toward the bottom, so a
+  ## floor's top is the axis nearest straight ahead of view vi's camera and a
+  ## ceiling's the one nearest straight back.
+  if abs(n.y) < 0.99: return (vec3(0, 1, 0) - n * n.y).normalize
+  var ahead = cross(vec3(0, 1, 0), a.views[vi].cam.right)
+  if n.y < 0: ahead = -ahead
+  var best = vec3(0, 0, -1)
+  var most = -2'f32
+  for ax in [vec3(0, 0, -1), vec3(1, 0, 0), vec3(0, 0, 1), vec3(-1, 0, 0)]:
+    if dot(ax, ahead) > most + 1e-4: (best, most) = (ax, dot(ax, ahead))
+  (best - n * dot(best, n)).normalize
+
 proc updateDrag(a: App, m: Vec2) =
   let w = a.window
   let md = a.mods
@@ -4246,6 +4338,7 @@ proc updateDrag(a: App, m: Vec2) =
         if mx: hi[k] += local[k]
         if mx and not mn: hi[k] = max(hi[k], lo[k] + 1)
         elif mn and not mx: lo[k] = min(lo[k], hi[k] - 1)
+      a.keepVolumeRatio(o, a.drag.boxStart[i], lo, hi)
       a.setVolumeRange(o, a.drag.boxBase[i], lo, hi)
   of dkRotate:
     let (ok, c) = a.toScreen(a.drag.view, a.drag.pivot)
@@ -4343,7 +4436,7 @@ proc updateDrag(a: App, m: Vec2) =
       let (ok, s) = a.viewRay(a.drag.view, m).alongAxis(a.drag.pivot, a.drag.axis)
       if not ok or abs(a.drag.along) < 1e-4: return
       f = s / a.drag.along
-    let all = middle or md.s
+    let all = middle or md.s or a.ratioLocked("Scale")   # Scale's ratio lock: all three alike.
     for i, o in a.drag.objs:
       var sc = a.drag.startScales[i]
       for k in 0 .. 2:
@@ -4371,8 +4464,11 @@ proc updateDrag(a: App, m: Vec2) =
       let (ok, cp) = a.clipDragPos(m)
       if ok and j < a.clipPoints.len: a.dragClipPoint(j, cp)
   of dkPaint:
+    # Started on a decal: the wall between decals stays out (what's nearest
+    # still has to be a decal, so none joins from behind a wall).
     let c = a.pick(a.drag.view, m)
-    if c.found and not a.isSelected(c): a.selectCand(c, true)
+    if c.found and not a.isSelected(c) and (not a.drag.paintDecals or (c.obj != nil and c.obj.isDecal)):
+      a.selectCand(c, true)
   of dkPaintTexture: a.paintTextureAlong(m)
   of dkPaintFaces:
     let (fi, _) = a.faceUnder(a.drag.view, m)
@@ -4421,6 +4517,26 @@ proc updateDrag(a: App, m: Vec2) =
     if a.is3D(vi):
       # On the surface under the mouse, never on the object's own geometry.
       let r = a.viewRay(vi, m)
+      if a.drag.placeHeld and not a.window.alt:
+        a.drag.placeHeld = false   # Alt let go: it follows the mouse again, keeping its turn.
+      if a.drag.placeHeld:
+        # Alt held: the decal stays where it is and turns about its normal, its
+        # top toward the mouse, in the rotate tool's steps.
+        let d = a.drag
+        let (ok, q) = r.planeHit(d.placeHit, d.placeN)
+        let (seen, c) = a.toScreen(vi, d.placeHit)
+        if ok and seen and (m - c).length > 6:
+          var dir = q - d.placeHit
+          dir -= d.placeN * dot(dir, d.placeN)
+          if dir.lengthSq > 1e-10:
+            dir = dir.normalize
+            var deg = arctan2(dot(cross(d.placeUp, dir), d.placeN), dot(d.placeUp, dir)).radToDeg
+            let step = max(a.rotateAngle, 1)
+            a.drag.placeTurn = round(deg / step) * step
+        let up = turnAbout(d.placeUp, d.placeN, a.drag.placeTurn)
+        let rot = objectRotation(cross(d.placeN, up), d.placeN, up)
+        if d.placeAt != o.pos or rot != o.rot: a.setPose(o, d.placeAt, rot)
+        return
       var (fi, t) = (-1, 0'f32)
       if a.geometryEditable:
         let code = o.objectCode
@@ -4429,6 +4545,24 @@ proc updateDrag(a: App, m: Vec2) =
         (fi, t) = a.geo.pickFace(r, proc(i: int): bool =
           (code == -1 or app.geo.faces[i].objectId != code) and pickable(i))
       p = if fi >= 0: r.origin + r.dir * t else: r.origin + r.dir * 256
+      if fi >= 0 and o.isDecal:
+        # A decal faces the surface it's dropped on (its +Y out of it, on the
+        # side the camera is), upright along its +Z, a unit off the surface:
+        # the game projects it along its -Y onto the first wall within 10 units.
+        var n = a.geo.normal(a.geo.faces[fi]).normalize
+        if dot(n, r.dir) > 0: n = -n
+        let up0 = a.decalUp(vi, n)
+        let up = turnAbout(up0, n, a.drag.placeTurn)
+        let hit = p
+        p = a.snapV(p)
+        p = p - n * dot(p - hit, n) + n   # snapped within the surface's plane only
+        let rot = objectRotation(cross(n, up), n, up)
+        if p != o.pos or rot != o.rot: a.setPose(o, p, rot)
+        if a.window.alt:
+          # Alt pressed: from here on it stays put and turns (above).
+          a.drag.placeHeld = true
+          (a.drag.placeAt, a.drag.placeHit, a.drag.placeN, a.drag.placeUp) = (p, p - n, n, up0)
+        return
     else:
       let (_, rhi) = a.referenceBounds
       p = a.pointOnView(vi, m, rhi)
@@ -4703,6 +4837,7 @@ proc handleViews*(a: App, dt: float32) =
     elif vi < 0 and a.drag.placed != nil:
       a.undo()
       a.drag.placed = nil
+      a.drag.placeHeld = false   # the next one is placed where the mouse comes back
     if a.drag.placed != nil:
       if vi >= 0: a.drag.view = vi
       a.updateDrag(m)

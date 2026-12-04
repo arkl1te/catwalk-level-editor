@@ -8,7 +8,7 @@ import ui, dialogs, menutree, pictures, skyconvert, skyfit
 import crashlog
 import collada, levelobjects, project, jobs, camera, render, geometry, geomops, objtemplates, tga,
   presets, library, fieldchoices, lighting, files, scriptedit, particlesim, modelimport,
-  importedmodels
+  importedmodels, tbmap, texanim, texfilter
 from music import setMusicVolume, setProjectAmbients
 from std/osproc import Process
 import ambients, credits
@@ -36,7 +36,6 @@ const
   CodeFontSizes* = [9, 10, 11, 12, 13, 14, 16, 18, 20, 22, 24, 28, 32]  ## Scripts editor text sizes Ctrl+wheel steps through.
   DefaultCodeFontSize* = 14
   SpotMarkTime* = 4.0             ## Seconds a spot the views were sent to (App.spotMarks) stays marked.
-  GeometryLayer* = "GEOM"
   PictureLevel* = -1               ## TexCollection.level of a picture file or folder.
   UiLevel* = -2                    ## ... of level 0's menu pictures (UiCollection).
   UiCollection* = "game:ui"
@@ -132,6 +131,9 @@ type
     soundGroup*: int                   ## ...and which of its lists it's in (SoundGroup).
     dockLeaf*: DockNode                ## Opened on a panel stack's tab bar: that stack.
     scripts*: bool                     ## Opened on the Scripts panel's text.
+    mapMenu*: bool                     ## Opened on the Map tab's list:
+    mapColl*: int32                    ## ...on this collection's row (0: another row),
+    mapHome*: int32                    ## ...or on a row in this collection.
 
   DragPiece* = object
     ## Extrude-type drags: one piece with faces on the dragged face's plane.
@@ -208,6 +210,11 @@ type
     texHold*: TexHold                  ## Move / rotate / scale with UV lock off.
     placed*: LevelObject               ## Entity browser drag: the new object.
     preset*: Preset                    ## Entity browser drag: what it places.
+    paintDecals*: bool                 ## Paint selection that started on a decal: only decals join.
+    placeTurn*: float32                ## ...a decal's turn about its normal (degrees), set with Alt.
+    placeHeld*: bool                   ## ...Alt is down: the decal stays at placeAt and turns.
+    placeAt*, placeHit*, placeN*, placeUp*: Vec3  ## ...where it stays, the surface point under
+                                       ## it, the surface's normal, and its unturned up.
     corners*: seq[Vec3]                ## Brush tool: polygon being stretched.
     angle*: float32
     painted*: HashSet[int]             ## Alt+drag: faces given the texture so far.
@@ -271,12 +278,27 @@ type
     bounceTint*, autoBounce*: bool
     skyGrade*: SkyGrade
     fog*: Fog
+    texFilters*: Table[string, TexFilter]
+
+  MapColl* = object
+    ## A Map panel collection (Blender's): a named folder for objects and
+    ## pieces of any type, for sorting them. Collections nest; their order in
+    ## App.colls is the panel's. Members carry theirs (LevelObject.coll, Piece.coll).
+    id*: int32
+    name*: string
+    parent*: int32                     ## Enclosing collection, 0 = none.
 
   VisState* = object
-    ## What is hidden or locked.
+    ## What is hidden or locked, and the Map panel's collections.
     objs*: seq[LevelObject]
     pieces*: HashSet[int32]
     layers*, locked*: HashSet[string]
+    lockedObjs*: HashSet[LevelObject]
+    shownObjs*: HashSet[LevelObject]   ## Shown on their own in a hidden layer (LevelObject.shown).
+    lockedPieces*: HashSet[int32]
+    colls*: seq[MapColl]
+    objColl*: Table[LevelObject, int32]
+    pieceColl*: Table[int32, int32]
 
   SelState* = object
     ## What is selected: objects, geometry pieces and faces, and the face clicked last.
@@ -343,9 +365,11 @@ type
     merge*: string              ## Widget whose further changes amend this step (see editProject).
 
   TriangleCount* = object
-    ## A source model's triangles for the High-to-Low Poly Converter's list.
+    ## A source model's triangles for the High-to-Low Poly Converter's list,
+    ## and its size for the Model Resizer's.
     stamp*: string              ## Its size and time when counted: a change counts it again.
     count*: int
+    size*: Vec3                 ## Its bounds in Oni units.
     error*: string              ## Why it couldn't be read ("" = counted).
 
   LogLine* = object
@@ -475,6 +499,7 @@ type
     thumbsLoaded*: bool
     texSizes*: Table[string, (int, int)]  ## Texture name -> width, height (filled with the thumbnails).
     texAlpha*: Table[string, bool]  ## Texture name -> has see-through pixels (filled with the thumbnails).
+    texAnimated*: Table[string, TexAnim]  ## Texture name -> its animation, for the animated ones (refreshCollections).
     liveTextures*: Table[string, LiveTexture]  ## Texture Browser's Live editing: textures whose
                                     ## file is watched and read again on change. Never saved:
                                     ## closing Catwalk (or the project) turns them all off.
@@ -502,6 +527,11 @@ type
     opts*: ViewOptions
     layerHidden*: HashSet[string]
     layerLocked*: HashSet[string]
+    colls*: seq[MapColl]            ## The Map panel's collections (mapcolls.nim).
+    mapExtra*: HashSet[LevelObject] ## Hidden or locked objects selected on the Map panel: the
+    mapExtraPieces*: HashSet[int32] ## views can't select them, the panel's eyes and locks act on them.
+    collsPicked*: HashSet[int32]    ## Collections selected on the Map panel.
+    collRename*: int32              ## The collection being renamed on the Map panel (0 = none).
     selPieces*: HashSet[int32]
     selFaces*: HashSet[int]         ## Face selection (Shift+click).
     lastFace*: int                  ## Face clicked last; the Face tab shows it.
@@ -585,7 +615,11 @@ type
     particleLoop*: bool                  ## The panel's Loop.
     particleScriptTags*: HashSet[string] ## Tags the trigger volumes' scripts start (trgvStartedTags): they get Start.
     particleAutoBuild*: bool        ## Level 0's particles were extracted for it.
-    particleLevelJob*: string       ## The oni folder whose decal textures were looked for.
+    particleLevelTried*: HashSet[string]  ## "<oni folder>|<texture>": decal textures extracted for the preview.
+    particleLevelCheckAt*: float          ## When oni/ was last looked in for missing ones.
+    particleWasLive*: bool                ## updateParticles ran the whole Realtime preview last frame.
+    particleSimDir*: string               ## The oni folder particleSim was made for.
+    particleStaleCheck*: bool             ## Look for decal textures changed in oni/ since extracted.
     dupFlashAt*: float              ## When Ctrl+D last duplicated in place: the selection's lines flash white.
     spotMarks*: seq[Vec3]           ## Places with no object of their own the views were sent to (a level particle a
     spotMarksAt*: float             ## script names): marked in the views for SpotMarkTime seconds from then.
@@ -649,6 +683,7 @@ type
     scaleText*: string
     scaleBySize*: bool
     objScaleText*: string           ## Scale tool's factors for furniture (scaleObjects).
+    ratioLocks*: HashSet[string]    ## Vector fields whose ratio is locked (panels.nim ratio keys; layout.json).
     shape*: ShapeKind
     shapeSides*: float
     shapeSteps*: float
@@ -687,9 +722,11 @@ type
     frameNo*: int
     texUsedOnly*: bool
     texAlphaOnly*: bool             ## Texture Browser: only textures with see-through pixels.
+    texAnimOnly*: bool              ## Texture Browser: only animated textures.
     texThumb*: float32              ## Texture browser tile size (pixels); Ctrl+wheel zooms it.
     codeFontSize*: int              ## Scripts editor text size (one of CodeFontSizes); Ctrl+wheel zooms it.
     scriptSoundAutoplay*: bool      ## Scripts panel: Ctrl+click on a sound plays it at once in the sound player.
+    scriptBslPreview*: bool         ## Scripts panel: a .bslx shows the .bsl Build makes of it beside it.
     scriptSoundVolume*: float       ## Scripts panel's sound player volume (Oni's 0..1, as a script's volume argument).
     showObjectNames*: bool
     browserPress*: (int, Vec2)      ## Entity browser: preset pressed (-1 = none) and where.
@@ -760,11 +797,17 @@ type
     skyImportScroll*: float32
     skyConvertOpen*: bool           ## Run > Add-Ons > Skybox Converter is up.
     aeMapOpen*: bool                ## File > Import map from AE is up.
-    modelImportOpen*: bool          ## File > Import > Models as furniture is up.
+    modelImportOpen*: bool          ## File > Import > Models is up.
+    modelImportGeometry*: bool      ## Its Import as: level geometry (else furniture).
     modelImportFile*: string        ## Its model files (panels.fileListText).
     modelImportCreditOn*: bool      ## Its Credits toggle...
     modelImportCredit*: string      ## ...and text.
     modelImportError*: string
+    tbMapOpen*: bool                ## File > Import > TrenchBroom map is up.
+    tbMapFile*: string              ## Its .map file...
+    tbMapScale*: float              ## ...Oni units per TrenchBroom unit (0 = not set yet)...
+    tbMapTextures*: string          ## ...and a folder to look for its textures in first ("" = none).
+    tbMapError*: string
     lowPolyOpen*: bool              ## Run > Add-Ons > High-to-Low Poly Converter is up.
     lowPolyFile*: string            ## Its source models (panels.fileListText).
     lowPolyOut*: string             ## The OBJ it writes (several sources: the folder).
@@ -793,6 +836,32 @@ type
     splitCredit*: string
     splitError*: string
     splitAsk*: bool                 ## splitError is the "Split again to write into" note (yellow).
+    resizeOpen*: bool               ## Run > Add-Ons > Model Resizer is up.
+    resizeFile*: string             ## Its source models (panels.fileListText).
+    resizeOut*: string              ## The OBJ it writes (several sources: the folder).
+    resizeOutTyped*: bool           ## The output was typed or picked: it no longer follows the sources.
+    resizeOutMany*: bool            ## ...for several sources (a folder), not one (a file).
+    resizeBy*: int                  ## resizemodel.ResizeBy: percent, height, width or depth.
+    resizePercent*: float           ## Percent of its size.
+    resizeSize*: float              ## Height, width or depth in Oni units.
+    resizeImport*: bool             ## Import the result as furniture.
+    resizeCreditOn*: bool
+    resizeCredit*: string
+    resizeError*: string
+    resizeAsk*: bool                ## resizeError is the "Resize again to replace" note (yellow).
+    resizeListScroll*: float32      ## Its list of source models.
+    rescaleOpen*: bool              ## Run > Add-Ons > Level Rescale is up.
+    rescaleBy*: int                 ## 0: a factor (rescaleFactor), 1: a TrenchBroom map scale
+                                    ## (rescaleFrom to rescaleTo).
+    rescaleFactor*: float           ## Times the level's size.
+    rescaleFrom*: float             ## Oni units per TrenchBroom unit the level is at now...
+    rescaleTo*: float               ## ...and the one it gets.
+    rescaleFromMap*: string         ## The map rescaleFrom was taken from ("" = typed).
+    rescaleAnchor*: int             ## 0: the world origin, 1: a corner of the visible geometry's
+                                    ## box, 2: the one selected object.
+    rescaleCorner*: array[3, bool]  ## The corner: the high side of X, Y and Z.
+    rescaleError*: string
+    roomsKey*: string               ## The AI rooms' transform the views show (refreshRooms).
     pendingModelImports*: seq[(seq[string], string)]  ## (model files, credit) to import once the current job ends.
     creditsSeen*: (int, string)     ## objEpoch and project dir syncCredits last looked at.
     aeMapLevels*: seq[int]          ## Its AE maps (level numbers), looked up when it opened.
@@ -876,18 +945,34 @@ proc loadingText*(a: App, key: string): string =
 
 proc isModification(c: Cmd): bool = c.kind notin {ckSelect, ckVisibility, ckProject}
 
+proc hiddenChanged(c: Cmd): bool =
+  ## A visibility step that hides or shows something (not only locking a
+  ## layer): what Build leaves out changes, so it's an unsaved change too. So
+  ## are member locks and collections, which the project keeps.
+  if c.kind != ckVisibility: return false
+  let (x, y) = (c.visBefore, c.visAfter)
+  if x.pieces != y.pieces or x.layers != y.layers or x.objs.len != y.objs.len or
+     x.shownObjs != y.shownObjs: return true
+  for o in x.objs:
+    if o notin y.objs: return true
+  # Member locks and collections are kept in the project too.
+  if x.lockedObjs != y.lockedObjs or x.lockedPieces != y.lockedPieces or x.colls != y.colls or
+     x.objColl != y.objColl or x.pieceColl != y.pieceColl: return true
+
+proc changesLevel(c: Cmd): bool = c.isModification or c.hiddenChanged
+
 proc dirty*(a: App): bool =
   # Selection steps between the saved state and now don't count.
   let n = a.undoStack.len
   if a.cleanAt < 0: return true
   if n >= a.cleanAt:
     for i in a.cleanAt ..< n:
-      if a.undoStack[i].isModification: return true
+      if a.undoStack[i].changesLevel: return true
   else:
     let k = a.cleanAt - n
     if k > a.redoStack.len: return true
     for i in a.redoStack.len - k ..< a.redoStack.len:
-      if a.redoStack[i].isModification: return true
+      if a.redoStack[i].changesLevel: return true
   if a.geo != nil and a.geo.version != a.geoSavedVersion: return true
   for f in a.files:
     if f.dirty: return true
@@ -899,7 +984,7 @@ proc defaultFov*(a: App): float32 =
 
 proc setupOpen*(a: App): bool = a.setupWin != nil and a.setupWin.visible
 
-proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen or a.modelImportOpen or a.lowPolyOpen or a.splitOpen
+proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen or a.modelImportOpen or a.tbMapOpen or a.lowPolyOpen or a.splitOpen or a.resizeOpen or a.rescaleOpen
 
 proc toggleRealtime*(a: App) =
   ## Realtime preview: Sound objects play (panels.updateRealtime) and the
@@ -969,6 +1054,9 @@ proc hasSelection*(a: App): bool =
 proc clearSelection*(a: App) =
   for o in a.objects: o.selected = false
   a.selPieces.clear()
+  a.mapExtra.clear()
+  a.mapExtraPieces.clear()
+  a.collsPicked.clear()
   a.selFaces.clear()
   a.selHandles.clear()
   a.selBoxFaces.setLen 0
@@ -996,11 +1084,20 @@ proc setSel*(a: App, s: SelState) =
   a.lastFace = s.lastFace
 
 proc visible*(a: App, o: LevelObject): bool =
-  not o.hidden and o.tag notin a.layerHidden
+  ## Not hidden, and its Map layer isn't, unless it's shown on its own.
+  not o.hidden and (o.shown or o.layer notin a.layerHidden)
+
+proc ensureVisible*(a: App, o: LevelObject) =
+  ## TrenchBroom's Node::ensureVisible: an object that can't be seen (a new one
+  ## in a hidden layer, one a link goes to) is shown on its own; the rest of its
+  ## layer stays hidden.
+  if a.visible(o): return
+  o.hidden = false
+  if o.layer in a.layerHidden: o.shown = true
 
 proc entityGizmo*(a: App, o: LevelObject): bool =
   ## Whether o draws its gizmo. A selected object always does, or it couldn't be seen.
-  o.selected or (a.showGizmos and o.tag notin a.gizmoHidden)
+  o.selected or (a.showGizmos and o.layer notin a.gizmoHidden)
 
 proc particleSpins(a: App): Table[int, SpinGroup] =
   ## The spinning groups, by the ids of their Particle objects.
@@ -1029,7 +1126,7 @@ proc particleSource(a: App, o: LevelObject, nth: int): ParticleSource =
   let started = tag == AutoStartTag or tag in a.particleScriptTags
   let m = objectMatrix(vec3(0, 0, 0), o.rot)
   ParticleSource(id: (o.id, nth), cls: cls, pos: o.pos, flags: flags, decalScale: decal,
-    started: started,
+    started: started, decal: o.isDecal,
     axes: [(m * vec3(1, 0, 0)).normalize, (m * vec3(0, 1, 0)).normalize, (m * vec3(0, 0, 1)).normalize])
 
 proc particleSources*(a: App, only: seq[LevelObject] = @[]): seq[ParticleSource] =
@@ -1097,7 +1194,11 @@ proc unitOf*(a: App, gid: int32): int32 =
     g = if i >= 0: a.groups[i].parent else: 0
     inc guard
 
-proc pieceLocked*(a: App, pc: int32): bool = a.groupLocked(a.pieceGroup(pc))
+proc pieceLocked*(a: App, pc: int32): bool =
+  a.groupLocked(a.pieceGroup(pc)) or
+    (a.geo != nil and pc >= 0 and pc < a.geo.pieces.len and a.geo.pieces[pc].locked)
+
+const DecalColor = [180'u8, 150, 255, 255]   ## Decals' gizmos and layer (rgba(180, 150, 255)).
 
 proc look*(o: LevelObject): tuple[half: Vec3, lift: float32, col: array[4, uint8]]
 
@@ -1144,7 +1245,7 @@ proc objectsChanged*() =
   inc objEpoch
 
 proc pickable*(a: App, o: LevelObject): bool =
-  a.visible(o) and o.tag notin a.layerLocked and not a.groupLocked(a.objGroup(o))
+  a.visible(o) and not o.locked and o.layer notin a.layerLocked and not a.groupLocked(a.objGroup(o))
 
 proc viewPickable*(a: App, o: LevelObject): bool =
   ## Whether a click in a view can hit o: there has to be something to click.
@@ -1336,7 +1437,9 @@ proc look*(o: LevelObject): tuple[half: Vec3, lift: float32, col: array[4, uint8
       try: col = rgba(parseInt(c[0]), parseInt(c[1]), parseInt(c[2]))
       except ValueError: discard
     (vec3(1.5, 6, 1.5), 6'f32, col)
-  of "PART": (vec3(1.5, 1.5, 1.5), 0'f32, rgba(255, 110, 255))
+  of "PART":
+    (vec3(1.5, 1.5, 1.5), 0'f32, if o.isDecal: DecalColor else: rgba(255, 110, 255))
+  of DecalLayer: (vec3(1.5, 1.5, 1.5), 0'f32, DecalColor)
   of "DOOR": (vec3(3, 3, 3), 0'f32, rgba(215, 150, 80))
   of "CONS": (vec3(3, 3, 3), 0'f32, rgba(80, 225, 205))
   of "TRIG": (vec3(3, 3, 3), 0'f32, rgba(255, 80, 80))
@@ -1357,6 +1460,136 @@ proc look*(o: LevelObject): tuple[half: Vec3, lift: float32, col: array[4, uint8
                else: vec3(2, 2, 2)
     (half, 0'f32, col)
   else: (vec3(2, 2, 2), 0'f32, rgba(200, 200, 200))
+
+type DecalLanding* = object
+  ## Where a decal object lands, as the game finds it (EPrNewDecal).
+  known*: bool          ## False: not worked out yet (drawn without its wall).
+  hit*: bool            ## A wall within DecalReach behind it.
+  noDecals*: bool       ## ...whose face has the No decals flag: the game draws nothing.
+  dist*: float32        ## How far behind it the wall is.
+  center*, normal*, right*, up*: Vec3   ## The decal's rectangle: center +- right +- up.
+  key: (int, Vec3, Vec3, Vec2)
+
+var decalLandings: Table[LevelObject, DecalLanding]
+
+proc decalLanding*(a: App, o: LevelObject, budget: var int): DecalLanding =
+  ## A ray along the object's -Y, DecalReach long, to the first face the game
+  ## collides with; the decal lies on that face's plane, upright along the
+  ## object's +Z (P3iCreateEffect: right = normal x up). Kept until the
+  ## geometry or the object changes; working one out costs a unit of budget.
+  let half = o.decalScale
+  let version = if a.geo != nil: a.geo.version else: -1
+  let key = (version, o.pos, o.rot, half)
+  let old = decalLandings.getOrDefault(o)
+  if old.known and (old.key == key or budget <= 0): return old
+  if budget <= 0: return DecalLanding()
+  dec budget
+  result = DecalLanding(known: true, key: key)
+  let m = objectMatrix(vec3(0, 0, 0), o.rot)
+  let back = (m * vec3(0, -1, 0)).normalize
+  let zAxis = (m * vec3(0, 0, 1)).normalize
+  let g = a.geo
+  if g != nil:
+    # From half a unit in front, as the preview looks (particlesim.snapDecal):
+    # the game's levels have decals up to that far inside their walls.
+    const Lead = 0.5'f32
+    let start = o.pos - back * Lead
+    let r = Ray(origin: start, dir: back)
+    let tip = o.pos + back * DecalReach
+    let (lo, hi) = (min(start, tip), max(start, tip))
+    var best = DecalReach + Lead
+    var face = -1
+    for i, f in g.faces:
+      if f.verts.len < 3 or (f.flags and (gfNoCollision or gfNoObjectCollision)) != 0: continue
+      if f.piece >= 0 and f.piece < g.pieces.len and g.pieces[f.piece].hidden: continue
+      var flo = g.points[f.verts[0]]
+      var fhi = flo
+      for v in f.verts:
+        flo = min(flo, g.points[v])
+        fhi = max(fhi, g.points[v])
+      if fhi.x < lo.x or fhi.y < lo.y or fhi.z < lo.z or flo.x > hi.x or flo.y > hi.y or flo.z > hi.z:
+        continue
+      let p0 = g.points[f.verts[0]]
+      for k in 1 ..< f.verts.len - 1:
+        let t = r.rayTriangle(p0, g.points[f.verts[k]], g.points[f.verts[k + 1]])
+        if t >= 0 and t <= best:
+          best = t
+          face = i
+    if face >= 0:
+      result.hit = true
+      result.noDecals = (g.faces[face].flags and gfNoDecals) != 0
+      result.dist = max(best - Lead, 0)
+      result.center = start + back * best
+      var n = g.normal(g.faces[face]).normalize
+      if dot(n, back) > 0: n = -n   # The side the decal is on.
+      result.normal = n
+      var right = cross(n, zAxis)
+      if right.lengthSq < 1e-8:
+        right = vec3(-n.z, 0, n.x)                   # the game's fallback: world up
+        if right.lengthSq < 1e-8: right = vec3(0, 0, 1)
+      right = right.normalize
+      result.right = right * half.x
+      result.up = cross(right, n).normalize * half.y
+  decalLandings[o] = result
+
+proc decalLanding*(a: App, o: LevelObject): DecalLanding =
+  ## decalLanding, worked out now if it has to be.
+  var budget = 1
+  a.decalLanding(o, budget)
+
+proc localRay(r: Ray, at: Vec3, ax: array[3, Vec3]): Ray =
+  ## r in the frame at `at` with orthonormal axes ax (distances along it stay the same).
+  let d = r.origin - at
+  Ray(origin: vec3(dot(d, ax[0]), dot(d, ax[1]), dot(d, ax[2])),
+      dir: vec3(dot(r.dir, ax[0]), dot(r.dir, ax[1]), dot(r.dir, ax[2])))
+
+proc decalPickRay*(a: App, o: LevelObject, r: Ray, thick = false): float32 =
+  ## Distance along r to a decal as its gizmo draws it, or -1: the picture's
+  ## rectangle a little off its wall (hit before the wall from in front, after
+  ## it from behind) and the box from the object out to it. thick (2D views,
+  ## which see walls edge-on): the rectangle half a unit deep either way.
+  ## Not the particle box: it's small next to most decals and reaches into the wall.
+  let land = a.decalLanding(o)
+  var best = -1'f32
+  template take(t: float32) =
+    if t >= 0 and (best < 0 or t < best): best = t
+  let half = o.decalScale
+  if land.hit:
+    let c = land.center + land.normal * 0.05
+    let (rl, ul) = (land.right.length, land.up.length)
+    if rl > 1e-6 and ul > 1e-6:
+      let ax = [land.right / rl, land.up / ul, land.normal]
+      let depth = if thick: 0.5'f32 else: 0'f32
+      take(localRay(r, c, ax).rayBox(vec3(-rl, -ul, -depth), vec3(rl, ul, depth)))
+  # The box from the object back to the wall (stopping just short of it), or
+  # the whole reach when there's no wall.
+  let reach = if land.hit: land.dist - 0.05 else: DecalReach
+  if reach > 0.01:
+    let m = objectMatrix(vec3(0, 0, 0), o.rot)
+    let ax = [(m * vec3(1, 0, 0)).normalize, (m * vec3(0, 1, 0)).normalize, (m * vec3(0, 0, 1)).normalize]
+    take(localRay(r, o.pos, ax).rayBox(vec3(-half.x, -reach, -half.y), vec3(half.x, 0, half.y)))
+  best
+
+proc decalBounds*(a: App, o: LevelObject): (Vec3, Vec3) =
+  ## The world box around what a decal's gizmo draws (its picture and the box
+  ## out to the object), for picking by screen area and rectangle selection.
+  let land = a.decalLanding(o)
+  let half = o.decalScale
+  var lo = o.pos
+  var hi = o.pos
+  let m = objectMatrix(o.pos, o.rot)
+  let reach = if land.hit: land.dist else: DecalReach
+  for k in boxCorners(vec3(0, -reach / 2, 0), vec3(half.x, reach / 2, half.y), 0):
+    let p = m * k
+    lo = min(lo, p)
+    hi = max(hi, p)
+  if land.hit:
+    for sx in [-1'f32, 1]:
+      for sy in [-1'f32, 1]:
+        let p = land.center + land.right * sx + land.up * sy
+        lo = min(lo, p)
+        hi = max(hi, p)
+  (lo, hi)
 
 proc corners*(o: LevelObject): array[8, Vec3] =
   ## The object's box: its model's bounds, or else its marker box.
@@ -1425,6 +1658,36 @@ proc pointing*(o: LevelObject): (bool, Vec3) =
     let t = objectMatrix(vec3(0, 0, 0), o.rot)
     (true, (t * vec3(0, 1, 0)).normalize)
   else: (false, vec3(0, 0, 0))
+
+proc ratioLocked*(a: App, key: string): bool =
+  ## Whether the vector field named key keeps its ratio: changing one of its
+  ## values scales the others with it (panels.nim's lock buttons).
+  key in a.ratioLocks
+
+proc keepRatio*(old: openArray[float], i: int, value: float, lo = -Inf, hi = Inf): seq[float] =
+  ## A ratio-locked vector: old with component i set to value and the others
+  ## scaled as much, so their ratios hold. From 0 no scale can be worked out:
+  ## then only i changes, unless all of them were 0 (they stay alike). The
+  ## scale stops where a component would leave lo..hi.
+  result = @old
+  if old[i] == 0:
+    if old.allIt(it == 0):
+      for v in result.mitems: v = value
+    else: result[i] = value
+    return
+  let want = value / old[i]
+  var (kLo, kHi) = (-Inf, Inf)
+  for v in old:
+    if v > 0: (kLo, kHi) = (max(kLo, lo / v), min(kHi, hi / v))
+    elif v < 0: (kLo, kHi) = (max(kLo, hi / v), min(kHi, lo / v))
+  let k = if kLo <= kHi: clamp(want, kLo, kHi) else: want
+  for j, v in old: result[j] = v * k
+  if k == want: result[i] = value
+
+proc keepRatio*(old: Vec3, i: int, value: float32, lo = -Inf, hi = Inf): Vec3 =
+  ## keepRatio for a Vec3.
+  let r = keepRatio([old.x.float, old.y.float, old.z.float], i, value.float, lo, hi)
+  vec3(r[0].float32, r[1].float32, r[2].float32)
 
 proc extentBox*(o: LevelObject): (bool, Vec3, Vec3) =
   ## Volumes some objects carry in their data (sounds, trigger volumes).
@@ -1520,7 +1783,7 @@ proc push*(a: App, c: Cmd) =
     var gone = k > a.redoStack.len
     if not gone:
       for i in a.redoStack.len - k ..< a.redoStack.len:
-        if a.redoStack[i].isModification: gone = true
+        if a.redoStack[i].changesLevel: gone = true
     a.cleanAt = if gone: -1 else: a.undoStack.len
   a.undoStack.add c
   a.redoStack.setLen 0
@@ -1544,7 +1807,7 @@ proc projSettings*(p: Project): ProjSettings =
   ProjSettings(title: p.title, sky: p.sky, music: p.music, musicVolume: p.musicVolume,
                autoBake: p.autoBake, ambient: p.ambient, softShadows: p.softShadows,
                bounces: p.bounces, bounceStrength: p.bounceStrength, bounceTint: p.bounceTint,
-               autoBounce: p.autoBounce, skyGrade: p.skyGrade, fog: p.fog)
+               autoBounce: p.autoBounce, skyGrade: p.skyGrade, fog: p.fog, texFilters: p.texFilters)
 
 proc editProject*(a: App, label: string, before: ProjSettings, merge = "") =
   ## After a change to the level's settings: saves them and leaves an undo
@@ -1573,29 +1836,47 @@ proc endMerge*(a: App) =
 proc visState*(a: App): VisState =
   for o in a.objects:
     if o.hidden: result.objs.add o
+    if o.shown: result.shownObjs.incl o
+    if o.locked: result.lockedObjs.incl o
+    if o.coll != 0: result.objColl[o] = o.coll
   if a.geo != nil:
     for i, p in a.geo.pieces:
       if p.hidden: result.pieces.incl i.int32
+      if p.locked: result.lockedPieces.incl i.int32
+      if p.coll != 0: result.pieceColl[i.int32] = p.coll
   result.layers = a.layerHidden
   result.locked = a.layerLocked
+  result.colls = a.colls
 
 proc sameVis(x, y: VisState): bool =
   if x.pieces != y.pieces or x.layers != y.layers or x.locked != y.locked or
-     x.objs.len != y.objs.len: return false
+     x.objs.len != y.objs.len or x.shownObjs != y.shownObjs: return false
+  if x.lockedObjs != y.lockedObjs or x.lockedPieces != y.lockedPieces or x.colls != y.colls or
+     x.objColl != y.objColl or x.pieceColl != y.pieceColl: return false
   for o in x.objs:
     if o notin y.objs: return false
   true
+
+proc settleMapSelection*(a: App)
 
 proc setVis(a: App, s: VisState) =
   var hidden: HashSet[pointer]
   for o in s.objs: hidden.incl cast[pointer](o)
   for o in a.objects:
     o.hidden = cast[pointer](o) in hidden
+    o.shown = o in s.shownObjs
+    o.locked = o in s.lockedObjs
+    o.coll = s.objColl.getOrDefault(o)
   if a.geo != nil:
-    for i in 0 ..< a.geo.pieces.len: a.geo.pieces[i].hidden = i.int32 in s.pieces
+    for i in 0 ..< a.geo.pieces.len:
+      a.geo.pieces[i].hidden = i.int32 in s.pieces
+      a.geo.pieces[i].locked = i.int32 in s.lockedPieces
+      a.geo.pieces[i].coll = s.pieceColl.getOrDefault(i.int32)
     a.geo.bump()
   a.layerHidden = s.layers
   a.layerLocked = s.locked
+  a.colls = s.colls
+  a.settleMapSelection()
 
 proc pushVisibility*(a: App, label: string, before: VisState) =
   ## After hiding, showing, locking or unlocking: one undo step, if anything changed.
@@ -1606,6 +1887,20 @@ proc pushVisibility*(a: App, label: string, before: VisState) =
 proc removeFromList(a: App, o: LevelObject) =
   let i = a.objects.find(o)
   if i >= 0: a.objects.delete(i)
+
+proc refreshRooms*(a: App) =
+  ## The game level's AI rooms in the views, scaled as Level Rescale left the
+  ## geometry (Geometry.origScale): read again only when that changes.
+  if a.proj == nil: return
+  let key = if a.geo != nil and a.geo.origMoved: $a.geo.origScaleNow & " " & $a.geo.origOffset else: ""
+  if key == a.roomsKey: return
+  a.roomsKey = key
+  if not fileExists(a.proj.bnvDae): return
+  try:
+    var scene = readDae(a.proj.bnvDae)
+    if a.geo != nil and a.geo.origMoved: scene.rescale(a.geo.origScaleNow, a.geo.origOffset)
+    a.rend.setRooms(scene)
+  except CatchableError as e: a.say("Could not read rooms: " & e.msg, true)
 
 proc applyCmd(a: App, c: Cmd, undo: bool) =
   if undo:
@@ -1632,6 +1927,7 @@ proc applyCmd(a: App, c: Cmd, undo: bool) =
       (s.title, s.sky, s.music, s.musicVolume, s.autoBake, s.ambient, s.softShadows, s.skyGrade, s.fog)
     (p.bounces, p.bounceStrength, p.bounceTint, p.autoBounce) =
       (s.bounces, s.bounceStrength, s.bounceTint, s.autoBounce)
+    p.texFilters = s.texFilters
     p.save()
   of ckVisibility: a.setVis(if undo: c.visBefore else: c.visAfter)
   of ckGeometry, ckSelect: discard
@@ -1640,7 +1936,9 @@ proc applyCmd(a: App, c: Cmd, undo: bool) =
     let v = a.geo.version
     a.geo = g.clone
     a.geo.version = v + 1
+    a.refreshRooms()
     a.selPieces.clear()
+    a.mapExtraPieces.clear()
     a.selFaces.clear()
     a.selHandles.clear()
   if not undo:
@@ -1745,8 +2043,15 @@ proc refreshCollections*(a: App) =
   ## Rereads what each collection holds; the textures of enabled ones get
   ## thumbnails.
   a.texCollections.setLen 0
+  a.texAnimated.clear()
   if a.proj == nil: return
   let p = a.proj
+  # Animated textures' frames (texanim.nim), for caches and projects made before them.
+  var gameDirs: seq[string]
+  for n in a.cfg.gameLevels:
+    ensureLevelAnims(a.cfg, n)
+    gameDirs.add levelTexturesDir(n)
+  ensureProjectAnims(a.cfg, p, gameDirs)
   var own, custom: seq[string]
   for t in a.textures:
     if t in p.customTextures: custom.add t else: own.add t
@@ -1779,6 +2084,14 @@ proc refreshCollections*(a: App) =
       for f in walkFiles(c.dir / "*.tga"): c.textures.add f.splitFile.name
       c.textures.sort
     a.texCollections.add c
+  for c in a.texCollections:
+    if not c.ready or not dirExists(c.dir / "anim"): continue
+    let listed = c.textures.toHashSet
+    for d in walkDirs(c.dir / "anim" / "*"):
+      let name = d.lastPathPart
+      if name notin listed or name in a.texAnimated: continue
+      let an = readTexAnim(c.dir / name & ".tga")
+      if an.frames > 1: a.texAnimated[name] = an
   a.thumbsLoaded = false
 
 proc enabledTextures*(a: App): seq[(string, int)] =
@@ -1800,6 +2113,7 @@ proc adoptTexture*(a: App, name: string) =
     if not fileExists(dst):
       createDir(dst.parentDir)   # A level made with no textures has no env/images yet.
       copyFile(src, dst)
+      copyTexAnim(src, dst)   # An animated texture's other frames.
       # Recorded: the copy goes again once no face uses it (dropUnusedAdopted).
       if src != dst and not name.startsWith("_marker") and name notin a.proj.adoptedTextures:
         a.proj.adoptedTextures.add name
@@ -1853,7 +2167,9 @@ proc dropUnusedAdopted*(a: App): seq[string] =
   if not ok: return
   for t in unused:
     if t in saved or a.collectionCopy(t).len == 0: continue
-    try: removeFile(a.texturePath(t))
+    try:
+      removeFile(a.texturePath(t))
+      removeTexAnim(a.texturePath(t))
     except OSError as e:
       a.say("Could not remove the texture " & t & ": " & e.msg, true)
       continue
@@ -1903,6 +2219,7 @@ proc updateFaceTemplate*(a: App) =
   let f = a.geo.faces[a.lastFace]
   var t = attrOf(f)
   t.frame = a.geo.texFrame(f, a.density(f.texture))
+  t.model = ""   # new geometry drawn in its look isn't part of an imported model
   a.faceTemplate = t
 
 proc newFaceAttr*(a: App): FaceAttr =
@@ -2113,6 +2430,7 @@ proc loadLayout*(a: App) =
   a.texThumb = clamp(j{"texThumb"}.getFloat(a.texThumb), MinTexThumb, MaxTexThumb).float32
   if j{"codeFontSize"}.getInt in CodeFontSizes: a.codeFontSize = j{"codeFontSize"}.getInt
   a.scriptSoundAutoplay = j{"scriptSoundAutoplay"}.getBool(false)
+  a.scriptBslPreview = j{"scriptBslPreview"}.getBool(true)
   a.scriptSoundVolume = clamp(j{"scriptSoundVolume"}.getFloat(1.0), 0, 1)
   a.flySpeed = clamp(j{"flySpeed"}.getFloat(a.flySpeed), MinFlySpeed, MaxFlySpeed).float32
   for m in RenderMode:
@@ -2124,6 +2442,10 @@ proc loadLayout*(a: App) =
         if $p == n.getStr: parts.incl p
     if parts != {}: a.previewParts = parts
   a.showGizmos = j{"gizmos"}.getBool(a.showGizmos)
+  a.opts.decalsUnlit = j{"decalsUnlit"}.getBool(a.opts.decalsUnlit)
+  if j{"ratioLocks"} != nil and j["ratioLocks"].kind == JArray:
+    a.ratioLocks.clear()
+    for n in j["ratioLocks"]: a.ratioLocks.incl n.getStr
   a.uvLock = j{"uvLock"}.getBool(a.uvLock)
   a.shapeGroup = j{"groupShapes"}.getBool(a.shapeGroup)
   a.gizmoLocal = j{"gizmoLocal"}.getBool(a.gizmoLocal)
@@ -2170,11 +2492,11 @@ proc saveLayout*(a: App) =
       "dock": a.dock.toJson, "dockVersion": 3, "textureGroup": a.texGroup,
       "textureGroupsClosed": a.texClosed.toSeq.sorted, "entityBrowserH": a.entityBrowserH,
       "classListFolded": a.classListFolded, "classFolded": a.classFolded.toSeq.sorted,
-      "entityPreviewSize": a.entityPreview, "texThumb": a.texThumb, "codeFontSize": a.codeFontSize, "scriptSoundAutoplay": a.scriptSoundAutoplay, "scriptSoundVolume": a.scriptSoundVolume, "entityGroupsOpen": a.browserOpen.toSeq.sorted,
+      "entityPreviewSize": a.entityPreview, "texThumb": a.texThumb, "codeFontSize": a.codeFontSize, "scriptSoundAutoplay": a.scriptSoundAutoplay, "scriptBslPreview": a.scriptBslPreview, "scriptSoundVolume": a.scriptSoundVolume, "entityGroupsOpen": a.browserOpen.toSeq.sorted,
       "soundGroupsOpen": a.soundOpen.toSeq.mapIt($it), "soundUsedOnly": a.soundUsedOnly,
       "flySpeed": a.flySpeed, "renderMode": $a.opts.mode,
       "realtimePreview": a.previewParts.toSeq.mapIt($it),
-      "gizmos": a.showGizmos, "gizmosHidden": a.gizmoHidden.toSeq.sorted,
+      "gizmos": a.showGizmos, "gizmosHidden": a.gizmoHidden.toSeq.sorted, "ratioLocks": a.ratioLocks.toSeq.sorted, "decalsUnlit": a.opts.decalsUnlit,
       "uvLock": a.uvLock, "groupShapes": a.shapeGroup, "gizmoLocal": a.gizmoLocal, "multisurfaceSnap": a.multiSnap, "uvViewHeight": a.uvView.height, "uvGrid": a.uvView.grid,
       "editorOnly": a.showEditorOnly, "editorOnlyParts": a.editorOnlyParts.toSeq.mapIt($it),
       "notesRange": a.notesRange, "photoKonokoGeneric": not a.photoNoKonoko,
@@ -2211,9 +2533,12 @@ proc restoreCamera(a: App) =
   cam.yaw = c{"yaw"}.getFloat(cam.yaw).float32
   cam.pitch = c{"pitch"}.getFloat(cam.pitch).float32
 
+proc refreshDecalPresets*(a: App)
+
 proc closeProject*(a: App) =
   ## Leaves the open map, keeping its 3D camera for next time.
   if a.proj == nil: return
+  forgetBakes()
   let preview = if a.proj.preview: a.proj.dir else: ""
   a.saveCamera()
   a.proj = nil
@@ -2222,6 +2547,10 @@ proc closeProject*(a: App) =
     try: removeDir(preview)
     except CatchableError: discard
   openSoundsDir = ""
+  decalDirs = ("", particleCacheDir() / "classes")
+  forgetDecalClasses()
+  decalLandings.clear()
+  a.refreshDecalPresets()
   a.ambientEdit = nil
   setProjectAmbients(@[])
 
@@ -2347,9 +2676,9 @@ proc addMissingLightFields*(o: LevelObject) =
   fill(osd, parseXml(Templates[o.tag]).xpath("OSD"))
 
 proc lights*(a: App): seq[Light] =
-  ## The lights that are on.
+  ## The lights that are on; a hidden light isn't in the level (Build leaves it out).
   for o in a.objects:
-    if o.tag in LightTags and o.lightOn: result.add o.light
+    if o.tag in LightTags and o.lightOn and a.visible(o): result.add o.light
 
 proc lightingKey*(a: App): string =
   ## Everything a bake depends on; a different key means the lighting is stale.
@@ -2358,7 +2687,7 @@ proc lightingKey*(a: App): string =
   if a.proj.bounces > 0:
     result.add &"|{a.proj.bounces}|{a.proj.bounceStrength}|{a.proj.bounceTint}|{a.texturesChanged}"
   for o in a.objects:
-    if o.tag in LightTags: result.add "|" & o.snapshot
+    if o.tag in LightTags: result.add "|" & o.snapshot & (if a.visible(o): "" else: "|hidden")
 
 proc indirectStale*(a: App): bool =
   ## Light bounces, and it wasn't baked since the last change (Indirect light
@@ -2415,14 +2744,15 @@ proc bounce(a: App, on: bool): Bounce =
 proc bakeLights*(a: App) =
   ## Bake light: replaces every visible face corner's color with the ambient
   ## color plus the lights' light and the light bouncing off the faces, as one
-  ## undo step.
+  ## undo step. Works out every corner again (automatic bakes only the ones a
+  ## change reaches).
   if a.proj == nil or a.geo == nil:
     a.say("This project has no editable geometry to light", true)
     return
   let before = a.geo.clone
   let t0 = epochTime()
   let lights = a.lights
-  let n = a.geo.bakeLighting(lights, a.ambientColor, a.proj.softShadows.float32, a.bounce(true))
+  let n = a.geo.bakeLighting(lights, a.ambientColor, a.proj.softShadows.float32, a.bounce(true), full = true)
   if n > 0: a.push geoCmd("Bake lighting", before, a.geo)
   a.bakeKey = a.lightingKey
   a.bounceKey = a.bakeKey
@@ -2438,8 +2768,9 @@ proc bakeWaits*(a: App): bool =
 proc autoBake*(a: App) =
   ## Once a frame: with automatic baking on, rebakes when a light, the ambient
   ## color or the geometry changed (with the bounced light only when Indirect
-  ## light automatically is on). No undo step: the lighting follows the edit
-  ## that changed it. On big levels it waits as long as the last bake took.
+  ## light automatically is on), working out again only the corners the change
+  ## reaches. No undo step: the lighting follows the edit that changed it. On
+  ## big levels it waits as long as the last bake took.
   if a.proj == nil or a.geo == nil or not a.proj.autoBake: return
   let key = a.lightingKey
   let withBounce = a.proj.autoBounce
@@ -2475,6 +2806,8 @@ proc updateWindowTitle*(a: App) =
 
 proc loadGroups(a: App)
 proc saveGroups(a: App, dir: string)
+proc loadCollections(a: App)
+proc saveCollections(a: App, dir: string): bool
 
 proc loadProject*(a: App, p: Project) =
   if a.proj != nil and a.proj != p: a.saveCamera()
@@ -2482,6 +2815,10 @@ proc loadProject*(a: App, p: Project) =
   a.rend.clearAll()
   a.proj = p
   openSoundsDir = p.soundsDir
+  decalDirs = (p.classesDir, particleCacheDir() / "classes")
+  forgetDecalClasses()
+  decalLandings.clear()
+  a.refreshDecalPresets()
   setProjectAmbients(loadAmbients(p.ambientsPath))
   if not p.preview: a.cfg.noteOpened(p.dir)
   a.files.setLen 0
@@ -2545,9 +2882,20 @@ proc loadProject*(a: App, p: Project) =
     except CatchableError as e:
       a.say("Could not read geometry: " & e.msg, true)
   a.loadGroups()
-  if fileExists(p.bnvDae):
-    try: a.rend.setRooms(readDae(p.bnvDae))
-    except CatchableError as e: a.say("Could not read rooms: " & e.msg, true)
+  # What's hidden stays hidden (and out of the build) from one session to the next.
+  a.layerHidden.clear()
+  try:
+    let h = loadHidden(p)
+    for o in a.objects:
+      o.hidden = hiddenKey(o.tag, o.id) in h.objects
+      o.shown = not o.hidden and hiddenKey(o.tag, o.id) in h.shown
+      o.locked = hiddenKey(o.tag, o.id) in h.locked
+    a.layerHidden = h.layers
+  except CatchableError as e:
+    a.say(e.msg, true)
+  a.loadCollections()
+  a.roomsKey = "-"
+  a.refreshRooms()
   a.faceTemplate = FaceAttr()
   a.lastFace = -1
   a.textures.setLen 0
@@ -2589,6 +2937,18 @@ proc spawnLabel*(o: LevelObject, points: int): string =
   elif points >= 2: "Spawn: random"
   else: "Spawn: default"
 
+proc saveHiddenState(a: App, dir: string): bool =
+  ## hidden.json: the hidden objects and Map layers (hidden pieces are in geometry.json).
+  ## True when the file changed.
+  var objs, locked, shown: seq[(string, int)]
+  for o in a.objects:
+    if o.hidden: objs.add (o.tag, o.id)
+    if o.locked: locked.add (o.tag, o.id)
+    # Only where it matters: in a hidden layer.
+    if o.shown and not o.hidden and o.layer in a.layerHidden: shown.add (o.tag, o.id)
+  try: result = saveHidden(dir, objs, toSeq(a.layerHidden).sorted, locked, shown)
+  except CatchableError as e: a.say("Could not save what's hidden: " & e.msg, true)
+
 proc saveProject*(a: App) =
   if a.proj == nil: return
   if a.proj.preview:
@@ -2607,6 +2967,8 @@ proc saveProject*(a: App) =
     a.proj.geometryEdited = true
     inc n
   a.saveGroups(a.proj.dir)
+  if a.saveCollections(a.proj.dir): inc n
+  if a.saveHiddenState(a.proj.dir): inc n
   n += a.scripts.saveAll
   a.proj.save()
   a.cleanAt = a.undoStack.len
@@ -2681,6 +3043,8 @@ proc saveProjectAs*(a: App, target: string, keepWorking: bool) =
         a.geo.save(p.geometryPath)
         p.geometryEdited = true
       a.saveGroups(dst)
+      discard a.saveCollections(dst)
+      discard a.saveHiddenState(dst)
       p.save()
       a.say(&"Saved a copy as {dst}")
     else:
@@ -2999,7 +3363,7 @@ proc pickAt*(a: App, vi: int, mouse: Vec2, geometryToo = true): Hit =
   result = Hit(kind: hkNone, t: Inf.float32, face: -1)
   for o in a.objects:
     if not a.viewPickable(o): continue
-    let t = o.pickRay(r)
+    let t = if o.isDecal: a.decalPickRay(o, r, thick = a.views[vi].cam.kind != vk3D) else: o.pickRay(r)
     if t >= 0 and t < result.t:
       result = Hit(kind: hkObject, obj: o, t: t, face: -1)
   if geometryToo and a.geometryVisible:
@@ -3147,6 +3511,7 @@ proc duplicateSelection*(a: App, offset: Vec3, linked = false, flash = false) =
     a.setPose(d, d.pos + offset, d.rot)
     d.selected = true
     a.objects.add d
+    a.ensureVisible(d)
     c.objs.add d
     c.indices.add d.file.list.findChild(d.node)
   if geoSel:
@@ -3359,6 +3724,7 @@ proc newObject(a: App, tag: string, pos: Vec3, xml: string): LevelObject =
   if tag notin AimedTags: o.rot = vec3(0, 0, 0)   # a sun or spot keeps its slant
   o.syncToNode()
   a.objects.add o
+  a.ensureVisible(o)   # placed in a hidden layer: shown on its own, as TrenchBroom does
   o
 
 proc addObject*(a: App, tag: string, pos: Vec3): LevelObject =
@@ -3406,6 +3772,16 @@ proc furnitureClasses*(a: App): HashSet[string] =
   for o in a.objects:
     if o.tag == "FURN": result.incl o.node.xpath("OSD/Class").str.strip
 
+proc geometryModels*(a: App): HashSet[string] =
+  ## Models imported as level geometry with faces still in the level.
+  if a.geo == nil: return
+  for f in a.geo.faces:
+    if f.model.len > 0: result.incl f.model
+
+proc creditedModels*(a: App): HashSet[string] =
+  ## What credits.nim lists: furniture classes and models imported as geometry.
+  a.furnitureClasses + a.geometryModels
+
 proc syncCredits*(a: App) =
   ## Keeps Third-party licenses.txt (credits.nim) to the credited models in the
   ## level, after every edit, undo, redo and project load, and says what changed.
@@ -3413,7 +3789,7 @@ proc syncCredits*(a: App) =
   let key = (objEpoch, a.proj.dir)
   if key == a.creditsSeen: return
   a.creditsSeen = key
-  let r = syncLicenses(a.proj.dir, a.proj.credits, a.furnitureClasses)
+  let r = syncLicenses(a.proj.dir, a.proj.credits, a.creditedModels)
   if r.error.len > 0: a.say("Could not update " & LicensesFile & ": " & r.error, true)
   for cls in r.added: a.say(LicensesFile & ": added the credit of " & cls)
   for cls in r.removed:
@@ -3423,7 +3799,7 @@ proc creditedClass*(a: App, base, credit: string): string =
   ## The furniture class for a model named base with this credit: base,
   ## unless the level or the credits use it for a model credited otherwise
   ## (two "scene.gltf" downloads), then base_2 and so on.
-  let present = a.furnitureClasses
+  let present = a.creditedModels
   result = base
   var n = 2
   while (result in present or result in a.proj.credits) and
@@ -3433,7 +3809,7 @@ proc creditedClass*(a: App, base, credit: string): string =
     inc n
 
 proc addImportedModel*(a: App, r: ImportedModel, pos: Vec3): LevelObject =
-  ## A model from File > Import > Models as furniture (modelimport.nim): a new
+  ## A model from File > Import > Models (modelimport.nim): a new
   ## furniture object owning the model's faces, as one undo step. Nil (and a
   ## message) when the level can't take geometry. Leaves the selection alone.
   if a.geo == nil:
@@ -3446,6 +3822,33 @@ proc addImportedModel*(a: App, r: ImportedModel, pos: Vec3): LevelObject =
   a.push Cmd(label: "Import " & r.name, kind: ckAdd, objs: @[o],
              indices: @[o.file.list.findChild(o.node)], geoBefore: geoBefore, geoAfter: a.geo.clone)
   o
+
+proc addImportedGeometry*(a: App, r: ImportedModel, pos: Vec3): int32 =
+  ## A model from File > Import > Models as level geometry: its faces become
+  ## one new piece of the level's own geometry at pos (the model's bottom
+  ## center), without furniture's flags, so they hide what's behind them and
+  ## are edited face by face. Each face keeps r.name (Face.model) for its
+  ## credit. One undo step; returns the piece, -1 (and a message) when the
+  ## level can't take geometry. Leaves the selection alone.
+  if a.geo == nil:
+    a.say("This project has no editable geometry, so it can't take " & r.name, true)
+    return -1
+  let geoBefore = a.geo.clone
+  let base = a.geo.points.len.int32
+  result = a.geo.pieces.len.int32
+  for q in r.geo.points: a.geo.points.add q + pos
+  a.geo.pieces.add Piece()
+  for f in r.geo.faces:
+    var nf = f
+    for v in nf.verts.mitems: v += base
+    nf.flags = nf.flags and not FurnitureFlags
+    nf.objectId = -1
+    nf.piece = result
+    nf.model = r.name
+    a.geo.faces.add nf
+  a.geo.bump()
+  a.addProjectTextures(r.textures)
+  a.push geoCmd("Import " & r.name, geoBefore, a.geo)
 
 proc importedTextures(a: App, p: Preset, prefab: Geometry): seq[string] =
   ## Copies an imported model's textures into the project (as custom
@@ -3534,6 +3937,18 @@ proc addPreset*(a: App, p: Preset, pos: Vec3): LevelObject =
   o.selected = true
   o
 
+const ImportedDecalsGroup* = "Imported decals"
+
+proc refreshDecalPresets*(a: App) =
+  ## The entity browser's decals made from pictures: the open project's own.
+  a.presets.keepItIf(it.group != ImportedDecalsGroup)
+  if a.proj == nil: return
+  for d in a.proj.importedDecals:
+    let png = a.proj.decalsDir / d.texture & ".png"
+    a.presets.add Preset(group: ImportedDecalsGroup, label: d.cls[DecalClassPrefix.len .. ^1], detail: d.cls,
+      tag: "PART", picture: (if fileExists(png): png else: ""),
+      fields: @[("OSD/Class", d.cls), ("OSD/Flags", "12"), ("OSD/DecalScale", fmtFloat(d.half.x) & " " & fmtFloat(d.half.y))])
+
 proc loadPresets*(a: App) =
   # The library may have been rebuilt: models are read again on next use.
   clearModelCache()
@@ -3542,6 +3957,7 @@ proc loadPresets*(a: App) =
   try: a.presets.add loadLibrary()
   except CatchableError as e: a.say("Could not read the entity library: " & e.msg, true)
   a.presets.add loadImported()
+  a.refreshDecalPresets()
   # Atlas entries can't be replaced: a rebuilt library's previews get new keys.
   a.previewStamp = libraryStamp()
 
@@ -3557,7 +3973,7 @@ proc presetsCurrent*(a: App): bool =
 proc previewKey*(a: App, p: Preset): string =
   ## The preset's preview in the UI atlas ("" = it has none); see loadPreviews.
   let k = p.thumbKey
-  if p.imported.len > 0: "ent:" & k
+  if p.imported.len > 0 or p.picture.len > 0: "ent:" & k
   elif k.len > 0 and a.previewStamp.len > 0: "ent:" & a.previewStamp & ":" & k else: ""
 
 proc loadPreviews*(a: App, wanted: seq[Preset]) =
@@ -3569,7 +3985,7 @@ proc loadPreviews*(a: App, wanted: seq[Preset]) =
     if key.len == 0 or key in a.previewTried: continue
     let path = p.thumbPath
     # Missing while the previews are still being rendered: try again later.
-    if not fileExists(path) and p.imported.len == 0 and not hasPreviews(): continue
+    if not fileExists(path) and p.imported.len == 0 and p.picture.len == 0 and not hasPreviews(): continue
     a.previewTried.incl key
     if not fileExists(path): continue
     try:
@@ -3594,25 +4010,45 @@ proc findIssues*(a: App, extra: seq[(Severity, string)] = @[]) =
   var seen: Table[string, float]
   for iss in a.issues: seen[iss.text] = iss.time
   a.issues.setLen 0
+  # Build leaves hidden things out (pieces, objects, layers), so their checks are skipped.
   var ids: CountTable[int]
   var player = false
+  var hiddenCodes: HashSet[int32]
   for o in a.objects:
     ids.inc o.id
+    if not a.visible(o):
+      if o.objectCode != -1: hiddenCodes.incl o.objectCode
+      continue
     if o.tag == "CHAR" and "IsPlayer" in o.node.xpath("OSD/Flags").str: player = true
   if not player:
     a.issues.add Issue(severity: sevWarning, text: "No player start (a character with the IsPlayer flag)", face: -1)
   for o in a.objects:
     if ids[o.id] > 1:
       a.issues.add Issue(severity: sevError, text: &"{typeName(o.tag)} #{o.id}: duplicate object id", obj: o, face: -1)
-    if o.tag in ["CHAR", "FURN", "WEAP", "PWRU", "CONS", "DOOR", "TURR", "TRIG"] and
+    if a.visible(o) and o.tag in ["CHAR", "FURN", "WEAP", "PWRU", "CONS", "DOOR", "TURR", "TRIG"] and
        o.node.xpath("OSD/Class").str.strip.len == 0:
       a.issues.add Issue(severity: sevError, text: &"{typeName(o.tag)} #{o.id}: no class", obj: o, face: -1)
-  if a.geo != nil:
+    if a.visible(o) and o.isDecal and a.geo != nil:
+      # The game looks for a decal's wall along its -Y (EPrNewDecal).
+      let land = a.decalLanding(o)
+      if not land.hit:
+        a.issues.add Issue(severity: sevWarning, obj: o, face: -1, text: &"Decal #{o.id}: no wall within " &
+          &"{DecalReach:g} units behind it (its -Y), so the game draws nothing")
+      elif land.noDecals:
+        a.issues.add Issue(severity: sevWarning, obj: o, face: -1,
+          text: &"Decal #{o.id}: its wall has the No decals flag, so the game draws nothing")
+  if a.geo != nil and GeometryLayer notin a.layerHidden:
+    let g = a.geo
+    proc leftOut(fi: int): bool =
+      let f = g.faces[fi]
+      (f.piece >= 0 and f.piece < g.pieces.len and g.pieces[f.piece].hidden) or
+        (f.objectId != -1 and f.objectId in hiddenCodes)
     var known = toHashSet(a.textures)
     var missing: CountTable[string]
     var untextured = 0
     var firstUntextured = -1
     for i, f in a.geo.faces:
+      if leftOut(i): continue
       if f.verts.len < 3:
         a.issues.add Issue(severity: sevError, text: &"Face {i}: fewer than three corners", face: i)
       elif f.texture == "NONE":
@@ -3631,6 +4067,7 @@ proc findIssues*(a: App, extra: seq[(Severity, string)] = @[]) =
         text: &"{untextured} face(s) have no texture yet, and Build needs one on each: enable a " &
               "collection in Texture Collections and give them one from the Texture Browser")
     for fp in a.geo.faceProblems:
+      if leftOut(fp.face): continue
       a.issues.add Issue(severity: fp.severity, text: &"{fp.faceRef.capitalizeAscii}: {fp.text}", face: fp.face, corner: fp.corner)
   for (sev, l) in extra:
     let text = l.capitalizeAscii
@@ -3647,3 +4084,186 @@ proc findIssues*(a: App, extra: seq[(Severity, string)] = @[]) =
   for iss in a.issues.mitems: iss.time = seen.getOrDefault(iss.text, now)
 
 include groups
+include mapcolls
+
+proc addTbMap*(a: App, r: TbImport): seq[int32] =
+  ## A TrenchBroom map from File > Import > TrenchBroom map (tbmap.nim): its
+  ## brushes become pieces where the map has them, its groups Catwalk groups
+  ## (linked copies stay linked to each other, not to an earlier import of the
+  ## same map), as one undo step. Open groups are closed first, so the map
+  ## isn't put inside one (and copied into each of its linked copies).
+  ## Returns the new pieces; empty (and a message) when the level can't take
+  ## geometry. Leaves the selection alone.
+  if a.geo == nil:
+    a.say("This project has no editable geometry, so it can't take " & r.file.extractFilename, true)
+    return
+  if a.openGroups.len > 0:
+    a.openGroups.setLen 0
+    a.refreshOpenSet()
+  let geoBefore = a.geo.clone
+  let basePoint = a.geo.points.len.int32
+  let basePiece = a.geo.pieces.len.int32
+  let baseGroup = a.newGroupId
+  var links: Table[string, string]
+  for i, g in r.groups:
+    var link = ""
+    if g.link.len > 0:
+      if g.link notin links: links[g.link] = a.newLink
+      link = links[g.link]
+    else: link = a.newLink
+    a.groups.add Group(id: baseGroup + i.int32, name: g.name, link: link,
+                       parent: (if g.parent >= 0: baseGroup + g.parent.int32 else: 0),
+                       xform: Affine(m: g.m, t: g.t))
+  a.geo.points.add r.geo.points
+  for p in r.geo.pieces:
+    var np = p
+    np.group = if p.group > 0: baseGroup + p.group - 1 else: 0
+    a.geo.pieces.add np
+    result.add a.geo.pieces.high.int32
+  for f in r.geo.faces:
+    var nf = f
+    for v in nf.verts.mitems: v += basePoint
+    nf.piece += basePiece
+    a.geo.faces.add nf
+  # Its scale, which Level Rescale changes from (rather than on top of it).
+  let name = r.file.extractFilename
+  a.geo.mapScales.keepItIf(it.file != name)
+  a.geo.mapScales.add MapScale(file: name, scale: parseFloat($r.scale))
+  a.geo.bump()
+  a.addProjectTextures(r.textures)
+  a.push geoCmd("Import " & r.file.extractFilename, geoBefore, a.geo)
+
+# --- Level Rescale ----------------------------------------------------------------------------
+
+const
+  MinRescale* = 0.001
+  MaxRescale* = 1000.0
+
+proc levelBounds*(a: App): (bool, Vec3, Vec3) =
+  ## The box around the level's visible geometry (Level Rescale's corners):
+  ## faces of hidden pieces, of hidden objects and hidden markers or invisible
+  ## faces aren't in it.
+  if a.geo == nil or not a.geometryVisible: return
+  var hiddenOwners: HashSet[int32]
+  for o in a.objects:
+    if o.objectCode != -1 and not a.visible(o): hiddenOwners.incl o.objectCode
+  var lo = vec3(Inf.float32, Inf.float32, Inf.float32)
+  var hi = -lo
+  var any = false
+  for fi, f in a.geo.faces:
+    if f.objectId != -1 and f.objectId in hiddenOwners: continue
+    if not a.faceVisible(fi): continue
+    for v in f.verts:
+      lo = min(lo, a.geo.points[v])
+      hi = max(hi, a.geo.points[v])
+      any = true
+  (any, lo, hi)
+
+proc rescaleLevel*(a: App, k: float64, c: Vec3): string =
+  ## Run > Add-Ons > Level Rescale: the whole level (hidden and locked parts
+  ## too) k times its size about c, as one undo step. Geometry and furniture
+  ## (its Scale) are scaled, UVs kept so textures scale with them; sizes in
+  ## object data are scaled (trigger volumes, sound boxes, lights' and
+  ## emissive faces' reach, decal sizes, soft shadows) and patrol path points
+  ## moved; everything else keeps its size and moves with the level: its
+  ## position is scaled about c, and doors, consoles, turrets and laser
+  ## triggers take their own geometry along. Groups' xforms (so linked copies
+  ## stay linked), the TrenchBroom maps' recorded scales, the game level's AI
+  ## rooms and door frame links (at Build) and the views follow. Returns what
+  ## it did.
+  if a.geo == nil or not (k > 0) or k == 1: return ""
+  if a.openGroups.len > 0:
+    a.openGroups.setLen 0
+    a.refreshOpenSet()
+  let cd = dvec3(c.x, c.y, c.z)
+  proc sc(p: Vec3): Vec3 =
+    let r = cd + (dvec3(p.x, p.y, p.z) - cd) * k
+    vec3(r.x.float32, r.y.float32, r.z.float32)
+  proc scText(text: string): string =
+    ## Numbers in object data times k.
+    var parts: seq[string]
+    for w in strutils.splitWhitespace(text):
+      try:
+        var t = formatFloat(parseFloat(w) * k, ffDecimal, 4)
+        t.trimZeros()
+        parts.add(if t == "-0": "0" else: t)
+      except ValueError: parts.add w
+    parts.join(" ")
+  let objs = a.objects
+  let geoBefore = a.geo.clone
+  let before = snapshotObjects(objs)
+  let projBefore = a.proj.projSettings
+  # Faces of objects that keep their size go with them (setPose below), the
+  # rest are scaled.
+  var rigidCodes: HashSet[int32]
+  for o in objs:
+    if o.objectCode != -1 and not o.canScale: rigidCodes.incl o.objectCode
+  var rigid, scaled: HashSet[int]
+  for fi, f in a.geo.faces:
+    if f.objectId != -1 and f.objectId in rigidCodes: rigid.incl fi
+    else: scaled.incl fi
+  if rigid.len > 0: a.geo.detachPoints(rigid)
+  for v in a.geo.pointsOf(scaled): a.geo.points[v] = sc(a.geo.points[v])
+  for fi in scaled:
+    if a.geo.faces[fi].light.emitRadius > 0:
+      a.geo.faces[fi].light.emitRadius = (a.geo.faces[fi].light.emitRadius * k).float32
+  var moved, furniture, clamped = 0
+  for o in objs:
+    if o.canScale:
+      a.setPose(o, sc(o.pos), o.rot, moveGeometry = false)
+      let want = o.scale * k.float32
+      var s = want
+      for i in 0 .. 2: s[i] = clamp(s[i], MinScale, MaxScale)
+      if s != want: inc clamped
+      o.scale = s
+      o.syncToNode()
+      inc furniture
+      continue
+    a.setPose(o, sc(o.pos), o.rot)
+    let node = o.node
+    proc scaleField(path: string) =
+      let e = node.xpath(path)
+      if e != nil and e.str.strip.len > 0: e.setText(scText(e.str))
+    case o.tag
+    of "SNDG":
+      scaleField("OSD/Box/Min")
+      scaleField("OSD/Box/Max")
+    of "TRGV": scaleField("OSD/Size")
+    of "PART": scaleField("OSD/DecalScale")
+    of "PATR":
+      let pts = o.node.xpath("OSD/Points")
+      if pts != nil:
+        for e in pts:
+          if e.kind == xnElement and e.attr("Point").len > 0:
+            e.setAttr("Point", fmtVec3(sc(parseVec3(e.attr("Point")))))
+    else:
+      if o.tag in LightTags: scaleField("OSD/Radius")
+    inc moved
+    o.file.dirty = true
+  # Groups: their xforms, so a linked copy still places its contents (and the
+  # change isn't taken for an edit inside one).
+  let x = Affine(m: [vec3(k.float32, 0, 0), vec3(0, k.float32, 0), vec3(0, 0, k.float32)],
+                 t: c * (1 - k).float32)
+  for g in a.groups.mitems: g.xform = x * g.xform
+  for m in a.geo.mapScales.mitems: m.scale = parseFloat(formatFloat(m.scale * k, ffDefault, 12))
+  if not a.proj.scratch: a.geo.rescaleOrig(k, cd)
+  a.geo.bump()
+  var cmd = editCmd("Rescale level", objs, before, geoBefore, a.geo)
+  a.proj.softShadows *= k
+  let projAfter = a.proj.projSettings
+  if projAfter != projBefore:
+    a.proj.save()
+    cmd.extra.add Cmd(label: "Rescale level", kind: ckProject, projBefore: projBefore, projAfter: projAfter)
+  a.push cmd
+  a.refreshRooms()
+  # The views keep showing the same spot.
+  for i in 0 .. 3:
+    if a.views[i].cam.kind == vk3D: a.views[i].cam.pos = sc(a.views[i].cam.pos)
+  a.focus2D = sc(a.focus2D)
+  a.zoom2D = (a.zoom2D / k).float32
+  a.sync2D()
+  result = &"Rescaled the level by {k:g} about {fmtVec3(c)}: {scaled.len} faces"
+  if furniture > 0: result.add &", {furniture} furniture"
+  if moved > 0: result.add &"; {moved} objects moved"
+  if clamped > 0: result.add &"; {clamped} furniture at their Scale's limit ({MinScale:g}..{MaxScale:g}): their Scale field is off, their geometry isn't"
+  a.say(result, warning = clamped > 0)

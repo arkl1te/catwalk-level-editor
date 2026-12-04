@@ -290,7 +290,7 @@ proc spinFaces*(g: Geometry, faces: openArray[int], anchor, axis: Vec3, angleDeg
         let look = if poly.part == spSide: plan.sides[poly.edge] else: plan.cap
         let a = look.attr
         var f = Face(texture: a.texture, flags: a.flags, scriptId: a.scriptId, untint: a.untint,
-                     light: a.light, objectId: -1, piece: pc)
+                     light: a.light, model: a.model, objectId: -1, piece: pc)
         for j, p in poly.corners:
           f.verts.add into.points.len.int32
           into.points.add f32(p)

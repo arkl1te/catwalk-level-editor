@@ -77,17 +77,34 @@ type
     objectId*: int32                 ## -1, or object type << 24 | object id: geometry
                                      ## owned by a furniture/door/console/... object.
     piece*: int32
+    model*: string                   ## The model imported as level geometry it came from
+                                     ## (its key in the project's credits), "" = none.
+                                     ## Faces cut, clipped or copied from it keep it.
 
   Piece* = object
     brush*: bool                     ## A convex solid made with Catwalk's tools.
     hidden*: bool
+    locked*: bool                    ## Locked on the Map panel: the views can't select it.
     group*: int32                    ## Group it belongs to (App.groups id), 0 = none.
+    coll*: int32                     ## Map panel collection it's in (App.colls id), 0 = none.
+
+  MapScale* = object
+    ## A TrenchBroom map imported into the level (File > Import > TrenchBroom map).
+    file*: string                    ## The .map file's name.
+    scale*: float64                  ## Oni units per TrenchBroom unit it is at now: its import's
+                                     ## scale, times every Level Rescale since.
 
   Geometry* = ref object
     points*: seq[Vec3]
     faces*: seq[Face]
     pieces*: seq[Piece]
     version*: int                    ## Bumped on every change (render cache key).
+    mapScales*: seq[MapScale]        ## Kept with the geometry, so undo takes them back with it.
+    origScale*: float64              ## Where Level Rescale put the game level's own data that
+    origOffset*: DVec3               ## Build still reads (its AI rooms, Project.bnvDae, and
+                                     ## the door frames its doors link to in its AKEV): each
+                                     ## point p is at p * origScale + origOffset (origScale 0:
+                                     ## where the files have it).
 
 const
   gfDoorFrame* = 0x01'u32
@@ -199,6 +216,17 @@ proc flagsText*(f: uint32): string =
 # --- queries ------------------------------------------------------------------------------
 
 proc bump*(g: Geometry) = inc g.version
+
+proc origMoved*(g: Geometry): bool =
+  ## Level Rescale moved the game level's own data: its files' points no longer fit.
+  (g.origScale != 0 and g.origScale != 1) or g.origOffset != dvec3(0, 0, 0)
+
+proc origScaleNow*(g: Geometry): float64 = (if g.origScale == 0: 1.0 else: g.origScale)
+
+proc rescaleOrig*(g: Geometry, k: float64, c: DVec3) =
+  ## The game level's own data scaled by k about c, on top of where it is now.
+  g.origScale = g.origScaleNow * k
+  g.origOffset = g.origOffset * k + c * (1 - k)
 
 proc center*(g: Geometry, f: Face): Vec3 =
   for v in f.verts: result += g.points[v]
@@ -683,6 +711,7 @@ proc save*(g: Geometry, path: string) =
     if f.tinted:
       let t = f.tint
       fj["ti"] = %((t[0].int shl 16) or (t[1].int shl 8) or t[2].int)
+    if f.model.len > 0: fj["md"] = %f.model
     proc animJson(m: CornerAnim): JsonNode =
       %*[m.mode.ord, m.interp.ord, (m.color[0].int shl 16) or (m.color[1].int shl 8) or m.color[2].int,
          m.period, m.offset, (if m.manual: 1 else: 0), m.low, m.high, m.stability, m.faultLen, m.unlit, m.seed.int]
@@ -706,8 +735,17 @@ proc save*(g: Geometry, path: string) =
   for p in g.pieces:
     let pj = %*{"b": p.brush}
     if p.group != 0: pj["g"] = %p.group
+    if p.hidden: pj["h"] = %true   # hidden pieces stay out of the build (withoutHidden)
+    if p.locked: pj["l"] = %true
+    if p.coll != 0: pj["c"] = %p.coll
     pcs.add pj
   let j = %*{"version": 1, "points": pts, "textures": texNames, "faces": faces, "pieces": pcs}
+  if g.mapScales.len > 0:
+    var ms = newJArray()
+    for m in g.mapScales: ms.add %*{"file": m.file, "scale": m.scale}
+    j["mapScales"] = ms
+  if g.origMoved:
+    j["orig"] = %*[g.origScaleNow, g.origOffset.x, g.origOffset.y, g.origOffset.z]
   let tmp = path & ".tmp"
   writeFile(tmp, $j)
   moveFile(tmp, path)
@@ -759,7 +797,7 @@ proc loadGeometry*(path: string): Geometry =
   for fj in j["faces"].getElems:
     var f = Face(texture: texNames[fj["t"].getInt], flags: uint32(fj["f"].getInt),
                  scriptId: fj["s"].getInt.int32, objectId: fj{"o"}.getInt(-1).int32,
-                 piece: fj["p"].getInt.int32)
+                 piece: fj["p"].getInt.int32, model: fj{"md"}.getStr)
     if fj.hasKey("ti"):
       let t = fj["ti"].getInt
       f.tint = [uint8((t shr 16) and 255), uint8((t shr 8) and 255), uint8(t and 255)]
@@ -801,11 +839,47 @@ proc loadGeometry*(path: string): Geometry =
       if e.len == 2: f.lightAnims.add LightLayer(corner: e[0].getInt.int32, anim: animOf(e[1]))
     result.faces.add f
   for pj in j["pieces"].getElems:
-    result.pieces.add Piece(brush: pj{"b"}.getBool, group: pj{"g"}.getInt.int32)
+    result.pieces.add Piece(brush: pj{"b"}.getBool, group: pj{"g"}.getInt.int32, hidden: pj{"h"}.getBool,
+                            locked: pj{"l"}.getBool, coll: pj{"c"}.getInt.int32)
+  for mj in j{"mapScales"}.getElems:
+    let k = mj{"scale"}.getFloat
+    if k > 0: result.mapScales.add MapScale(file: mj{"file"}.getStr, scale: k)
+  let rj = j{"orig"}.getElems
+  if rj.len == 4 and rj[0].getFloat > 0:
+    result.origScale = rj[0].getFloat
+    result.origOffset = dvec3(rj[1].getFloat, rj[2].getFloat, rj[3].getFloat)
   discard result.dropRepeatedBrushFaces()
 
 proc clone*(g: Geometry): Geometry =
-  Geometry(points: g.points, faces: g.faces, pieces: g.pieces, version: g.version)
+  Geometry(points: g.points, faces: g.faces, pieces: g.pieces, version: g.version,
+           mapScales: g.mapScales, origScale: g.origScale, origOffset: g.origOffset)
+
+type BuiltGeometry* = object
+  geo*: Geometry
+  newIndex*: seq[int]    ## Per face of the whole geometry: its index in geo, -1 when left out.
+  oldIndex*: seq[int]    ## Per face of geo: its index in the whole geometry (what the editor
+                         ## and the Issues list number it by).
+  hiddenPieces*: int     ## Hidden pieces that had faces.
+
+proc withoutHidden*(g: Geometry, hiddenObjects: HashSet[int32], allHidden: bool): BuiltGeometry =
+  ## The geometry Build makes the level from: without the faces of hidden pieces,
+  ## the faces owned by objects left out (their objectCodes in hiddenObjects), or
+  ## every face when the Geometry layer is hidden. Pieces and points stay as they
+  ## are, so piece and group numbers still match.
+  result.geo = Geometry(points: g.points, pieces: g.pieces, version: g.version, mapScales: g.mapScales,
+                        origScale: g.origScale, origOffset: g.origOffset)
+  result.newIndex = newSeq[int](g.faces.len)
+  var gone: HashSet[int32]
+  for i, f in g.faces:
+    let hiddenPiece = f.piece >= 0 and f.piece < g.pieces.len and g.pieces[f.piece].hidden
+    if hiddenPiece: gone.incl f.piece
+    if allHidden or hiddenPiece or (f.objectId != -1 and f.objectId in hiddenObjects):
+      result.newIndex[i] = -1
+    else:
+      result.newIndex[i] = result.geo.faces.len
+      result.oldIndex.add i
+      result.geo.faces.add f
+  result.hiddenPieces = gone.len
 
 # --- export for OniSplit -create:level ----------------------------------------------------------
 

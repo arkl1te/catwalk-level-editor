@@ -74,20 +74,56 @@ proc scriptFuncs*(text: string): seq[string] =
     inc i
 
 proc savePointNumbers*(text: string): seq[string] =
-  ## The (\d+) of every re"save_point\s+eq\s+(\d+)" in text.
+  ## The (\d+) of every re"save_point\s+eq\s+(\d+)" in text, and in .bslx of
+  ## re"save_point\s*==\s*(\d+)" and of the cases of a switch (save_point) { ... }.
   var i = text.find("save_point")
   while i >= 0:
     var next = i + 1
     let a = i + "save_point".len
     let b = skipWs(text, a)
-    if b > a and text.at(b, "eq"):
-      let c = skipWs(text, b + 2)
-      if c > b + 2:
+    let op = if b > a and text.at(b, "eq"): 2 elif text.at(b, "=="): 2 else: 0
+    if op > 0:
+      let c = skipWs(text, b + op)
+      if c > b + op or text[b] == '=':
         let e = skipSet(text, c, Digits)
         if e > c:
           result.add text[c ..< e]
           next = e
     i = text.find("save_point", next)
+  # switch (save_point) { case 1: ... case 2, 3: ... }
+  i = text.find("switch")
+  while i >= 0:
+    var j = skipWs(text, i + "switch".len)
+    if text.at(j, "("):
+      j = skipWs(text, j + 1)
+      if text.at(j, "save_point"):
+        j = skipWs(text, j + "save_point".len)
+        if text.at(j, ")"):
+          j = skipWs(text, j + 1)
+          if text.at(j, "{"):
+            var depth = 0
+            var k = j
+            while k < text.len:
+              case text[k]
+              of '{': inc depth
+              of '}':
+                dec depth
+                if depth == 0: break
+              of '#':
+                while k < text.len and text[k] != '\n': inc k
+              of 'c':
+                if depth == 1 and text.at(k, "case") and (k == 0 or text[k - 1] notin Word):
+                  var c = skipWs(text, k + 4)
+                  while true:
+                    let e = skipSet(text, c, Digits)
+                    if e == c: break
+                    result.add text[c ..< e]
+                    c = skipWs(text, e)
+                    if not text.at(c, ","): break
+                    c = skipWs(text, c + 1)
+              else: discard
+              inc k
+    i = text.find("switch", i + 1)
 
 proc replaceElement*(xml, tag, by: string): string =
   ## xml.replace(re"<Tag>[^<]*</Tag>", by): every such element with no child

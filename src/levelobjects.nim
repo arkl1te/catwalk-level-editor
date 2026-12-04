@@ -21,6 +21,10 @@ type
     rot*: Vec3              ## Degrees, as in the XML.
     scale*: Vec3            ## Furniture: ScaleField (1 1 1 when missing).
     hidden*: bool
+    shown*: bool            ## Shown on its own although its Map layer is hidden (TrenchBroom's
+                            ## VisibilityState::Shown); hiding the layer again drops it.
+    locked*: bool           ## Locked on the Map panel: the views can't select it.
+    coll*: int32            ## The Map panel collection it's in (App.colls id), 0 = none.
     selected*: bool
 
   ObjectField* = object
@@ -51,14 +55,14 @@ const
     ## the matrix from position and rotation only), but furniture is nothing but the level
     ## geometry it owns, and that is scaled in place (setScale). Build strips the element.
   ScaleTags* = ["FURN"]
-  MinScale* = 0.01'f32
+  MinScale* = 0.0001'f32   ## Models made in millimetres need 0.001.
   MaxScale* = 100'f32
 
   EditorFields = [RespawnField, MessageField, ScaleField]
 
   TypeNames* = {
     "CHAR": "Character", "CONS": "Console", "DOOR": "Door", "FLAG": "Flag",
-    "FURN": "Furniture", "LITE": "Point light", "NEUT": "Neutral", "PART": "Particle", "PATR": "Patrol path",
+    "DECAL": "Decal", "FURN": "Furniture", "LITE": "Point light", "NEUT": "Neutral", "PART": "Particle", "PATR": "Patrol path",
     "PWRU": "Power-up", "SNDG": "Sound", "SPOT": "Spot light", "SUNL": "Directional light", "TRGV": "Trigger volume", "TRIG": "Trigger",
     "TURR": "Turret", "WEAP": "Weapon"}.toTable
 
@@ -110,12 +114,20 @@ proc parseVec3*(s: string): Vec3 =
     try: result = vec3(parseFloat(f[0]), parseFloat(f[1]), parseFloat(f[2]))
     except ValueError: discard
 
-proc fmtFloat(f: float32): string =
+proc fmtFloat*(f: float32): string =
   result = formatFloat(f.float64, ffDecimal, 4)
   result.trimZeros()
   if result == "-0": result = "0"
 
 proc fmtVec3*(v: Vec3): string = &"{fmtFloat(v.x)} {fmtFloat(v.y)} {fmtFloat(v.z)}"
+
+proc fmtScale(v: Vec3): string =
+  ## ScaleField's value: six places, so a scale down to MinScale keeps its
+  ## digits and matches the geometry it scaled after a reload.
+  proc f(x: float32): string =
+    result = formatFloat(x.float64, ffDecimal, 6)
+    result.trimZeros()
+  &"{f(v.x)} {f(v.y)} {f(v.z)}"
 
 proc parseScale*(s: string): Vec3 =
   ## ScaleField's value; 1 for a missing or unusable component.
@@ -145,12 +157,99 @@ proc syncToNode*(o: LevelObject) =
     let e = o.node.xpath(ScaleField)
     if o.scale == vec3(1, 1, 1):
       if e != nil: o.node.removeChild(ScaleField)
-    elif e != nil: e.setText(fmtVec3(o.scale))
+    elif e != nil: e.setText(fmtScale(o.scale))
     else:
       let n = newElement(ScaleField)
-      n.add newText(fmtVec3(o.scale))
+      n.add newText(fmtScale(o.scale))
       o.node.add n
   o.file.dirty = true
+
+# --- decals ---------------------------------------------------------------------------------
+# A decal is a Particle object whose class has Appearance/DisplayType Decal (44
+# of level 0's 921 classes, all named d_*). The game projects it onto the wall
+# behind it (EPrNewDecal: a ray along the object's -Y, EPcDecal_FindWallDistance
+# long), centered where the ray hits, upright along the object's +Z, reaching
+# Scale * DecalScale.x to each side and YScale * DecalScale.y up and down
+# (P3rCreateDecal). Catwalk keeps decals in their own layer.
+
+const
+  DecalLayer* = "DECAL"
+    ## Not an object type: the layer of Particle objects whose class is a decal.
+  DecalReach* = 10'f32
+    ## How far behind a decal the game looks for its wall (EPcDecal_FindWallDistance).
+
+type DecalInfo* = object
+  decal*: bool
+  scale*: Vec2        ## The class's Scale and YScale (1 where they aren't plain numbers).
+  texture*: string    ## Its TexGeom.
+
+var decalDirs*: tuple[own, cache: string]
+  ## Where particle classes are read from: the open project's classes/
+  ## (BINA3RAP<name>.xml) first, then level 0's in the particle cache (<name>.xml).
+var decalInfos: Table[string, DecalInfo]
+
+proc forgetDecalClasses*() =
+  ## Reads the classes again on next use (a class file changed).
+  decalInfos.clear()
+
+proc tagText(s, tag: string, start = 0): string =
+  let open = "<" & tag & ">"
+  let a = s.find(open, start)
+  if a < 0: return ""
+  let b = s.find("</" & tag & ">", a)
+  if b < 0: "" else: s[a + open.len ..< b].strip
+
+proc decalInfo*(cls: string): DecalInfo =
+  let key = cls.strip.toLowerAscii
+  if key.len == 0: return
+  if key in decalInfos: return decalInfos[key]
+  var text = ""
+  for f in [(if decalDirs.own.len > 0: decalDirs.own / "BINA3RAP" & key & ".xml" else: ""),
+            (if decalDirs.cache.len > 0: decalDirs.cache / key & ".xml" else: "")]:
+    if f.len > 0 and fileExists(f):
+      try: text = readFile(f)
+      except IOError: discard
+      if text.len > 0: break
+  if text.len == 0:
+    # Level 0's classes aren't extracted yet: the game names every decal d_*.
+    return DecalInfo(decal: key.startsWith("d_"), scale: vec2(1, 1))
+  let app = max(0, text.find("<Appearance>"))
+  result.decal = tagText(text, "DisplayType", app) == "Decal"
+  result.texture = tagText(text, "TexGeom", app)
+  proc attr(v, name: string): float32 =
+    let i = v.find(name & "=\"")
+    if i < 0: raise newException(ValueError, "no " & name)
+    let a = i + name.len + 2
+    parseFloat(v[a ..< v.find('"', a)]).float32
+  proc num(tag: string): float32 =
+    # A random range or bell curve: the largest the decal is drawn (the frame
+    # holds it whatever the game rolls; 2 deviations for a bell curve).
+    let v = tagText(text, tag, app)
+    try:
+      if v.startsWith("<Random"): attr(v, "Max")
+      elif v.startsWith("<BellCurve"): attr(v, "Mean") + 2 * abs(attr(v, "StdDev"))
+      else: parseFloat(v).float32
+    except ValueError: 1'f32
+  result.scale.x = num("Scale")
+  result.scale.y = if tagText(text, "UseSeparateYScale", app) == "true": num("YScale") else: result.scale.x
+  decalInfos[key] = result
+
+proc isDecal*(o: LevelObject): bool =
+  o.tag == "PART" and o.node != nil and decalInfo(o.node.xpath("OSD/Class").str).decal
+
+proc layer*(o: LevelObject): string =
+  ## The Map layer o is in: its type, or the decals' own.
+  if o.isDecal: DecalLayer else: o.tag
+
+proc decalScale*(o: LevelObject): Vec2 =
+  ## Half the decal's width and height on its wall.
+  var ds = vec2(1, 1)
+  let s = strutils.splitWhitespace(o.node.xpath("OSD/DecalScale").str)
+  if s.len == 2:
+    try: ds = vec2(parseFloat(s[0]), parseFloat(s[1]))
+    except ValueError: discard
+  let c = decalInfo(o.node.xpath("OSD/Class").str).scale
+  vec2(abs(c.x * ds.x), abs(c.y * ds.y))
 
 proc label*(o: LevelObject): string =
   ## Short name shown in the outliner and viewports.
@@ -398,7 +497,7 @@ proc duplicate*(o: LevelObject, newId: int): LevelObject =
       at = i + 1
       break
   list.insert(n, at)
-  result = LevelObject(tag: o.tag, node: n, file: o.file)
+  result = LevelObject(tag: o.tag, node: n, file: o.file, coll: o.coll)
   result.syncFromNode()
   o.file.dirty = true
 

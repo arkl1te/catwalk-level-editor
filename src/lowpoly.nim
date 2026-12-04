@@ -1,6 +1,6 @@
 ## Run > Add-Ons > High-to-Low Poly Converter: a model with fewer faces, written
 ## as a Wavefront OBJ (+ MTL, its textures copied next to it), which File >
-## Import > Models as furniture (or the converter's Import toggle) takes.
+## Import > Models (or the converter's Import toggle) takes.
 ##
 ## Simplification is quadric error edge collapse (Garland & Heckbert 1997) in
 ## its half-edge form: a corner moves onto a neighbor, so every corner left is
@@ -884,40 +884,50 @@ proc countTrianglesCli*(args: seq[string]): int =
   ## catwalk --count-triangles RESULT WORK FILE...: each model's triangles (a
   ## quad is two, as the converter counts them), for the converter's list of
   ## sources; in its own process so a big model doesn't stop the editor.
-  ## RESULT gets {"counts": {file: n}, "errors": {file: why}}.
+  ## Also each model's size in Oni units, for the Model Resizer's list.
+  ## RESULT gets {"counts": {file: n}, "sizes": {file: [x, y, z]}, "errors": {file: why}}.
   if args.len < 3:
     stderr.writeLine "usage: catwalk --count-triangles RESULT.json WORK FILE..."
     return 2
   let (resultFile, work) = (args[0], args[1])
   var counts = newJObject()
+  var sizes = newJObject()
   var errors = newJObject()
   for src in args[2 .. ^1]:
     try:
       if dirExists(work): removeDir(work)
       createDir(work)
-      counts[src] = %readModel(src, work).triangleCount
+      let m = readModel(src, work)
+      counts[src] = %m.triangleCount
+      let size = m.modelSize
+      sizes[src] = %[size.x, size.y, size.z]
     except CatchableError as e:
       errors[src] = %e.msg
   try:
     if dirExists(work): removeDir(work)
   except OSError: discard
   try:
-    writeFile(resultFile & ".part", $(%*{"counts": counts, "errors": errors}))
+    writeFile(resultFile & ".part", $(%*{"counts": counts, "sizes": sizes, "errors": errors}))
     moveFile(resultFile & ".part", resultFile)
     0
   except CatchableError:
     1
 
-proc readTriangleCounts*(resultFile: string, files: seq[string]): seq[(int, string)] =
-  ## countTrianglesCli's result for each of files: (triangles, "") or (0, why).
+proc readTriangleCounts*(resultFile: string, files: seq[string]): seq[(int, Vec3, string)] =
+  ## countTrianglesCli's result for each of files: (triangles, size, "") or
+  ## (0, zero, why).
   var j: JsonNode = nil
   try: j = parseFile(resultFile)
   except CatchableError: discard
   for f in files:
-    if j != nil and j{"counts"}.hasKey(f): result.add (j["counts"][f].getInt, "")
+    if j != nil and j{"counts"}.hasKey(f):
+      var size = vec3(0)
+      let e = j{"sizes"}{f}.getElems
+      if e.len == 3: size = vec3(e[0].getFloat.float32, e[1].getFloat.float32, e[2].getFloat.float32)
+      result.add (j["counts"][f].getInt, size, "")
     else:
       let why = if j != nil: j{"errors"}{f}.getStr else: ""
-      result.add (0, if why.len > 0: why else: "couldn't count them")
+      result.add (0, vec3(0), if why.len > 0: why else: "couldn't count them")
 
 proc lowPolyJob*(files: seq[(string, string)], keep: float, logPath, work: string,
                  onDone: proc(rs: seq[LowPolyResult])): Job =

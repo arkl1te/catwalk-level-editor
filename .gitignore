@@ -5,3 +5,5 @@ ideas.txt
 *.pdb
 *.ilk
 /build/
+bugreports/
+mapping-protips.txt

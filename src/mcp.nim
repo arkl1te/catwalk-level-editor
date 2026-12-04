@@ -84,13 +84,30 @@ proc mcpTools*(): JsonNode =
       "status.object_types give the tags.",
       %*{"tag": {"type": "string"}, "pos": vec, "rot": vec}, @["tag", "pos"]),
     tool("import_model", "Imports model files (OBJ, glTF .gltf/.glb, Collada .dae, binary FBX; Blender's " &
-      "exports) as furniture, as File > Import > Models as furniture does: meters become Oni units (x10), " &
-      "the object's origin is the model's bottom center, textures fit 256x256. Runs as a job: status " &
-      "is busy until it ends, then the new FURN objects are selected. pos defaults to where the " &
-      "active view looks; several files go side by side along X. credit: the models' credit, listed " &
-      "in the project's Third-party licenses.txt while they are in the level.",
-      %*{"paths": {"type": "array", "items": {"type": "string"}}, "pos": vec, "credit": {"type": "string"}},
+      "exports) as File > Import > Models does: meters become Oni units (x10), the model's origin is " &
+      "its bottom center, textures fit 256x256. as: \"furniture\" (default: a FURN object owning the " &
+      "faces) or \"geometry\" (a new piece of the level's own geometry, without the Furniture and " &
+      "NoOcclusion flags). Runs as a job: status is busy until it ends, then the new FURN objects or " &
+      "pieces are selected. pos defaults to where the active view looks; several files go side by side " &
+      "along X. credit: the models' credit, listed in the project's Third-party licenses.txt while they " &
+      "are in the level.",
+      %*{"paths": {"type": "array", "items": {"type": "string"}}, "pos": vec, "credit": {"type": "string"},
+         "as": {"type": "string", "enum": ["furniture", "geometry"]}},
       @["paths"]),
+    tool("import_decals", "Makes decals from pictures (PNG, JPG, BMP, GIF, QOI, PPM, TGA, DDS, TIFF) as File > " &
+      "Import > Decal images does: each becomes a decal class of the project (d_CW_<NAME>, texture " &
+      "CW_DC_<NAME>), listed under Imported decals in the Entity tab. Runs as a job: status is busy until " &
+      "it ends. Place one with create_object PART, then set_object fields OSD/Class and OSD/DecalScale " &
+      "(half its width and height); a decal lies on the wall behind it, along its -Y, within 10 units.",
+      %*{"paths": {"type": "array", "items": {"type": "string"}}}, @["paths"]),
+    tool("import_map", "Imports a TrenchBroom .map file as File > Import > TrenchBroom map does: every " &
+      "brush becomes a Catwalk brush where the map has it (TrenchBroom's Z up becomes Oni's Y up), with its " &
+      "textures (CW_<name>, found under the map's game in TrenchBroom's preferences, then next to the map) " &
+      "and their alignment; groups and linked groups become Catwalk's; brushes on hidden layers start hidden. " &
+      "scale: Oni units per TrenchBroom unit (default 0.25). textures: a folder to look for the textures in " &
+      "first. Runs as a job: status is busy until it ends, then the map's brushes are selected.",
+      %*{"path": {"type": "string"}, "scale": {"type": "number"}, "textures": {"type": "string"}},
+      @["path"]),
     tool("set_object", "Changes an object's position, rotation (degrees), scale (furniture only: " &
       "along its own axes, scaling the geometry it owns), tint (furniture only: [r, g, b] 0-255 " &
       "on every face it owns, 255 = none), flags (furniture only: {\"NoShadow\": true, ...} sets or " &
@@ -121,6 +138,16 @@ proc mcpTools*(): JsonNode =
          "faces": {"type": "array", "items": {"type": "integer"}},
          "add": {"type": "boolean", "description": "Keep the current selection"}}),
     tool("move_selection", "Moves the selection by an offset.", %*{"offset": vec}, @["offset"]),
+    tool("rescale_level", "Scales the whole level as Run > Add-Ons > Level Rescale does, as one undo " &
+      "step: geometry and furniture scale, other objects keep their size and move; trigger volumes, sound " &
+      "boxes, light radii, decal sizes and patrol points scale; groups, AI rooms and recorded TrenchBroom map " &
+      "scales follow. Either factor, or from and to (Oni units per TrenchBroom unit; from defaults to the " &
+      "level's recorded map scale, of map when several are recorded). anchor: origin (default), corner (of " &
+      "the visible geometry's box; corner picks min or max per axis, e.g. [\"min\", \"min\", \"max\"]) " &
+      "or selection (the one selected object's position).",
+      %*{"factor": {"type": "number"}, "from": {"type": "number"}, "to": {"type": "number"},
+         "map": {"type": "string"}, "anchor": {"type": "string", "enum": ["origin", "corner", "selection"]},
+         "corner": {"type": "array", "items": {"type": "string", "enum": ["min", "max"]}}}),
     tool("set_camera", "Sets a view's camera. 3D: pos, then look_at or yaw and pitch (degrees; " &
       "yaw 0 looks toward -Z). 2D: center and zoom (pixels per unit). kind: 3D, Top, Front or Side.",
       %*{"view": {"type": "integer"}, "kind": {"type": "string"}, "pos": vec, "look_at": vec,

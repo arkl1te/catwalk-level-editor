@@ -1,7 +1,9 @@
-## Credits of imported models (File > Import > Models as furniture, Credits):
-## the project keeps each credit by the furniture's class (project.json
-## "credits"), and <project>/Third-party licenses.txt lists those whose
-## furniture is in the level. An entry is a block of lines after a blank line:
+## Credits of imported models (File > Import > Models, Credits):
+## the project keeps each credit by the furniture's class, or for a model
+## imported as level geometry by the name its faces carry (Face.model)
+## (project.json "credits"), and <project>/Third-party licenses.txt lists
+## those whose furniture or faces are in the level. An entry is a block of
+## lines after a blank line:
 ##
 ##   Model: <class> (<model file>)
 ##   <the credit, as typed or pasted>

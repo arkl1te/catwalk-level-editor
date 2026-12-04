@@ -74,6 +74,7 @@ const iconPaths = {
   "hammer": (24, "M14.5 2.5l7 7-3 3-2-2-8.2 8.2-3-3L13.5 7.5l-2-2z"),
   "multisnap": (24, "M2 13h8v8H2zM12 3h10v7.5H12zM12 13h10v8H12z"),
   "localaxes": (24, "M8.4 20.9L17.6 17.2L18.5 19.2L21.9 14.4L16.1 13.3L16.9 15.3L7.6 19.1zM8.9 19.6L5.2 10.4L7.2 9.5L2.4 6.1L1.3 11.9L3.3 11.1L7.1 20.4z"),
+  "collection": (24, "M3 7h18v13H3zm2 2v9h14V9zM5 3h14v2H5zM8 11h8v2H8z"),
   "group": (24, "M3 3h18v18H3zM5 5v14h14V5zM7 7h5v5H7zM12 12h5v5h-5z"),
   "uvlock": (24, "M4 4h7v7H4zm2 2v3h3V6zm7-2h7v7h-7zm2 2v3h3V6zM4 13h7v7H4zm2 2v3h3v-3zm9-2a3 3 0 013 3v1h1v4h-8v-4h1v-1a3 3 0 013-3zm0 2a1 1 0 00-1 1v1h2v-1a1 1 0 00-1-1z"),
 }

@@ -33,6 +33,7 @@ type
     untint*: array[3, uint8]  ## Face.untint: 255 minus the tint (zero = untinted).
     light*: FaceLight         ## Face.light: its unlit factor and emissive light.
     frame*: TexFrame          ## Mapping new faces get (World align when not ok).
+    model*: string            ## Face.model: faces cut or rebuilt from a model's faces keep it.
 
   Side* = enum sideFront, sideBack, sideBoth
 
@@ -54,7 +55,7 @@ proc defaultAttr*(texture: string): FaceAttr =
 
 proc attrOf*(f: Face): FaceAttr =
   FaceAttr(texture: f.texture, flags: f.flags, scriptId: f.scriptId, untint: f.untint, light: f.light,
-           color: (if f.colors.len > 0: f.colors[0] else: [200'u8, 200, 200, 255]))
+           model: f.model, color: (if f.colors.len > 0: f.colors[0] else: [200'u8, 200, 200, 255]))
 
 # --- texture projection -------------------------------------------------------------------
 
@@ -465,7 +466,7 @@ proc mapNewFace*(g: Geometry, f: var Face, attr: FaceAttr, density: float32) =
 proc addPolygon(g: Geometry, poly: seq[Vec3], attr: FaceAttr, piece: int32,
                 density: float32): int =
   var f = Face(texture: attr.texture, flags: attr.flags, scriptId: attr.scriptId,
-               untint: attr.untint, light: attr.light, objectId: -1, piece: piece)
+               untint: attr.untint, light: attr.light, model: attr.model, objectId: -1, piece: piece)
   for p in poly:
     f.verts.add g.points.len.int32
     g.points.add p
@@ -1097,7 +1098,7 @@ proc separatePieces*(g: Geometry, pieces: seq[int32]): seq[int32] =
     for fi in 0 ..< g.faces.len:
       if g.faces[fi].piece != pc or g.faces[fi].objectId != -1: continue
       if not first:
-        g.pieces.add Piece(group: g.pieces[pc].group)
+        g.pieces.add Piece(group: g.pieces[pc].group, coll: g.pieces[pc].coll)
         g.faces[fi].piece = g.pieces.high.int32
         result.add g.pieces.high.int32
       first = false
@@ -1107,7 +1108,8 @@ proc separatePieces*(g: Geometry, pieces: seq[int32]): seq[int32] =
 proc separateFaces*(g: Geometry, faces: seq[int]): int32 =
   ## Moves the faces into one new piece of their own, with their own points,
   ## in the first's group. The pieces they leave stop being brushes.
-  g.pieces.add Piece(group: g.pieces[g.faces[faces[0]].piece].group)
+  g.pieces.add Piece(group: g.pieces[g.faces[faces[0]].piece].group,
+                    coll: g.pieces[g.faces[faces[0]].piece].coll)
   result = g.pieces.high.int32
   for fi in faces:
     g.pieces[g.faces[fi].piece].brush = false
@@ -1154,7 +1156,8 @@ proc duplicateFaces*(g: Geometry, faces: seq[int], offset: Vec3): seq[int] =
     var f = g.faces[fi]
     if f.piece notin pieceMap:
       pieceMap[f.piece] = g.pieces.len.int32
-      g.pieces.add Piece(brush: g.pieces[f.piece].brush, group: g.pieces[f.piece].group)
+      g.pieces.add Piece(brush: g.pieces[f.piece].brush, group: g.pieces[f.piece].group,
+                        coll: g.pieces[f.piece].coll)
     f.piece = pieceMap[f.piece]
     f.objectId = -1
     for v in f.verts.mitems:
@@ -1271,13 +1274,13 @@ proc clipPieces*(g: Geometry, pieces: HashSet[int32], pl: Plane, side: Side,
         let s = g.normal(g.faces[fi]).dot(pl.n)
         if s < 0: front = true
         elif s > 0: back = true
-    let (brush, group) = (g.pieces[pc].brush, g.pieces[pc].group)
+    let (brush, group, coll) = (g.pieces[pc].brush, g.pieces[pc].group, g.pieces[pc].coll)
     for keepFront in [true, false]:
       if (keepFront and side == sideBack) or (not keepFront and side == sideFront): continue
       if not (if keepFront: front else: back): continue
       let cut = if keepFront: back else: front
       let target = g.pieces.len.int32
-      g.pieces.add Piece(brush: brush, group: group)
+      g.pieces.add Piece(brush: brush, group: group, coll: coll)
       var kept: seq[Face]
       var flat = false
       for fi in fs:
@@ -1301,7 +1304,7 @@ proc clipPieces*(g: Geometry, pieces: HashSet[int32], pl: Plane, side: Side,
           var attr = attrOf(like)
           attr.frame = g.texFrame(like, densityOf(like.texture))
           var f = Face(texture: attr.texture, flags: attr.flags, scriptId: attr.scriptId,
-                       untint: attr.untint, light: attr.light, objectId: like.objectId, piece: target)
+                       untint: attr.untint, light: attr.light, model: attr.model, objectId: like.objectId, piece: target)
           for p in poly:
             f.verts.add g.points.len.int32
             g.points.add p
@@ -1639,7 +1642,7 @@ proc subtractSurfaces*(g: Geometry, faces: seq[int], subtrahends: seq[int32],
         var attr = attrOf(src)
         attr.frame = g.texFrame(src, densityOf(src.texture))
         var f = Face(texture: attr.texture, flags: attr.flags, scriptId: attr.scriptId,
-                     untint: attr.untint, light: attr.light, objectId: -1, piece: piece)
+                     untint: attr.untint, light: attr.light, model: attr.model, objectId: -1, piece: piece)
         for k in countdown(cell.high, 0):
           f.verts.add g.points.len.int32
           g.points.add cell[k]
@@ -2112,7 +2115,7 @@ proc replacePiece*(g: Geometry, pc: int32, planes: seq[Plane], maps: seq[UVMap],
     let k = bestMap(maps, planes[i].n)
     let m = if k >= 0: maps[k] else: UVMap(attr: fallback)
     var f = Face(texture: m.attr.texture, flags: m.attr.flags, scriptId: m.attr.scriptId,
-                 untint: m.attr.untint, light: m.attr.light, objectId: -1, piece: pc)
+                 untint: m.attr.untint, light: m.attr.light, model: m.attr.model, objectId: -1, piece: pc)
     for p in poly:
       f.verts.add g.points.len.int32
       g.points.add p
@@ -2205,7 +2208,7 @@ proc hullLike*(g: Geometry, points: seq[Vec3], src: seq[int], densityOf: proc(te
         if d < bestD: (best, bestD) = (k, d)
     let attr = looks[best]
     var f = Face(texture: attr.texture, flags: attr.flags, scriptId: attr.scriptId,
-                 untint: attr.untint, light: attr.light, objectId: -1, piece: pc)
+                 untint: attr.untint, light: attr.light, model: attr.model, objectId: -1, piece: pc)
     for p in poly:
       f.verts.add g.points.len.int32
       g.points.add p
@@ -2424,7 +2427,7 @@ proc extendFace*(g: Geometry, fi: int, p, q, along: Vec3): int =
     if pkey(g.points[f.verts[k]]) != pkey(p) or pkey(g.points[f.verts[next]]) != pkey(q): continue
     let map = g.uvMapOf(f)
     var n = Face(texture: f.texture, flags: f.flags, scriptId: f.scriptId, untint: f.untint, light: f.light,
-                 objectId: f.objectId, piece: f.piece)
+                 model: f.model, objectId: f.objectId, piece: f.piece)
     let far = g.points.len.int32
     g.points.add q + along
     g.points.add p + along

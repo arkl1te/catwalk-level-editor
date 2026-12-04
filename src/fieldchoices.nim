@@ -189,7 +189,7 @@ proc refresh*(c: Catalog, gameData, projDir: string) =
   if projDir != c.projDir: c.readProject(projDir)
   var files: seq[string]
   for f in walkDirRec(projDir / "IGMD"):
-    if f.toLowerAscii.endsWith(".bsl"): files.add f
+    if f.toLowerAscii.endsWith(".bsl") or f.toLowerAscii.endsWith(".bslx"): files.add f
   files.sort
   var stamp = ""
   for f in files:

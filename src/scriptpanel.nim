@@ -13,7 +13,7 @@
 ## Ctrl+click on a sound's name opens it in the sound player (drawMini).
 ## Ctrl+wheel changes the text size (Ctrl+0 puts it back).
 
-import bsldefs, bslparse, scriptedit
+import bsldefs, bslparse, bslx, scriptedit
 
 const
   ScriptTabsH = 26'f32
@@ -251,7 +251,7 @@ proc focusParticles(a: App, p: PartTargets, tag: string) =
   for e in p.envs: spots.add e.pos
   a.clearSelection()
   for o in objs:
-    if o.hidden: o.hidden = false
+    a.ensureVisible(o)
     o.selected = true
   if objs.len > 0:
     a.showPanel(pkProperties)
@@ -291,6 +291,14 @@ proc resolveTok(a: App, t: Tok): LevelObject =
 
 proc scriptRoot(a: App): string = a.proj.dir / "IGMD"
 
+proc isBslx*(path: string): bool = path.toLowerAscii.endsWith(".bslx")
+proc isScriptFile*(path: string): bool =
+  let l = path.toLowerAscii
+  l.endsWith(".bsl") or l.endsWith(".bslx")
+
+proc scanScriptDecls(path: string, lines: seq[string]): seq[Decl] =
+  if path.isBslx: scanBslxDecls(lines) else: scanDecls(lines, lexBsl(lines))
+
 proc relScript(a: App, path: string): string =
   try: path.relativePath(a.scriptRoot) except CatchableError: path.extractFilename
 
@@ -312,7 +320,7 @@ proc refreshScripts(a: App) =
     e.files.setLen 0
     if dirExists(a.scriptRoot):
       for f in walkDirRec(a.scriptRoot):
-        if f.toLowerAscii.endsWith(".bsl"): e.files.add f
+        if f.isScriptFile: e.files.add f
     e.files.sort(cmpIgnoreCase)
     for f in e.files:
       var t: Time
@@ -322,7 +330,7 @@ proc refreshScripts(a: App) =
         var lines: seq[string]
         try: lines = readFile(f).replace("\r\n", "\n").split('\n')
         except IOError: discard
-        e.disk[f] = DiskFile(time: t, decls: scanDecls(lines, lexBsl(lines)))
+        e.disk[f] = DiskFile(time: t, decls: scanScriptDecls(f, lines))
     for b in e.buffers: b.checkDisk()
   # The index: open buffers as edited, the other files as on disk.
   var key = ""
@@ -346,16 +354,61 @@ proc refreshScripts(a: App) =
     seen.incl b.path
     let cached = bufDecls.getOrDefault(b.path, (-1, newSeq[Decl]()))
     if cached[0] != b.version:
-      bufDecls[b.path] = (b.version, scanDecls(b.lines, lexBsl(b.lines)))
+      bufDecls[b.path] = (b.version, scanScriptDecls(b.path, b.lines))
     addDecls(b.path, bufDecls[b.path][1])
   for f in e.files:
     if f notin seen and f in e.disk: addDecls(f, e.disk[f].decls)
   e.index = idx
   inc e.indexVersion
 
+var
+  bslxCache: tuple[key: string, res: BslxResult]
+  diskLines: Table[string, (Time, seq[string])]
+
+proc linesOf(a: App, path: string): seq[string] =
+  ## A script's text: the open tab's (unsaved edits included), else the file's.
+  for b in a.scripts.buffers:
+    if b.path == path: return b.lines
+  var t: Time
+  try: t = getLastModificationTime(path)
+  except OSError: return
+  if path in diskLines and diskLines[path][0] == t: return diskLines[path][1]
+  try: result = readFile(path).replace("\r\n", "\n").split('\n')
+  except IOError: discard
+  diskLines[path] = (t, result)
+
+proc bslxBuild(a: App): BslxResult =
+  ## Every .bslx of the level compiled together (as Build does), for their problems and
+  ## the .bsl they become; again when any script changes.
+  let e = a.scripts
+  if bslxCache.key == e.indexKey and e.indexKey.len > 0: return bslxCache.res
+  var paths = e.files
+  for b in e.buffers:
+    if b.path notin paths: paths.add b.path
+  var srcs: seq[BslxSource]
+  var plain: seq[(string, seq[string])]
+  for p in paths:
+    if p.isBslx: srcs.add BslxSource(path: p, lines: a.linesOf(p))
+    elif p.parentDir == a.scriptRoot / a.proj.envName: plain.add (p, a.linesOf(p))
+  bslxCache = (e.indexKey, compileBslx(srcs, plain, e.defs, e.index))
+  bslxCache.res
+
+proc bslxOut(a: App, path: string): (bool, BslxOut) =
+  for u in a.bslxBuild.units:
+    if u.path == path: return (true, u)
+
+proc analyzeScript(a: App, path: string, lines: seq[string]): Analysis =
+  ## A script file's tokens, calls, declarations and problems: .bslx as its compiler reads it.
+  let e = a.scripts
+  if path.isBslx:
+    let (ok, u) = a.bslxOut(path)
+    if ok: return u.an
+    return compileBslx(@[BslxSource(path: path, lines: lines)], @[], e.defs, e.index).units[0].an
+  analyze(lines, lexBsl(lines), e.defs, e.index)
+
 proc analysisOf(a: App, b: ScriptBuffer): Analysis =
   if b.an == nil or b.anVersion != b.version or b.anIndex != a.scripts.indexVersion:
-    b.an = analyze(b.lines, lexBsl(b.lines), a.scripts.defs, a.scripts.index)
+    b.an = a.analyzeScript(b.path, b.lines)
     b.anVersion = b.version
     b.anIndex = a.scripts.indexVersion
   b.an
@@ -424,7 +477,7 @@ proc trgvStartedTags(a: App): HashSet[string] =
       var lines: seq[string]
       try: lines = readFile(f).replace("\r\n", "\n").split('\n')
       except IOError: discard
-      diskCalls[f] = (t, analyze(lines, lexBsl(lines), e.defs, e.index))
+      diskCalls[f] = (t, a.analyzeScript(f, lines))
     scan(diskCalls[f][1])
   var tags: HashSet[string]
   var done: HashSet[string]
@@ -481,7 +534,7 @@ proc scriptViews*(a: App, only = "", text = false): seq[ScriptView] =
     else:
       try: lines = readFile(p).replace("\r\n", "\n").split('\n')
       except IOError: discard
-      an = analyze(lines, lexBsl(lines), e.defs, e.index)
+      an = a.analyzeScript(p, lines)
     if text: v.lines = lines
     for d in an.diags: v.problems.add (d.line + 1, d.col + 1, d.error, d.msg)
     result.add v
@@ -566,8 +619,7 @@ proc focusObject*(a: App, o: LevelObject) =
   ## Selects o and shows it everywhere: its Properties, its row in the Map
   ## tab (both in sight: the Map moves under the Properties if they share a
   ## stack) and the views framed on it.
-  if o.hidden:
-    o.hidden = false
+  a.ensureVisible(o)
   a.clearSelection()
   o.selected = true
   a.showPanel(pkProperties)
@@ -817,6 +869,10 @@ proc completions(a: App, b: ScriptBuffer, an: Analysis, ctx: CaretCtx): seq[Comp
     for kw in ["func", "var", "if", "else", "return", "sleep", "fork"]:
       result.add CompItem(label: kw, insert: kw, detail: "keyword", doc: Keywords[kw], kind: semKeyword,
                           then: kw != "else", what: "keyword")
+    if b.path.isBslx:
+      for kw in ["switch", "case", "default", "break", "const", "enum", "struct"]:
+        result.add CompItem(label: kw, insert: kw, detail: "keyword (.bslx)", doc: BslxKeywords[kw],
+                            kind: semKeyword, then: kw notin ["break"], what: "keyword")
     result.commands(false)
     result.funcs(true)
     result.variables()
@@ -1092,7 +1148,7 @@ proc fileAnalysis(a: App, path: string): (seq[string], Analysis) =
   var lines: seq[string]
   try: lines = readFile(path).replace("\r\n", "\n").split('\n')
   except IOError: return
-  let an = analyze(lines, lexBsl(lines), e.defs, e.index)
+  let an = a.analyzeScript(path, lines)
   diskAn[path] = (t, e.indexVersion, lines, an)
   (lines, an)
 
@@ -1270,7 +1326,8 @@ proc hoverText(a: App, b: ScriptBuffer, an: Analysis, ti: int): (string, seq[Tip
       example("v:" & t.text)
   of semKeyword, semType, semOperator:
     title = t.text
-    lines.add tip(tlDesc, Keywords.getOrDefault(t.text))
+    let doc = if b.path.isBslx and t.text in BslxKeywords: BslxKeywords[t.text] else: Keywords.getOrDefault(t.text)
+    lines.add tip(tlDesc, doc)
   of semLocal:
     let (tt, isArg) = localTitle(an, ti)
     title = tt
@@ -1845,15 +1902,20 @@ proc closeBuffer(a: App, i: int) =
   e.compOpen = false
   if e.buffers.len == 0 and a.ui.focusId == EditorId: a.ui.focusId = ""
 
-proc newScriptFile(a: App) =
+proc newScriptFile(a: App, ext = ".bsl") =
+  ## Asks for a name and makes the file (ext: .bsl, or .bslx for Catwalk's BSL, which
+  ## Build turns into a .bsl of the same name).
   let dir = a.scriptRoot / a.proj.envName
-  a.askName("New script file", a.proj.envName.toLowerAscii & "_new.bsl", proc(name: string) =
+  a.askName(if ext == ".bslx": "New bslx file" else: "New bsl file",
+            a.proj.envName.toLowerAscii & "_new" & ext, proc(name: string) =
     var n = name.strip
     if n.len == 0: return
-    if not n.toLowerAscii.endsWith(".bsl"): n.add ".bsl"
+    if not n.isScriptFile: n.add ext
     let path = dir / n
     if fileExists(path):
       a.say(n & " already exists", true)
+    elif n.isBslx and fileExists(path.changeFileExt(".bsl")):
+      a.say(n.changeFileExt(".bsl") & " already exists: Build writes " & n & " into a .bsl of that name", true)
     else:
       createDir(dir)
       writeFile(path, "# " & n & "\n\n")
@@ -3600,6 +3662,81 @@ proc drawUses(a: App, anchor: Rect, mono: string, lineH: float32) =
     refsOpen = false
     a.gotoUsage(refsList[go])
 
+type BslPreview = object
+  ## What the BSL preview of a .bslx shows: the last build without errors.
+  lines: seq[string]
+  an: Analysis
+  stale: bool                   ## The .bslx has errors now: this is from before them.
+  scrollY, scrollX: float32
+  fn: string                    ## The function the caret was last in (the preview follows it).
+
+var bslPreviews: Table[string, BslPreview]
+
+proc drawBslPreview(a: App, b: ScriptBuffer, an: Analysis, r: Rect, mono: string, lineH, charW: float32) =
+  ## Beside a .bslx, the plain .bsl Build makes of it, as typed (while it has no errors).
+  let ui = a.ui
+  var pv = bslPreviews.getOrDefault(b.path)
+  let (ok, u) = a.bslxOut(b.path)
+  var errs = 0
+  for d in an.diags:
+    if d.error: inc errs
+  if ok and errs == 0:
+    var text = ""
+    for k, (name, t) in u.files:
+      if u.files.len > 1: text.add (if k > 0: "\n" else: "") & "# ----- " & name & " -----\n"
+      text.add t
+    let lines = text.strip(leading = false).split('\n')
+    if lines != pv.lines or pv.an == nil:
+      pv.lines = lines
+      pv.an = analyze(lines, lexBsl(lines), a.scripts.defs, a.scripts.index)
+    pv.stale = false
+  elif pv.lines.len > 0: pv.stale = true
+  # Follow the function the caret is in.
+  let ti = an.tokAt(b.caret.line, b.caret.col)
+  var fn = ""
+  if ti >= 0 and an.toks[ti].fn >= 0 and an.toks[ti].fn < an.decls.len: fn = an.decls[an.toks[ti].fn].name
+  if fn.len > 0 and fn != pv.fn:
+    for l, s in pv.lines:
+      if s.startsWith("func ") and (" " & fn & "(") in s:
+        pv.scrollY = max(0'f32, l.float32 * lineH - 4)
+        break
+  pv.fn = fn
+  # Title.
+  let head = rect(r.x, r.y, r.w, 24)
+  ui.rect(head, colPanelRaised)
+  ui.rect(rect(r.x, r.y, 1, r.h), colBorder)
+  let names = if ok: u.files.mapIt(it[0]).join(", ") else: ""
+  let title = if pv.stale: "Showing the last build without errors: fix the .bslx to update it"
+              elif pv.lines.len == 0: "Fix the errors to see the BSL"
+              else: "BSL preview: what Build writes" & (if names.len > 0: " (" & names & ")" else: "")
+  ui.textIn(ui.ellipsize(title, r.w - 16, FontSmall), rect(head.x + 8, head.y, head.w - 16, head.h),
+            if pv.stale or pv.lines.len == 0: colWarn else: colTextDim, FontSmall)
+  let area = rect(r.x + 1, r.y + head.h, r.w - 1, r.h - head.h)
+  ui.rect(area, colBackground)
+  let contentH = pv.lines.len.float32 * lineH + area.h * 0.5
+  ui.scrollArea("scripts.preview", area, pv.scrollY)
+  if ui.hover(area) and ui.scroll() != 0 and not ui.scrollConsumed:
+    if a.window.shiftDown: pv.scrollX = max(0, pv.scrollX + ui.wheelNotches * charW * 6)
+    else: pv.scrollY += ui.wheelNotches * lineH * 3
+    ui.scrollConsumed = true
+  pv.scrollY = clamp(pv.scrollY, 0, max(0'f32, contentH - area.h))
+  ui.pushClip(area)
+  let first = max(0, int(pv.scrollY / lineH) - 1)
+  let last = min(pv.lines.high, first + int(area.h / lineH) + 2)
+  let x0 = area.x + 10 - pv.scrollX
+  if pv.an != nil:
+    var k = 0
+    while k < pv.an.toks.len and pv.an.toks[k].line < first: inc k
+    while k < pv.an.toks.len and pv.an.toks[k].line <= last:
+      let t = pv.an.toks[k]
+      let y = area.y + 4 + t.line.float32 * lineH - pv.scrollY
+      let col = if pv.stale: colTextDim else: a.semColor(t)
+      ui.text(t.text, vec2(x0 + vcol(pv.lines[t.line], t.col).float32 * charW, y), col, mono)
+      inc k
+  ui.popClip()
+  ui.scrollbar("scripts.preview", area, pv.scrollY, contentH)
+  bslPreviews[b.path] = pv
+
 proc drawScripts*(a: App, body: Rect) =
   let ui = a.ui
   if a.proj == nil:
@@ -3666,20 +3803,32 @@ proc drawScripts*(a: App, body: Rect) =
   for f in e.files:
     names.add a.relScript(f)
     paths.add f
-  names.add "New script file..."
+  names.add "New bsl file..."
+  names.add "New bslx file..."
   let picked = a.dropdown("scripts.open", rect(bar.x + bar.w - openW - 4, bar.y + 2, openW, ScriptTabsH - 4),
                           "Open...", names, clickFocus = false)
   if picked >= 0:
     if picked < paths.len: a.openScriptAt(paths[picked], 0, 0)
-    else: a.newScriptFile()
+    elif picked == paths.len: a.newScriptFile(".bsl")
+    else: a.newScriptFile(".bslx")
 
   let b = e.current
   var y = bar.y + bar.h
   if b == nil:
-    # Nothing open: the level's files, a click opens one.
+    # Nothing open: buttons for a new file, then the level's files (a click opens one).
     var ly = y + 10
-    ui.textIn("The level's script files (Oni reads every .bsl in IGMD/" & a.proj.envName & "):",
-              rect(body.x + 12, ly, body.w - 24, 20), colTextDim, FontSmall)
+    let bw1 = ui.textSize("New bsl file").x + 28
+    let bw2 = ui.textSize("New bslx file").x + 28
+    let nb1 = rect(body.x + 12, ly, bw1, 28)
+    let nb2 = rect(nb1.x + bw1 + 8, ly, bw2, 28)
+    if ui.textButton("scripts.newbsl", nb1, "New bsl file"): a.newScriptFile(".bsl")
+    ui.tip(nb1, "A script in plain BSL, as Oni reads it")
+    if ui.textButton("scripts.newbslx", nb2, "New bslx file"): a.newScriptFile(".bslx")
+    ui.tip(nb2, "A script in Catwalk's BSL (switch, safe return, enum, const, =>, struct, ?:, " &
+                "var without a type, && ||): Build turns it into plain .bsl")
+    ly += 38
+    ui.textIn("The level's script files (Oni reads every .bsl in IGMD/" & a.proj.envName &
+              "; Build makes a .bsl of each .bslx):", rect(body.x + 12, ly, body.w - 24, 20), colTextDim, FontSmall)
     ly += 24
     for f in e.files:
       let r = rect(body.x + 8, ly, body.w - 16, 22)
@@ -3692,7 +3841,7 @@ proc drawScripts*(a: App, body: Rect) =
         a.openScriptAt(f, 0, 0)
       ly += 22
     if e.files.len == 0:
-      ui.textIn("None yet: Open... > New script file", rect(body.x + 12, ly, body.w - 24, 20), colTextDim, FontSmall)
+      ui.textIn("None yet", rect(body.x + 12, ly, body.w - 24, 20), colTextDim, FontSmall)
     return
 
   let an = a.analysisOf(b)
@@ -3784,7 +3933,11 @@ proc drawScripts*(a: App, body: Rect) =
   let mono = codeFont(a.codeFontSize)
   let lineH = round(ui.textSize("Ag", mono).y)
   let charW = ui.textSize("0000000000", mono).x / 10
-  let area = rect(body.x, y, body.w, max(0'f32, body.y + body.h - ScriptStatusH - y))
+  # A .bslx can show the .bsl it becomes on the right (the status bar's BSL preview).
+  let showPreview = b.path.isBslx and a.scriptBslPreview and body.w > 360
+  let previewW = if showPreview: round(body.w * 0.45) else: 0'f32
+  let area = rect(body.x, y, body.w - previewW, max(0'f32, body.y + body.h - ScriptStatusH - y))
+  let previewR = rect(area.x + area.w, y, previewW, area.h)
   editorArea = area
   editorDrawnAt = epochTime()
   let digits = max(3, len($b.lines.len))
@@ -4059,6 +4212,7 @@ proc drawScripts*(a: App, body: Rect) =
   ui.popClip()
   ui.scrollbar("scripts.text", area, b.scrollY, contentH)
   a.drawMini(area, focused)
+  if showPreview: a.drawBslPreview(b, an2, previewR, mono, lineH, charW)
 
   # Hover help.
   var hoverShown = false
@@ -4260,8 +4414,31 @@ proc drawScripts*(a: App, body: Rect) =
   let info = if atCaret.len > 0: atCaret
              elif e.defs != nil and e.defs.error.len > 0: e.defs.error
              else: a.relScript(b.path) & " · Ctrl+Space: suggestions · Ctrl+click: go to / list uses · Ctrl+F: find"
-  ui.textIn(ui.ellipsize(info, st.w - 290, FontSmall), rect(st.x + 280, st.y, st.w - 290, st.h),
-            if atCaret.len > 0: colWarn else: colTextDim, FontSmall)
+  var infoW = st.w - 290
+  if b.path.isBslx:
+    # BSL preview: the .bsl Build makes of this file, beside it.
+    const Label = "BSL preview"
+    let bw = ui.textSize(Label, FontSmall).x + 20
+    let br = rect(st.x + st.w - bw - 4, st.y + 2, bw, st.h - 3)
+    let hov = ui.hover(br)
+    ui.rect(br, if a.scriptBslPreview: colAccentDim elif hov: colHover else: colPanelRaised)
+    ui.border(br, if a.scriptBslPreview: colAccent else: colBorder)
+    ui.textIn(Label, br, if a.scriptBslPreview: colText else: colTextDim, FontSmall, h = CenterAlign)
+    ui.tip(br, "Show the plain .bsl Build writes from this file, as you type")
+    if hov and ui.pressed():
+      ui.consumeClick()
+      a.scriptBslPreview = not a.scriptBslPreview
+      a.saveLayout()
+    infoW -= bw + 8
+  let atCaretCol = block:
+    var c = colTextDim
+    for dg in an2.diags:
+      if dg.line == b.caret.line:
+        c = if dg.error: colError else: colWarn
+        break
+    c
+  ui.textIn(ui.ellipsize(info, infoW, FontSmall), rect(st.x + 280, st.y, infoW, st.h),
+            if atCaret.len > 0: atCaretCol else: colTextDim, FontSmall)
 
 proc overScriptEditor(a: App): bool =
   ## The mouse is over the Scripts panel's text, or the text has the keyboard.

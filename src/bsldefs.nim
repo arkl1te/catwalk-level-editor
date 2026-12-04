@@ -205,22 +205,58 @@ const ArkliteVariables* = [
 ]
 
 const ArkliteCommands* = [
-  ## The commands Arklite adds to the game's (arklite/src/dialog.c), with the argument list
+  ## The commands Arklite adds to the game's (arklite/src/dialog.c, mods.c), with the argument list
   ## Arklite registers: not in Oni.exe, so listed here.
-  ("ark_sound_dialog_play_interrupt", "name:string [immediate:bool | ]",
+  ("ark_sound_dialog_play_interrupt", "name:string [immediate:bool | ]", btVoid,
    "Arklite: interrupts the current character dialog and plays a new one, like " &
    "sound_dialog_play_interrupt, and hides the interrupted line's subtitle at once (the game's " &
    "would stay on screen for the old line's whole time). The subtitle fades out in about a " &
    "second; with immediate true it goes without fading."),
-  ("ark_sound_dialog_stop_all", "[immediate:bool | ]",
+  ("ark_sound_dialog_stop_all", "[immediate:bool | ]", btVoid,
    "Arklite: stops all character dialog playing (overlapping lines too) and hides its subtitles. " &
    "A sound_dialog_play_block waiting goes on. The subtitles fade out in about a second; with " &
    "immediate true they go without fading."),
-  ("ark_sound_dialog_play_overlap", "name:string",
+  ("ark_sound_dialog_play_overlap", "name:string", btVoid,
    "Arklite: starts a character dialog line while another is playing: both are heard and both " &
    "subtitles show (sound_dialog_play would skip the new line, sound_dialog_play_interrupt would " &
    "cut the old one off). sound_dialog_play_block waits until both are done, and an interrupt or " &
    "ark_sound_dialog_stop_all stops both. With nothing playing it's sound_dialog_play."),
+  ("ark_item_add", "name:string model:string on_pickup:string", btVoid,
+   "Arklite: adds an item picked up like a power-up, drawn with the model (an M3GM in level0, without " &
+   "its M3GM prefix). Picking it up runs on_pickup with the character's number. Run it again with the " &
+   "same name to change it. Up to 16 items a level."),
+  ("ark_item_added", "name:string", btBool,
+   "Arklite: true when ark_item_add added an item of that name in this level."),
+  ("ark_item_drop", "name:string x:float y:float z:float", btVoid,
+   "Arklite: an item pops out at that point and falls to the floor: one added with ark_item_add, " &
+   "or ammo, cell, hypo, shield, invis or lsi."),
+  ("ark_on_pickup", "function:string", btVoid,
+   "Arklite: after any character picks up any item (weapon or power-up), runs the function with " &
+   "the character's number, the item's name (a weapon's class) and where it was (x, y, z)."),
+  ("ark_on_kick", "furniture:string function:string", btVoid,
+   "Arklite: when a forward kick (forward + kick) lands on furniture of that class, runs the function " &
+   "with the kicker's number, the furniture's number and a point just in front of it (x, y, z)."),
+  ("ark_on_hit", "furniture:string function:string", btVoid,
+   "Arklite: when any punch or kick lands on furniture of that class, runs the function with the " &
+   "hitter's number, the furniture's number and a point just in front of it (x, y, z)."),
+  ("ark_random", "range:int", btInt,
+   "Arklite: a number from 0 to range - 1, the same on every PC of a network game."),
+  ("ark_mutator_add", "id:string name:string about:string", btVoid,
+   "Arklite: declares a mutator for the Host page's Mutators list. Arklite reads these lines from " &
+   "the global scripts' text when Oni starts, so write the three strings out in full."),
+  ("ark_mutator_on", "id:string", btBool,
+   "Arklite: true when the network game's host turned that mutator on."),
+  ("ark_furniture_shake", "furniture:int distance:float seconds:float", btVoid,
+   "Arklite: shakes furniture (a number given to an ark_on_hit or ark_on_kick function) back and " &
+   "forth along the last blow, distance units at first, fading out over the seconds. Drawing only."),
+  ("ark_chr_heal", "character:int amount:int", btVoid,
+   "Arklite: heals a character by that many hit points, overhealing up to what a hypo allows."),
+  ("ark_chr_give", "character:int item:string amount:int", btVoid,
+   "Arklite: gives a character a power-up: ammo, cell, hypo, shield (points, 100 is a full force " &
+   "field), invis (ticks, 60 a second) or lsi."),
+  ("ark_chr_speed", "character:int part:string{\"move\" | \"attack\" | \"reload\" | \"holster\"} percent:int seconds:float", btVoid,
+   "Arklite: makes a character's moves, attacks, reloads or holstering faster by that percent " &
+   "(0-100) for that many seconds. Firing stays as fast as before."),
 ]
 
 const ParticleSpec* = "tag:string [command:string | do:string{\"do\"} event:string]"
@@ -236,8 +272,8 @@ proc addArklite(defs: BslDefs) =
     c.forms = forms(c.params)
   for (name, typ, desc) in ArkliteVariables:
     defs.variables[name] = BslVariable(name: name, desc: desc, typ: typ, arklite: true)
-  for (name, spec, desc) in ArkliteCommands:
-    var c = BslCommand(name: name, desc: desc, spec: spec, checked: true, ret: btVoid, arklite: true)
+  for (name, spec, ret, desc) in ArkliteCommands:
+    var c = BslCommand(name: name, desc: desc, spec: spec, checked: true, ret: ret, arklite: true)
     c.params = parseSpec(spec)
     c.forms = forms(c.params)
     defs.commands[name] = c

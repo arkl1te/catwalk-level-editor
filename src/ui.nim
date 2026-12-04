@@ -627,7 +627,7 @@ proc checkbox*(ui: Ui, id: string, pos: Vec2, label: string, value: var bool,
     ui.consumeClick()
   if focused: ui.focusRing(r)
   ui.rect(box, if value and not mixed: colAccent else: colPanelRaised)
-  ui.border(box, if hov: colAccent else: colBorder)
+  ui.border(box, if hov: colAccent else: colCheckBorder)
   if mixed: ui.rect(rect(box.x + 4, box.y + 7, 8, 2), colTextDim)
   elif value: ui.icon("check16", box.xy + box.wh / 2, colOnAccent)
   ui.textIn(label, rect(pos.x + 24, pos.y, r.w, 22), colText)

@@ -680,8 +680,10 @@ proc analyze*(lines: seq[string], toks: seq[Tok], defs: BslDefs, idx: ProjectInd
   var ps = Parser(lines: lines, an: Analysis(toks: toks), defs: defs, idx: idx)
   for i, t in toks:
     if t.kind == tkComment: ps.an.toks[i].sem = semComment
-    elif t.kind == tkString: ps.an.toks[i].sem = semString
-    else: ps.sig.add i
+    else:
+      # Strings too: a quoted argument is one of the call's arguments.
+      if t.kind == tkString: ps.an.toks[i].sem = semString
+      ps.sig.add i
   for t in toks:
     if t.kind == tkString and (t.len < 2 or t.text[^1] != '"'):
       ps.warn(t, "Missing \" at the end of the string", error = true)
@@ -959,3 +961,9 @@ proc paramsAt*(an: Analysis, defs: BslDefs, ci, arg: int): seq[ParamNode] =
     if key notin seen:
       seen.incl key
       result.add f[arg]
+
+proc checkCall*(an: Analysis, ci: int, defs: BslDefs, idx: ProjectIndex, locals: Table[string, string]) =
+  ## The argument check of one call another reader found (bslx.nim): its arguments'
+  ## roles and what the game would reject, with locals the names a call sees as variables.
+  var ps = Parser(an: an, defs: defs, idx: idx, locals: locals)
+  ps.checkArgs(ci)

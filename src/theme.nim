@@ -14,6 +14,7 @@ let
   colPanelRaised* = c("#1f2126")
   colPopup* = c("#202228")
   colBorder* = c("#2d3038")
+  colCheckBorder* = c("#6e7480")  ## Checkbox outline: stands out on panels.
   colHover* = c("#2c2f37")
   colPressed* = c("#363a44")
   colText* = c("#e7e9ee")

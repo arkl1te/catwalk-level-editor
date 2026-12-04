@@ -3,7 +3,7 @@
 ## Supports what OniSplit emits: <triangles>, <polylist> and <polygons> with
 ## VERTEX/NORMAL/TEXCOORD/COLOR inputs, and node <matrix>/<translate>/<rotate>/<scale>.
 
-import std/[xmlparser, xmltree, strutils, tables, os, math]
+import std/[xmlparser, xmltree, strutils, tables, os, math, strformat]
 import vmath
 
 type
@@ -353,3 +353,74 @@ proc readDae*(path: string, firstFrame = false): DaeScene =
   for lib in root.elems("library_visual_scenes"):
     for vs in lib.elems("visual_scene"):
       for n in vs.elems("node"): result.walk(n, Identity)
+
+# --- Level Rescale ----------------------------------------------------------------------------
+
+proc rescaledDae*(src, dst: string, s: float64, t: DVec3) =
+  ## A copy of a COLLADA file with every point p at p * s + t (s > 0), for a
+  ## game level's AI rooms after Level Rescale: positions and node
+  ## translations times s, and t added before each top-level node's own
+  ## transforms (the first one listed is applied last). Rotations and scales
+  ## stay, as a uniform scale passes through them. Relative image paths are
+  ## made relative to dst's folder.
+  let root = loadXml(src)
+  let srcDir = src.parentDir
+  let dstDir = dst.parentDir
+  proc num(x: float64): string =
+    result = formatFloat(x, ffDecimal, 6)
+    result.trimZeros()
+    if result == "-0": result = "0"
+  proc scaled(text: string, every: proc(i: int): bool): string =
+    var parts: seq[string]
+    let words = text.splitWhitespace()
+    for i, w in words:
+      try: parts.add(if every(i): num(parseFloat(w) * s) else: w)
+      except ValueError: parts.add w
+    parts.join(" ")
+  proc setInner(n: XmlNode, text: string) =
+    while n.len > 0: n.delete(0)
+    n.add newText(text)
+  # The sources POSITION inputs read (through <vertices> or straight).
+  var posIds: seq[string]
+  proc findInputs(n: XmlNode) =
+    for c in n:
+      if c.kind != xnElement: continue
+      if c.tag == "input" and c.attr("semantic") == "POSITION":
+        let id = c.attr("source")
+        if id.startsWith("#"): posIds.add id[1 .. ^1]
+      findInputs(c)
+  findInputs(root)
+  proc walk(n: XmlNode) =
+    for c in n:
+      if c.kind != xnElement: continue
+      case c.tag
+      of "source":
+        if c.attr("id") in posIds:
+          for fa in c.elems("float_array"): fa.setInner(scaled(fa.innerText, proc(i: int): bool = true))
+      of "translate": c.setInner(scaled(c.innerText, proc(i: int): bool = true))
+      of "matrix": c.setInner(scaled(c.innerText, proc(i: int): bool = i in [3, 7, 11]))
+      of "init_from":
+        let p = c.innerText.strip
+        if p.len > 0 and not p.contains(":") and not p.isAbsolute:
+          let full = normalizedPath(srcDir / p.replace('\\', '/'))
+          c.setInner(relativePath(full, dstDir).replace('\\', '/'))
+      else: discard
+      walk(c)
+  walk(root)
+  for lib in root.elems("library_visual_scenes"):
+    for scene in lib.elems("visual_scene"):
+      for node in scene.elems("node"):
+        let tr = newElement("translate")
+        tr.add newText(&"{num(t.x)} {num(t.y)} {num(t.z)}")
+        node.insert(tr, 0)
+  createDir(dstDir)
+  writeFile(dst, xmlHeader & $root & "\n")
+
+proc rescale*(scene: var DaeScene, s: float64, t: DVec3) =
+  ## The scene's points at p * s + t, as rescaledDae writes them.
+  proc f(p: Vec3): Vec3 =
+    vec3((p.x * s + t.x).float32, (p.y * s + t.y).float32, (p.z * s + t.z).float32)
+  for b in scene.batches.mitems:
+    for v in b.verts.mitems: v.pos = f(v.pos)
+  scene.boundsMin = f(scene.boundsMin)
+  scene.boundsMax = f(scene.boundsMax)

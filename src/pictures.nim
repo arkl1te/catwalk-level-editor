@@ -87,6 +87,22 @@ proc resized*(src: TgaImage, w, h: int): TgaImage =
       for c in 0 .. 3:
         result.rgba[(y * w + x) * 4 + c] = uint8(clamp(sum[c] / max(weight, 1e-6), 0, 255))
 
+proc writePreviewPng*(path: string, img: TgaImage, side: int) =
+  ## img fitted in a side x side square (its shape kept), as a PNG for the
+  ## entity browser's tiles.
+  let k = min(1.0, side / max(img.width, img.height))
+  let (w, h) = (max(1, int(img.width.float * k)), max(1, int(img.height.float * k)))
+  let small = img.resized(w, h)
+  # Square, the picture centered: the browser draws tiles square.
+  let png = newImage(max(w, h), max(w, h))
+  let (ox, oy) = ((png.width - w) div 2, (png.height - h) div 2)
+  for y in 0 ..< h:
+    for x in 0 ..< w:
+      let i = y * w + x
+      png.data[(y + oy) * png.width + x + ox] = rgba(small.rgba[i * 4], small.rgba[i * 4 + 1],
+        small.rgba[i * 4 + 2], small.rgba[i * 4 + 3]).rgbx
+  writeFile(path, encodeImage(png, PngFormat))
+
 proc writeTga*(path: string, img: TgaImage) =
   ## Uncompressed, top row first; 24 bits unless some pixel isn't opaque.
   var alpha = false

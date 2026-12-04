@@ -44,7 +44,7 @@
 ##
 ## Not emulated: sounds, damage, attractors, characters, impact effects.
 
-import std/[os, strutils, sequtils, tables, sets, math, random, xmlparser, xmltree, hashes]
+import std/[os, strutils, sequtils, tables, sets, math, random, xmlparser, xmltree, hashes, times]
 import vmath
 import geometry, lighting, render, jobs, project, collada
 
@@ -57,7 +57,9 @@ const
   NotInitiallyCreated = 0x02     ## PART flag.
   RebuildEvery = 1.0             ## Seconds between rebuilding the collision grid after edits.
   TinySq = 9.536743e-07'f32      ## Squared length below which a vector counts as zero.
-  DecalReach = 16'f32            ## How far a placed decal looks for the surface it goes on.
+  WallReach = 10.5'f32
+    ## How far a placed decal looks for the surface it goes on: the game's
+    ## EPcDecal_FindWallDistance (10), from the half unit in front it starts at.
   LoopGap = 0.5'f32              ## Seconds between a looping play's end and the next one.
 
 # --- cache ------------------------------------------------------------------------
@@ -143,6 +145,18 @@ proc levelTextureJob*(c: Config, oniDir: string, names: seq[string], logPath: st
         if fileExists(oniDir / "TXMP" & n & ".oni"): result.files.add oniDir / "TXMP" & n & ".oni"),
     action("Done", proc() = writeFile(dst / "done", names.join("\n")))])
 
+proc staleLevelTextures*(oniDir: string): seq[string] =
+  ## Extracted decal textures whose TXMP in oni/ is newer (a picture imported
+  ## again under the same name).
+  let dir = levelTextureDir(oniDir)
+  if not dirExists(dir): return
+  for f in walkFiles(dir / "TXMP*.xml"):
+    let n = f.extractFilename[4 ..< ^4]
+    let src = oniDir / "TXMP" & n & ".oni"
+    try:
+      if fileExists(src) and getLastModificationTime(src) > getLastModificationTime(f): result.add n
+    except OSError: discard
+
 # --- classes ----------------------------------------------------------------------
 
 type
@@ -215,6 +229,7 @@ type
     display: DisplayKind
     texture: string
     invisible, scaleToVelocity, useYScale, edgeFade, oneSidedEdgeFade, lensFlare: bool
+    fullBright: bool       ## DecalFullBrightness: a decal that doesn't take its wall's light.
     sky: bool   ## DrawAsSky: drawn with the sky, which the game never fogs (P3rDisplayClass).
     scale, yScale, rotation, alpha, tint: Value
     edgeFadeMin, edgeFadeMax: float32
@@ -457,6 +472,7 @@ proc parseClassXml(xml: string): PClass =
   cls.edgeFade = a.text("FadeOutOnEdge").isTrue
   cls.oneSidedEdgeFade = a.text("OneSidedEdgeFade").isTrue
   cls.lensFlare = a.text("LensFlare").isTrue
+  cls.fullBright = a.text("DecalFullBrightness").isTrue
   cls.contrailEmitter = a.text("IsContrailEmitter").isTrue
   cls.maxContrail = parseValue(a.sub("MaxContrailDistance"), cls)
   cls.edgeFadeMin = (try: parseFloat(a.text("EdgeFadeMin")).float32 except ValueError: 0.5'f32)
@@ -503,7 +519,7 @@ proc parseTexture(path: string): TexInfo =
   if t == nil: return
   let flags = t.text("Flags")
   result.additive = "AdditiveBlend" in flags
-  result.pingPong = "AnimPingPong" in flags
+  result.pingPong = "AnimBackToBack" in flags   # OniSplit's name for TXMP flag bit 6 (Anim_PingPong)
   result.randomOrder = "AnimRandom" in flags
   result.localTime = "AnimUseLocalTime" in flags
   result.dontAnimate = "AnimDontAnimate" in flags or "AnimIgnoreGlobalTime" in flags
@@ -528,6 +544,7 @@ type
     started*: bool   ## A script starts it (AutoStartTag, or a trigger volume's): it gets Start too.
     spin*: float32   ## Its group's seconds per turn, 0 = none.
     pivot*: Vec3     ## On its group's axis.
+    decal*: bool     ## Its class is a decal: drawn with or without Realtime preview.
 
   EmState = object
     on, fresh: bool
@@ -545,6 +562,15 @@ type
     fade, fadeTime: float32      ## Fading out when fadeTime > 0.
     hidden, dead, dying, orientToVel: bool
     snapped: bool                ## A decal moved onto the surface behind it (sprites).
+    wallless: bool               ## ...or with none in reach: the game makes no decal (EPrNewDecal).
+    looked: bool                 ## A decal's look was rolled: P3rCreateDecal reads Scale, YScale,
+    lookScale: Vec2              ## Alpha and Tint once, when it makes the decal, and the decal keeps
+    lookCol: Vec4                ## them (re-reading a random range each frame made it flicker).
+    lookRot: float32
+    wallFace: int32              ## A decal's wall: the face snapDecal found (-1: none).
+    shades: seq[array[3, uint8]] ## Its wall's light on a grid over it (shadeDecal),
+    shadeN: int                  ## ...shadeN cells a side,
+    shadeKey: (Vec3, Vec3, Vec3, float32, float32)  ## ...worked out for this place and size.
     source: SourceId             ## The Particle object it came from, through any emitters.
     placed: bool                 ## It's that object's own particle, not an emitted one.
     disabled: seq[bool]
@@ -617,6 +643,10 @@ proc setEditedClasses*(s: ParticleSim, edited: Table[string, string]) =
   s.edited = edited
   s.classes.clear()
   s.missingClasses.clear()
+
+proc forgetTextures*(s: ParticleSim, names: seq[string]) =
+  ## Textures extracted again: read anew.
+  for n in names: s.textures.del n
 
 proc forgetMissingTextures*(s: ParticleSim) =
   ## After the level's textures were extracted: look them up again.
@@ -700,7 +730,7 @@ proc initVars(s: ParticleSim, p: Particle) =
 proc create(s: ParticleSim, cls: PClass, pos: Vec3, ax: array[3, Vec3]): Particle =
   ## A new particle (its create event is run by the caller once it's placed).
   if cls == nil or s.parts.len >= MaxParticles: return nil
-  result = Particle(cls: cls, pos: pos, prev: pos, ax: ax, hidden: cls.initiallyHidden,
+  result = Particle(cls: cls, pos: pos, prev: pos, ax: ax, hidden: cls.initiallyHidden, wallFace: -1,
                     decalScale: vec2(1, 1), source: s.current)
   s.initVars(result)
   result.life = max(0'f32, s.f(cls.lifetime, result))
@@ -1068,6 +1098,17 @@ proc updateGrid(s: ParticleSim, g: Geometry, now: float) =
   s.gridVersion = g.version
   s.gridAt = now
   s.stamp = newSeq[int32](s.grid.triangles)
+  # The level changed (an edit, a bake): decals find their walls again and take
+  # their light anew. A placed one starts over from its object.
+  for p in s.parts:
+    if p.cls.display != dkDecal: continue
+    p.shades.setLen 0
+    if p.placed and p.source in s.placed:
+      let src = s.placed[p.source]
+      p.pos = src.pos
+      p.ax = src.axes
+      p.snapped = false
+      p.wallless = false
   s.ray = 0
 
 proc firstHit(s: ParticleSim, a, b: Vec3): (bool, Vec3, Vec3) =
@@ -1154,6 +1195,7 @@ proc move(s: ParticleSim, old, src: ParticleSource) =
     for k in 0 .. 2: p.ax[k] = turn(p.ax[k])
     if p.cls.display == dkDecal:
       p.snapped = false
+      p.wallless = false
       if p.placed:
         p.pos = src.pos
         p.ax = src.axes
@@ -1302,7 +1344,8 @@ proc snapDecal(s: ParticleSim, p: Particle) =
   ## faces its +Y and sits on, just off or just inside the wall it belongs
   ## to: the first face behind it (along -Y, from half a unit in front) that
   ## faces the same way. Failing that, one in front facing back at it (the
-  ## decal is then turned around).
+  ## decal is then turned around). With neither the game makes no decal, so
+  ## none is drawn.
   if s.geo == nil or s.grid.triangles == 0: return
   p.snapped = true
   for (side, flip) in [(-p.ax[1], false), (p.ax[1], true)]:
@@ -1311,12 +1354,82 @@ proc snapDecal(s: ParticleSim, p: Particle) =
       for x in s.stamp.mitems: x = 0
       s.ray = 1
     let a = p.pos - side * 0.5
-    for (t, fi) in crossings(addr s.grid, a, a + side * DecalReach, s.stamp, s.ray):
+    for (t, fi) in crossings(addr s.grid, a, a + side * WallReach, s.stamp, s.ray):
       let n = s.geo.normal(s.geo.faces[fi])
       if dot(n, side) < -0.5:
         p.pos = a + side * t + n * 0.05
+        p.wallFace = fi
+        p.shades.setLen 0
         if flip: p.ax = [-p.ax[0], -p.ax[1], p.ax[2]]
         return
+  p.wallFace = -1
+  p.wallless = true
+
+proc faceShade(g: Geometry, fi: int, q: Vec3): (bool, array[3, uint8]) =
+  ## The face's light at q (on its plane), as the views draw it: its corners'
+  ## colors (shownColor, what Build writes as the quad's shades) across the
+  ## triangle fan from corner 0 that holds q. Outside the face: the nearest
+  ## spot of it, and false.
+  let f = g.faces[fi]
+  if f.verts.len < 3: return
+  let n = g.normal(f)
+  var best = -Inf.float32
+  var bw: array[3, float32]
+  var bc: array[3, int]
+  for k in 1 ..< f.verts.len - 1:
+    let (a, b, c) = (g.points[f.verts[0]], g.points[f.verts[k]], g.points[f.verts[k + 1]])
+    let area = dot(cross(b - a, c - a), n)
+    if abs(area) < 1e-9: continue
+    let w = [dot(cross(c - b, q - b), n) / area, dot(cross(a - c, q - c), n) / area,
+             dot(cross(b - a, q - a), n) / area]
+    let m = min(w[0], min(w[1], w[2]))
+    if m > best: (best, bw, bc) = (m, w, [0, k, k + 1])
+  if best == -Inf.float32: return
+  result[0] = best >= -1e-4
+  var sum = 0'f32
+  for i in 0 .. 2:
+    bw[i] = max(bw[i], 0)
+    sum += bw[i]
+  if sum <= 0: return
+  var col: array[3, float32]
+  for i in 0 .. 2:
+    let c = f.shownColor(bc[i])
+    for ch in 0 .. 2: col[ch] += c[ch].float32 * bw[i] / sum
+  for ch in 0 .. 2: result[1][ch] = uint8(clamp(col[ch] + 0.5, 0, 255))
+
+proc shadeDecal(s: ParticleSim, p: Particle, corners: array[4, Vec3]) =
+  ## A decal's wall light, as the game gives it (P3rCreateDecal): each of its
+  ## points takes the shade of the wall quad under it, between the quad's
+  ## corners, once, when the decal is made (Arklite's animated corners don't
+  ## reach it). The decal is drawn on a grid of cells no more than 2 units a
+  ## side, each point with the light of the face behind it (the first one
+  ## facing the same way as its wall, within half a unit), else the nearest
+  ## spot of its wall.
+  p.shades.setLen 0
+  if s.geo == nil or p.wallFace < 0 or p.wallFace >= s.geo.faces.len: return
+  let wall = p.wallFace.int
+  let n = s.geo.normal(s.geo.faces[wall])
+  let size = max((corners[1] - corners[0]).length, (corners[3] - corners[0]).length)
+  p.shadeN = clamp(int(ceil(size / 2)), 1, 32)
+  let m = p.shadeN
+  for j in 0 .. m:
+    for i in 0 .. m:
+      let (fu, fv) = (i.float32 / m.float32, j.float32 / m.float32)
+      let q = corners[0] + (corners[1] - corners[0]) * fu + (corners[3] - corners[0]) * fv
+      var got = false
+      var col: array[3, uint8]
+      inc s.ray
+      if s.ray == int32.high:
+        for x in s.stamp.mitems: x = 0
+        s.ray = 1
+      for (t, fi) in crossings(addr s.grid, q + n * 0.5, q - n * 0.5, s.stamp, s.ray):
+        if dot(s.geo.normal(s.geo.faces[fi]), n) < 0.5: continue
+        let (inside, c) = faceShade(s.geo, fi, q + n * (0.5 - t))
+        if inside:
+          (got, col) = (true, c)
+          break
+      if not got: col = faceShade(s.geo, wall, q)[1]
+      p.shades.add col
 
 proc sprites*(s: ParticleSim, camPos: Vec3): seq[SpriteInst] =
   ## What to draw this frame. Lens flares behind level geometry (seen from
@@ -1324,7 +1437,7 @@ proc sprites*(s: ParticleSim, camPos: Vec3): seq[SpriteInst] =
   for p in s.parts:
     let cls = p.cls
     if cls.display == dkDecal and not p.snapped: s.snapDecal(p)
-    if p.dead or p.hidden or cls.invisible or cls.texture.len == 0 or
+    if p.dead or p.hidden or p.wallless or cls.invisible or cls.texture.len == 0 or
        cls.display in {dkGeometry, dkContrail, dkOrientedContrail}: continue
     # What it's drawn along. The engine refuses a class without what its display needs.
     let oriented = cls.hasOrientation
@@ -1334,19 +1447,40 @@ proc sprites*(s: ParticleSim, camPos: Vec3): seq[SpriteInst] =
     let byVelocity = directed and not oriented
     let t = s.textureOf(cls.texture)
     if t.frames.len == 0: continue
-    var alpha = s.f(cls.alpha, p, 1)
+    if cls.display == dkDecal and not p.looked:
+      # A placed one rolls from its object, so it keeps its look when the preview starts over.
+      p.looked = true
+      let saved = s.rng
+      if p.placed: s.rng = initRand(int64(hash((p.source.id, p.source.nth, cls.name))) or 1)
+      var alpha = s.f(cls.alpha, p, 1)
+      if alpha > 1.001: alpha /= 255
+      p.lookCol = if cls.tint.kind == vNone: vec4(1, 1, 1, 1) else: s.eval(cls.tint, p)
+      p.lookCol.w *= alpha
+      let scale = s.f(cls.scale, p, 1)
+      p.lookScale = vec2(scale, if cls.useYScale: s.f(cls.yScale, p, 1) else: scale)
+      p.lookRot = s.f(cls.rotation, p)
+      if p.placed: s.rng = saved
+    var alpha = if cls.display == dkDecal: 1'f32 else: s.f(cls.alpha, p, 1)
     if alpha > 1.001: alpha /= 255
     if p.fadeTime > 0: alpha *= clamp(p.fade / p.fadeTime, 0, 1)
-    let tint = if cls.tint.kind == vNone: vec4(1, 1, 1, 1) else: s.eval(cls.tint, p)
+    # A decal's color is its wall's light, not its Tint: Oni's OpenGL draws
+    # the decal's vertex shades (white for a full bright one), which replace
+    # the tint it sets as the constant color (MSrGeomContext_Method_Decal_Draw,
+    # gl_geometry_draw_method's split mode). Its alpha stays.
+    let tint = if cls.display == dkDecal: vec4(1, 1, 1, p.lookCol.w)
+               elif cls.tint.kind == vNone: vec4(1, 1, 1, 1)
+               else: s.eval(cls.tint, p)
     let a = clamp(alpha * tint.w, 0, 1)
     if a <= 0.002: continue
     let pos = p.pos + (if cls.hasOffset: p.offset else: vec3(0, 0, 0))
     if cls.lensFlare:
       let (hit, _, _) = s.firstHit(camPos, pos)
       if hit and (camPos - pos).length > 1: continue
-    var scale = s.f(cls.scale, p, 1)
+    var scale = if cls.display == dkDecal: p.lookScale.x else: s.f(cls.scale, p, 1)
     if cls.scaleToVelocity and byVelocity: scale *= p.vel.length + 1
-    let yscale = if cls.useYScale: s.f(cls.yScale, p, 1) else: scale
+    let yscale = if cls.display == dkDecal: p.lookScale.y
+                 elif cls.useYScale: s.f(cls.yScale, p, 1)
+                 else: scale
     let heading = if not byVelocity: p.ax[1]
                   elif p.vel.lengthSq > 1e-8: p.vel.normalize
                   else: vec3(0, 0, 0)
@@ -1360,15 +1494,23 @@ proc sprites*(s: ParticleSim, camPos: Vec3): seq[SpriteInst] =
     if cls.display == dkDecal:
       sx *= p.decalScale.x
       sy *= p.decalScale.y
-    result.add SpriteInst(
+    var sp = SpriteInst(
       pos: pos, mode: ord(cls.display), ax: [p.ax[0], heading, p.ax[2]], perp: perp,
-      scale: sx, yscale: sy, rot: s.f(cls.rotation, p),
+      scale: sx, yscale: sy, rot: (if cls.display == dkDecal: p.lookRot else: s.f(cls.rotation, p)),
       xOffset: s.f(cls.xOffset, p), xShorten: s.f(cls.xShorten, p),
       col: [uint8(clamp(tint.x, 0, 1) * 255), uint8(clamp(tint.y, 0, 1) * 255),
             uint8(clamp(tint.z, 0, 1) * 255), uint8(a * 255)],
       tex: s.frameOf(t, p), additive: t.additive, flare: cls.lensFlare, sky: cls.sky,
       edgeFade: cls.edgeFade, oneSided: cls.oneSidedEdgeFade,
       edgeMin: cls.edgeFadeMin, edgeMax: cls.edgeFadeMax)
+    if cls.display == dkDecal and not cls.fullBright:
+      let key = (sp.pos, sp.ax[0], sp.ax[2], sp.scale, sp.yscale)
+      if p.shades.len == 0 or p.shadeKey != key:
+        s.shadeDecal(p, decalCorners(sp))
+        p.shadeKey = key
+      sp.shades = p.shades
+      sp.shadeN = p.shadeN
+    result.add sp
 
 proc meshOf(s: ParticleSim, name: string): PMesh =
   ## A geometry particle's model (the cache's models/<name>.dae); nil if missing.

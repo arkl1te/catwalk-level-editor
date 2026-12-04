@@ -84,6 +84,8 @@ const
     (name: "Items", generic: "Generic items", tags: @["WEAP", "PWRU"]),
     (name: "Mechanisms", generic: "Generic mechanisms", tags: @["DOOR", "CONS", "TRIG", "TURR"]),
     (name: "Environment", generic: "Generic environment", tags: @["FURN", "PART", "SNDG"]),
+    (name: "Decals", generic: "Generic decals", tags: @["DECAL"]),
+      # Particle objects whose class is a decal (levelobjects.DecalLayer): no type of their own.
     (name: "Lights", generic: "Generic lights", tags: @[PointLightTag, SpotLightTag, DirLightTag]),
     (name: "AI & scripting", generic: "Generic AI & scripting", tags: @["FLAG", "PATR", "TRGV"])]
     ## Object types by what they are, for the entity browser (a heading per

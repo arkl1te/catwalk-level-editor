@@ -6,11 +6,11 @@
 import std/[os, osproc, strutils, strformat, math, tables, sets, algorithm, times, sequtils, xmltree, xmlparser]
 import silky, vmath, bumpy, pixie
 import theme, ui, dialogs, icons, music, sky, menutree, colorpick, mcp, pictures, skyconvert, skyfit, tga
-import crashlog, shellopen, credits, lowpoly, splitmodel
+import crashlog, shellopen, credits, lowpoly, splitmodel, resizemodel
 import particleevents, levelobjects, project, jobs, camera, render, geometry, geomops, objtemplates, appstate, viewtools,
   presets, library, thumbs, fieldchoices, fieldtypes, classes, files, soundscene, particlesim, ambients,
-  modelimport, importedmodels
-import spinextrude
+  modelimport, importedmodels, tbmap, texanim, texfilter
+import spinextrude, textmatch
 from std/unicode import runeLen, runeSubStr
 
 const
@@ -447,6 +447,7 @@ proc hideSelection(a: App) =
   let before = a.visState
   for o in a.selection:
     o.hidden = true
+    o.shown = false
     o.selected = false
   if a.geo != nil:
     for pc in a.selPieces: a.geo.pieces[pc].hidden = true
@@ -456,7 +457,9 @@ proc hideSelection(a: App) =
 
 proc isolateSelection(a: App) =
   let before = a.visState
-  for o in a.objects: o.hidden = not o.selected
+  for o in a.objects:
+    o.hidden = not o.selected
+    o.shown = o.selected and o.layer in a.layerHidden
   if a.geo != nil:
     for pc in 0 ..< a.geo.pieces.len: a.geo.pieces[pc].hidden = pc.int32 notin a.selPieces
     a.geo.bump()
@@ -464,7 +467,9 @@ proc isolateSelection(a: App) =
 
 proc showAll(a: App) =
   let before = a.visState
-  for o in a.objects: o.hidden = false
+  for o in a.objects:
+    o.hidden = false
+    o.shown = false
   a.layerHidden.clear()
   if a.geo != nil:
     for p in a.geo.pieces.mitems: p.hidden = false
@@ -501,10 +506,19 @@ proc applyMcp*(a: App) =
         a.setMcpPortIssue(&"MCP server: port {a.cfg.mcpPort} is taken or blocked. Click to change it in Settings.")
 
 proc openModelImport(a: App) =
-  ## File > Import > Models as furniture: the model, and its credit for
+  ## File > Import > Models: the model, and its credit for
   ## Third-party licenses.txt. The last file and credit stay.
   a.modelImportOpen = true
   a.modelImportError = ""
+  a.ui.navId = ""
+  a.ui.focusId = ""
+
+proc openTbMapImport(a: App) =
+  ## File > Import > TrenchBroom map: the map, its scale and where its
+  ## textures are. The last choices stay.
+  a.tbMapOpen = true
+  a.tbMapError = ""
+  if a.tbMapScale <= 0: a.tbMapScale = DefaultTbScale
   a.ui.navId = ""
   a.ui.focusId = ""
 
@@ -520,6 +534,40 @@ proc openSplitModel(a: App) =
   ## Run > Add-Ons > Model Splitter. Its last choices stay.
   a.splitOpen = true
   a.splitError = ""
+  a.ui.navId = ""
+  a.ui.focusId = ""
+
+proc openResizeModel(a: App) =
+  ## Run > Add-Ons > Model Resizer. Its last choices stay.
+  a.resizeOpen = true
+  a.resizeError = ""
+  if a.resizePercent <= 0: a.resizePercent = 100
+  if a.resizeSize <= 0: a.resizeSize = 17.15
+  a.ui.navId = ""
+  a.ui.focusId = ""
+
+proc rescaleMapPick(a: App) =
+  ## Level Rescale's "now" scale: the picked TrenchBroom map's, else the first
+  ## recorded one's.
+  if a.geo == nil or a.geo.mapScales.len == 0:
+    a.rescaleFromMap = ""
+    return
+  var m = a.geo.mapScales[0]
+  for x in a.geo.mapScales:
+    if x.file == a.rescaleFromMap: m = x
+  a.rescaleFromMap = m.file
+  a.rescaleFrom = m.scale
+
+proc openRescaleLevel(a: App) =
+  ## Run > Add-Ons > Level Rescale. Its last choices stay; the map scale it
+  ## starts from is the level's as recorded now.
+  a.rescaleOpen = true
+  a.rescaleError = ""
+  if a.rescaleFactor <= 0: a.rescaleFactor = 1
+  a.rescaleMapPick()
+  if a.rescaleFrom <= 0: a.rescaleFrom = DefaultTbScale
+  if a.rescaleTo <= 0: a.rescaleTo = a.rescaleFrom
+  if a.rescaleFromMap.len > 0 and a.rescaleBy == 0 and a.rescaleFactor == 1: a.rescaleBy = 1
   a.ui.navId = ""
   a.ui.focusId = ""
 
@@ -598,15 +646,24 @@ proc recentItems(a: App): seq[MenuItem] =
     try: a.cfg.save()
     except CatchableError: discard)
 
+proc pickDecalImages*(a: App) =
+  ## File > Import > Decal images... and the Entity tab's button.
+  if a.dialog != nil or a.proj == nil: return
+  a.dialog = startDialog(dkOpenFiles, "decals", "Import decal images", a.cfg.importDir("decals"),
+                         @DirectFormats & @OniSplitFormats, "Images")
+
 proc importMenuItems(a: App, hasProj: bool): seq[MenuItem] =
   ## File > Import: recordings from sound files, a new ambient sound from
-  ## scratch, and models as furniture.
+  ## scratch, models (as furniture or level geometry) and TrenchBroom maps.
   @[item("Sounds...", "", hasProj and not a.busy and a.dialog == nil, action = proc() =
       a.dialog = startDialog(dkOpenFiles, "sounds", "Import sounds", a.cfg.importDir("sounds"),
                              @SoundFormats, "Sounds")),
     item("New ambient sound...", "", hasProj and not a.busy, action = proc() = a.newAmbientSound()),
-    item("Models as furniture...", "", hasProj and a.geo != nil and not a.busy, action = proc() =
-      a.openModelImport())]
+    item("Decal images...", "", hasProj and not a.busy and a.dialog == nil, action = proc() = a.pickDecalImages()),
+    item("Models...", "", hasProj and a.geo != nil and not a.busy, action = proc() =
+      a.openModelImport()),
+    item("TrenchBroom map...", "", hasProj and a.geo != nil and not a.busy, action = proc() =
+      a.openTbMapImport())]
 
 proc ambientMenuItems(a: App, hasProj: bool): seq[MenuItem] =
   ## File > Ambient sounds: each of the project's own ambients to edit (none: no submenu).
@@ -750,6 +807,8 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
       item("AI rooms", "", true, a.opts.rooms, action = proc() = a.opts.rooms = not a.opts.rooms),
       item("Entity models", "", true, a.opts.models, action = proc() = a.opts.models = not a.opts.models),
       item("Sky", "", true, a.opts.sky, action = proc() = a.opts.sky = not a.opts.sky),
+      item("Unlit decals", "", true, a.opts.decalsUnlit, action = proc() =
+        a.opts.decalsUnlit = not a.opts.decalsUnlit),
       item("Object names in 2D", "", true, a.showObjectNames, action = proc() =
         a.showObjectNames = not a.showObjectNames)]),
     subMenu("Camera", @[
@@ -783,7 +842,11 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
       item("High-to-Low Poly Converter...", "", hasProj and not a.busy, action = proc() =
         a.openLowPoly()),
       item("Model Splitter...", "", hasProj and not a.busy, action = proc() =
-        a.openSplitModel())]),
+        a.openSplitModel()),
+      item("Model Resizer...", "", hasProj and not a.busy, action = proc() =
+        a.openResizeModel()),
+      item("Level Rescale...", "", hasProj and a.geo != nil and not a.busy, action = proc() =
+        a.openRescaleLevel())]),
     subMenu("MCP server", a.mcpItems)])
   result.add ("Help", @[
     item("Catwalk README", "F1", true, action = proc() =
@@ -955,9 +1018,12 @@ proc soundTree(a: App, value: string, group: SoundGroup): MenuNode
 proc refreshTexture*(a: App, name: string): bool
 proc toggleLiveTexture*(a: App, name: string)
 
+proc mapContextTree(a: App, coll, home: int32): MenuNode
+
 proc contextTree(a: App): MenuNode =
   ## Right click in a view (TrenchBroom's map view menu, for Oni's objects).
   let c = a.ctx
+  if c.mapMenu: return a.mapContextTree(c.mapColl, c.mapHome)
   if c.dockLeaf != nil: return a.dockTree(c.dockLeaf)
   if c.sound.len > 0: return a.soundTree(c.sound, SoundGroup(c.soundGroup))
   if c.file.len > 0: return a.fileContextTree(c.file)
@@ -1018,6 +1084,7 @@ proc contextTree(a: App): MenuNode =
   var tags = toSeq(Templates.keys)
   tags.sort(proc(x, y: string): int = cmp(typeName(x), typeName(y)))
   for c in Categories:
+    if not tags.anyIt(it in c.tags): continue   # Decals: Particle objects, placed from the Entity tab
     let menu = create.sub(c.name)
     for t in tags:
       if t in c.tags: createItem(menu, t)
@@ -1031,11 +1098,11 @@ proc contextTree(a: App): MenuNode =
         a.proj.startSpawn = o.id
         a.say &"Play starts at {o.label} #{o.id}")
   if c.obj != nil:
-    let tag = c.obj.tag
-    result.item("Select all " & typeName(tag), action = proc() =
+    let layer = c.obj.layer
+    result.item("Select all " & typeName(layer), action = proc() =
       a.clearSelection()
       for o in a.objects:
-        if o.tag == tag and a.pickable(o): o.selected = true)
+        if o.layer == layer and a.pickable(o): o.selected = true)
   if c.face >= 0 and a.geo != nil and c.face < a.geo.faces.len:
     let tex = a.geo.faces[c.face].texture
     result.item("Reveal " & tex & " in texture browser", action = proc() =
@@ -1290,6 +1357,22 @@ proc importTextures*(a: App, files: seq[string]) =
     if names.len > 0:
       app.currentTexture = names[0]
       app.say(&"Imported {names.len} texture(s)")))
+
+proc importDecals*(a: App, files: seq[string]) =
+  ## Pictures picked for decals become decal classes of this project
+  ## (project.importDecalsJob), listed under Imported decals in the Entity tab.
+  if a.busy or a.proj == nil:
+    a.say("Busy: import the decals once the current job ends", true)
+    return
+  let app = a
+  a.startJob(importDecalsJob(a.cfg, a.proj, files, proc(classes: seq[string]) =
+    app.refreshDecalPresets()
+    app.classOnDiskRead = false     # the new classes count as the project's own
+    forgetDecalClasses()
+    app.browserOpen.incl ImportedDecalsGroup
+    app.particleStaleCheck = true   # a picture imported again: the preview's copy too
+    if classes.len > 0:
+      app.say(&"Imported {classes.len} decal(s): place them from Imported decals in the Entity tab")))
 
 proc importSounds*(a: App, files: seq[string], pick: proc(v: string) = nil) =
   ## Files picked with File > Import > Sounds become recordings of this project:
@@ -1637,6 +1720,146 @@ const
   LayoutButtonW = 30'f32
   LayoutButtonsW = 4 * (LayoutButtonW + 4) + 6   ## The four buttons and the gap before Overlays.
 
+# --- ratio locks ---------------------------------------------------------------------------
+# Every vector field (not a color) has a lock: on, changing one of its values
+# in any way (typed, worked out, stepped with the wheel or Up/Down, by a
+# viewport handle that edits the same value) scales the others with it, so
+# their ratio holds. The lock is the field's, for every object (ratio keys
+# below), and is kept with the layout.
+
+const
+  PoseLockKeys = ["Position", "Rotation", "Scale"]   ## Objects' pose rows (PoseKind order).
+  FaceShiftLock* = "Face Shift"
+  FaceScaleLock* = "Face Scale"
+  LockW = 24'f32   ## The lock button, at the right of a row's name column.
+
+proc fieldLockKey(tag: string, fld: ObjectField): string =
+  ## A vector field's ratio key: the same field of every object of that type.
+  tag & " " & stripIndices(fld.path) & (if fld.attr.len > 0: " ." & fld.attr else: "")
+
+proc tripleOf(o: LevelObject, fld: ObjectField): tuple[key: string, axis: int, parts: seq[ObjectField]] =
+  ## A vector kept in three number fields, one per axis: a patrol point's X, Y
+  ## and Z, a particle emitter's Offset X, Y and Z, Drift's DirX, DirY and DirZ.
+  ## parts in X Y Z order and fld's axis in it; no key when fld isn't one.
+  if fieldType(o.tag, fld.path, fld.attr).kind != fkNumber: return
+  var base, leaf: string
+  if fld.attr.len > 0:
+    if fld.attr notin ["X", "Y", "Z"]: return
+    leaf = fld.attr
+  else:
+    let cut = fld.path.rfind('/')
+    leaf = fld.path[cut + 1 .. ^1]
+    base = fld.path[0 .. cut]
+  if leaf.len == 0 or leaf[^1] notin {'X', 'Y', 'Z'}: return
+  let stem = leaf[0 ..< leaf.high]
+  for k, c in "XYZ":
+    var found = false
+    for f in o.fields:
+      let hit = if fld.attr.len > 0: f.path == fld.path and f.attr == $c
+                else: f.attr.len == 0 and f.path == base & stem & $c
+      if hit:
+        result.parts.add f
+        found = true
+        break
+    if not found:
+      result.parts.setLen 0
+      return
+  result.axis = "XYZ".find(leaf[^1])
+  result.key = o.tag & " " & stripIndices(if fld.attr.len > 0: fld.path & " ." & stem else: base & stem) & "XYZ"
+
+proc ratioLockButton(a: App, id, key: string, r: Rect) =
+  ## A vector field's lock (see above); id is the row's, key the field's.
+  let on = a.ratioLocked(key)
+  if a.ui.iconButton("ratio." & id, r, if on: "lock16" else: "unlock16",
+                     if on: "Ratio locked: changing one value scales the others with it. Click to unlock."
+                     else: "Lock the ratio: changing one value will scale the others with it", toggled = on):
+    if on: a.ratioLocks.excl key else: a.ratioLocks.incl key
+    a.saveLayout()
+
+proc lockLabel(a: App, id, key, name: string, lr: Rect, tip = "") =
+  ## A vector row's name in lr, its lock at lr's right end.
+  let ui = a.ui
+  let nr = rect(lr.x, lr.y, lr.w - LockW, lr.h)
+  ui.textIn(ui.ellipsize(name, nr.w - 6, FontSmall), nr, colTextDim, FontSmall)
+  if tip.len > 0: ui.tip(nr, tip)
+  a.ratioLockButton(id, key, rect(lr.x + lr.w - LockW + 1, lr.y + 2, LockW - 2, lr.h - 4))
+
+proc lockName(a: App, id, key, name: string, x, y, w: float32, tip = ""): Rect =
+  ## propName with the field's ratio lock.
+  let kw = w * KeyShare
+  a.lockLabel(id, key, name, rect(x, y, kw, 26), tip)
+  rect(x + kw, y, w - kw, 26)
+
+proc rowLockKey(objs: seq[LevelObject], fld: ObjectField): string =
+  ## The ratio key of a typed field's row that shows a lock: a pair of
+  ## numbers (a decal's DecalScale) or the X of a three-field vector.
+  let ft = fieldType(objs[0].tag, fld.path, fld.attr)
+  if ft.kind == fkPair: return fieldLockKey(objs[0].tag, fld)
+  let t = objs[0].tripleOf(fld)
+  if t.key.len > 0 and t.axis == 0: t.key else: ""
+
+proc commitTriple(a: App, objs: seq[LevelObject], fld: ObjectField, value: string, decimals: int): bool =
+  ## A three-field vector's field set on every object with its ratio locked:
+  ## the other two follow, each object's from its own. False when fld isn't
+  ## one or isn't locked. An object whose three aren't all numbers (a
+  ## particle variable's name) only takes value.
+  let t = objs[0].tripleOf(fld)
+  if t.key.len == 0 or not a.ratioLocked(t.key): return false
+  result = true
+  let ft = fieldType(objs[0].tag, fld.path, fld.attr)
+  var nv: float
+  try: nv = parseFloat(value.strip)
+  except ValueError: return false
+  var changed: seq[LevelObject]
+  var before: seq[string]
+  for o in objs:
+    let ot = o.tripleOf(fld)
+    var sets: seq[(ObjectField, string)]
+    var old: seq[float]
+    for f in ot.parts:
+      try: old.add parseFloat(f.value.strip)
+      except ValueError: break
+    if ot.key.len == 0 or old.len < 3:
+      for f in o.fields:
+        if f.path == fld.path and f.attr == fld.attr: sets.add (f, value)
+    else:
+      let v = keepRatio(old, ot.axis, nv, ft.lo, ft.hi)
+      for k, f in ot.parts: sets.add (f, fmtNumber(v[k], decimals))
+    var first = true
+    for (f, s) in sets:
+      if s == f.value: continue
+      if first:
+        changed.add o
+        before.add o.snapshot
+        first = false
+      o.setField(f, s)
+    o.syncFromNode()
+  if changed.len > 0:
+    a.push editCmd("Edit " & fld.path.split('/')[^1], changed, before)
+
+var vecTextBefore: Table[string, string]   ## vecTextLock: each "x y z" field's text when it was focused.
+
+proc vecTextLock(a: App, id, key: string, ev: set[EditEvent], text: var string) =
+  ## A tool's "x y z" field with its ratio locked: when one number was changed,
+  ## the other two follow it (several changed: taken as typed). Call right
+  ## after the field, before its commit is used.
+  if eeFocused in ev: vecTextBefore[id] = text
+  if eeCommitted notin ev: return
+  if a.ratioLocked(key):
+    let (ok0, v0) = parseVec(vecTextBefore.getOrDefault(id, text))
+    let (ok1, v1) = parseVec(text)
+    if ok0 and ok1:
+      var (axis, n) = (-1, 0)
+      for i in 0 .. 2:
+        if v0[i] != v1[i]: (axis, n) = (i, n + 1)
+      if n == 1: text = fmtVec(keepRatio(v0, axis, v1[axis]))
+  vecTextBefore[id] = text
+
+proc toolLock(a: App, id, key: string, x: var float32, y: float32) =
+  ## A tool's "x y z" field's lock, after it on the strip.
+  a.ratioLockButton(id, key, rect(x - 4, y, 24, 24))
+  x += 24
+
 proc layoutCells(layout: PaneLayout, r: Rect): seq[Rect] =
   ## The panes of layout drawn small inside r, in view order (as layoutViews
   ## places them), with a 2 px gap between them.
@@ -1930,7 +2153,9 @@ proc drawToolOptions*(a: App, r: Rect) =
     gap()
     label "Move objects by"
     let ev = ui.textField("opt.moveby", rect(x, y, 140, 24), a.moveBy, "x y z")
+    a.vecTextLock("opt.moveby", "Tool Move by", ev, a.moveBy)
     x += 148
+    a.toolLock("opt.moveby", "Tool Move by", x, y)
     if button("opt.moveapply", "Apply") or (eeCommitted in ev and ui.window.buttonPressed[KeyEnter]):
       let (ok, d) = parseVec(a.moveBy)
       if ok: a.moveSelection(d)
@@ -1958,10 +2183,12 @@ proc drawToolOptions*(a: App, r: Rect) =
     if ui.focusId != "opt.spinanchor":
       a.spinAnchorText = if a.spinAnchorSet: fmtVec(a.spinAnchor) else: ""
     let ev = ui.textField("opt.spinanchor", rect(x, y, 140, 24), a.spinAnchorText, "click a corner")
+    a.vecTextLock("opt.spinanchor", "Tool Spin anchor", ev, a.spinAnchorText)
     if eeCommitted in ev:
       let (ok, c) = parseVec(a.spinAnchorText)
       if ok: a.setSpinAnchor(c)
     x += 148
+    a.toolLock("opt.spinanchor", "Tool Spin anchor", x, y)
     label "Axis"
     let axr = rect(x, y, 56, 24)
     let ax = a.dropdown("opt.spinaxis", axr, ["X", "Y", "Z"][a.spinAxis], @["X", "Y", "Z"])
@@ -2010,10 +2237,12 @@ proc drawToolOptions*(a: App, r: Rect) =
     label "Center"
     if ui.focusId != "opt.rotcenter": a.rotCenterText = fmtVec(a.rotCenter)
     let ev = ui.textField("opt.rotcenter", rect(x, y, 140, 24), a.rotCenterText, "x y z")
+    a.vecTextLock("opt.rotcenter", "Tool Rotate center", ev, a.rotCenterText)
     if eeCommitted in ev:
       let (ok, c) = parseVec(a.rotCenterText)
       if ok: a.rotCenter = c
     x += 148
+    a.toolLock("opt.rotcenter", "Tool Rotate center", x, y)
     if button("opt.rotreset", "Reset"): a.resetRotateCenter()
     gap()
     label "Rotate objects"
@@ -2032,8 +2261,10 @@ proc drawToolOptions*(a: App, r: Rect) =
     if a.objScaleShown:
       label "Scale furniture by"
       if a.objScaleText.len == 0: a.objScaleText = "1 1 1"
-      discard ui.textField("opt.objscale", rect(x, y, 140, 24), a.objScaleText, "x y z")
+      let ev = ui.textField("opt.objscale", rect(x, y, 140, 24), a.objScaleText, "x y z")
+      a.vecTextLock("opt.objscale", "Tool Scale furniture by", ev, a.objScaleText)
       x += 148
+      a.toolLock("opt.objscale", "Tool Scale furniture by", x, y)
       if button("opt.objscaleapply", "Apply"):
         let (ok, v) = parseVec(a.objScaleText)
         if ok and v.x > 0 and v.y > 0 and v.z > 0: a.scaleObjects(v)
@@ -2047,8 +2278,10 @@ proc drawToolOptions*(a: App, r: Rect) =
       let (okb, lo, hi) = a.selectionBounds
       if a.scaleText.len == 0 or (ui.focusId != "opt.scale" and okb and a.scaleBySize):
         a.scaleText = if okb and a.scaleBySize: fmtVec(hi - lo) else: "1 1 1"
-      discard ui.textField("opt.scale", rect(x, y, 140, 24), a.scaleText, "x y z")
+      let ev = ui.textField("opt.scale", rect(x, y, 140, 24), a.scaleText, "x y z")
+      a.vecTextLock("opt.scale", "Tool Scale objects", ev, a.scaleText)
       x += 148
+      a.toolLock("opt.scale", "Tool Scale objects", x, y)
       if button("opt.scaleapply", "Apply") and okb:
         let (ok, v) = parseVec(a.scaleText)
         if ok:
@@ -2120,21 +2353,34 @@ proc pieceInfo(a: App): seq[PieceInfo] =
 
 type TreeRow = object
   layer: string          ## Layer key (GEOM or an object tag).
-  depth: int             ## 0 layer, then groups and members, nested.
+  depth: int             ## 0 layer or top collection, then collections, groups and members, nested.
   obj: LevelObject
   piece: int32
   group: int32           ## A group row: the group (its members of this layer under it).
   cls: string            ## A class a Particle object spawns (a.classes key): not an object.
   fold: string           ## A Particle object or spawned class with spawned classes under it.
+  coll: int32            ## A collection row: the collection (a.colls id).
+  home: int32            ## The collection the row is in (0: in its layer, or at the top).
+  scope: string          ## In a collection: "C#<id>|", which a group row's fold key starts with.
 
 proc foldKey(row: TreeRow): string =
-  ## What a.expanded holds for an open layer, group or spawn row ("" for the rest).
+  ## What a.expanded holds for an open layer, collection, group or spawn row ("" for the rest).
   if row.fold.len > 0: row.fold
+  elif row.coll != 0: "C#" & $row.coll
   elif row.depth == 0: row.layer
-  elif row.group != 0: row.layer & "/" & $row.group
+  elif row.group != 0: row.scope & row.layer & "/" & $row.group
   else: ""
 
-proc isMember(row: TreeRow): bool = row.depth > 0 and row.group == 0 and row.cls.len == 0
+proc isMember(row: TreeRow): bool = row.depth > 0 and row.group == 0 and row.cls.len == 0 and row.coll == 0
+
+proc rowKey(row: TreeRow): string =
+  ## Names the row from one frame to the next.
+  if row.coll != 0: "c" & $row.coll
+  elif row.cls.len > 0: "s" & row.scope & row.fold & "|" & row.cls
+  elif row.depth == 0: "L" & row.layer
+  elif row.group != 0: "g" & row.scope & row.layer & "/" & $row.group
+  elif row.obj != nil: "o" & $cast[int](row.obj)
+  else: "p" & $row.piece
 
 proc openClass(a: App, name: string): LevelObject
 
@@ -2157,7 +2403,7 @@ proc openRowGroup(a: App, row: TreeRow): bool =
   ## A member row clicked: only the groups around it are open, so it's selected
   ## alone rather than as its closed group. True if the open groups changed.
   if row.obj == nil: a.openTo(a.pieceGroup(row.piece))
-  elif a.visible(row.obj) and row.obj.tag notin a.layerLocked: a.openTo(a.objGroup(row.obj))
+  elif a.visible(row.obj) and row.obj.layer notin a.layerLocked: a.openTo(a.objGroup(row.obj))
   else: false
 
 
@@ -2283,13 +2529,29 @@ proc editedParticleXml(a: App): Table[string, string] =
 proc updateParticles*(a: App) =
   ## Realtime preview's particles, every frame: the level's Particle objects
   ## run their classes (particlesim.nim) and the 3D views draw them.
-  ## Objects played from the particle panel run with or without it.
+  ## Objects played from the particle panel run with or without it, and so
+  ## do decals: in the game they're part of the walls, one quad each here.
   if a.proj == nil:
     a.particlePlaying.clear()
     a.particlePlayNext.setLen 0
     a.particleHaltNext.setLen 0
   let live = a.realtime and a.proj != nil and ppParticles in a.previewParts
-  if not live and a.particlePlaying.len == 0:
+  # What the trigger volumes start runs, as if the player had walked in (sync
+  # starts an object over when this changes).
+  a.particleScriptTags = if live: a.trgvStartedTags else: initHashSet[string]()
+  var sources = if a.proj != nil: a.particleSources else: @[]
+  if not live: sources.keepItIf(it.decal or it.id in a.particlePlaying)
+  if live != a.particleWasLive:
+    # Realtime preview turned on or off: what ran without it starts over.
+    a.particleWasLive = live
+    a.particleRestart = true
+    if a.particleSim != nil: a.particleSim.held.clear()
+  if a.particleSim != nil and (a.proj == nil or a.particleSimDir != a.proj.oniDir):
+    # Another project: its own decal textures.
+    a.particleSim = nil
+    a.rend.sprites.setLen 0
+    a.rend.particleTris.setLen 0
+  if sources.len == 0 and not live and a.particlePlaying.len == 0:
     if a.particleSim != nil:
       a.particleSim = nil
       a.rend.sprites.setLen 0
@@ -2302,6 +2564,8 @@ proc updateParticles*(a: App) =
   let now = epochTime()
   if a.particleSim == nil:
     a.particleSim = newParticleSim()
+    a.particleSimDir = a.proj.oniDir
+    a.particleStaleCheck = true
     a.particleEditKey = ""
     a.particleEditStamp = (-1, -1, -1)
     a.particleClock = now
@@ -2316,11 +2580,6 @@ proc updateParticles*(a: App) =
       a.particleSim.setEditedClasses(edited)
       a.particleRestart = true
   a.particleSim.loop = a.particleLoop
-  # What the trigger volumes start runs, as if the player had walked in (sync
-  # starts an object over when this changes).
-  a.particleScriptTags = if live: a.trgvStartedTags else: initHashSet[string]()
-  var sources = a.particleSources
-  if not live: sources.keepItIf(it.id in a.particlePlaying)
   if a.particleRestart:
     a.particleSim.reset(sources)
     a.particleRestart = false
@@ -2340,19 +2599,32 @@ proc updateParticles*(a: App) =
   let camPos = if cam != nil: cam.pos else: vec3(0, 0, 0)
   a.rend.sprites = a.particleSim.sprites(camPos)
   a.rend.particleTris = a.particleSim.triangles(camPos)
-  # Decal textures are the level's own: extracted from the project, once.
+  # Decal textures are the level's own (placing a game decal copies its texture
+  # into oni/): each one there is extracted once, whenever it turns up.
+  # Ones extracted before and changed since (a picture imported again) are
+  # extracted again: looked for with a new sim and after an import.
   let sim = a.particleSim
-  if sim.missingTextures.len > 0 and not a.busy and a.particleLevelJob != a.proj.oniDir:
-    a.particleLevelJob = a.proj.oniDir
-    var names: seq[string]
+  if (sim.missingTextures.len > 0 or a.particleStaleCheck) and not a.busy and
+     now - a.particleLevelCheckAt > 0.5:
+    a.particleLevelCheckAt = now
+    let oniDir = a.proj.oniDir
+    var stale: seq[string]
+    if a.particleStaleCheck:
+      a.particleStaleCheck = false
+      stale = staleLevelTextures(oniDir)
+    var names = stale
     for n in sim.missingTextures:
-      if fileExists(a.proj.oniDir / "TXMP" & n & ".oni"): names.add n
+      if oniDir & "|" & n notin a.particleLevelTried and fileExists(oniDir / "TXMP" & n & ".oni"): names.add n
     if names.len > 0:
-      let oniDir = a.proj.oniDir
+      for n in names: a.particleLevelTried.incl oniDir & "|" & n
       try:
         a.startJob(levelTextureJob(a.cfg, oniDir, names, particleDir() / "level.log"), proc() =
-          if a.particleSim != nil:
-            a.particleSim.levelTextures = levelTextureDir(oniDir)
+          let dir = levelTextureDir(oniDir)
+          for n in stale:
+            for f in walkFiles(dir / "TXMP" & n & "*.tga"): discard a.rend.reloadTexture(f)
+          if a.particleSim != nil and a.particleSimDir == oniDir:
+            a.particleSim.levelTextures = dir
+            a.particleSim.forgetTextures(stale)
             a.particleSim.forgetMissingTextures())
       except CatchableError as e: a.say(e.msg, true)
 
@@ -2685,13 +2957,144 @@ proc mapMatch(q, name: string, id: int): bool =
     try: return parseInt(q) == id
     except ValueError: discard
 
+var mapToggle: tuple[on: bool, col: int, value: bool, before: VisState, done: HashSet[string], lastY: float32]
+  ## A press on a Map row's eye (col 0) or lock (1): rows the mouse goes over while it's
+  ## held get the same value; one undo step when it's let go.
+var mapDrag: tuple[pressed, moving: bool, key: string, at: Vec2, reselect: proc(),
+                   objs: seq[LevelObject], pieces: seq[int32], colls: seq[int32]]
+  ## A press on a Map row's name: dragged, it carries what the row stands for (or the
+  ## selection, if the row is in it) into a collection. reselect: what a click on a
+  ## selected row does once let go without dragging (select it alone).
+var collRenameText: string       ## The name being typed for a.collRename.
+var collRenameFresh: bool        ## Its field takes the keyboard when next drawn.
+var collScrollTo: int32          ## The Map tab scrolls to this collection's row next frame.
+
+const CollRenameId = "map.collname"
+
+proc pickThing(a: App, o: LevelObject, pc: int32, on: bool) =
+  ## Selects (on) or deselects an object (or, o nil, a piece) from the Map tab.
+  ## What the views can't select (hidden, locked) is selected on the tab only.
+  if o != nil:
+    if not on:
+      o.selected = false
+      a.mapExtra.excl o
+    elif a.pickable(o): o.selected = true
+    elif not a.groupLocked(a.objGroup(o)): a.mapExtra.incl o
+  elif a.geo != nil and pc >= 0 and pc < a.geo.pieces.len:
+    if not on:
+      a.selPieces.excl pc
+      a.mapExtraPieces.excl pc
+    elif a.pieceSelectable(pc): a.selPieces.incl pc
+    elif not a.groupLocked(a.pieceGroup(pc)): a.mapExtraPieces.incl pc
+
+proc mapSelMembers(a: App): (seq[LevelObject], seq[int32]) =
+  ## What's selected, the Map tab's own selection included: objects and the level's pieces.
+  for o in a.objects:
+    if o.selected or o in a.mapExtra: result[0].add o
+  let info = a.pieceInfo
+  for pc in a.selPieces + a.mapExtraPieces:
+    if pc >= 0 and pc < info.len and info[pc].world: result[1].add pc
+  result[1].sort
+
+proc startCollRename(a: App, id: int32) =
+  if a.collAt(id) < 0: return
+  a.collRename = id
+  collRenameText = a.collName(id)
+  collRenameFresh = true
+  collScrollTo = id
+
+proc renameCollection(a: App, id: int32, name: string) =
+  let i = a.collAt(id)
+  let name = name.strip
+  if i < 0 or name.len == 0 or name == a.colls[i].name: return
+  let before = a.visState
+  a.colls[i].name = name
+  a.pushVisibility("Rename Collection", before)
+
+proc newCollection(a: App, parent: int32, objs: seq[LevelObject] = @[], pieces: seq[int32] = @[]) =
+  ## A new collection in parent (0: the top level), holding objs and pieces;
+  ## its name is ready to type.
+  if a.proj == nil: return
+  let before = a.visState
+  let id = a.addCollection(parent)
+  if objs.len + pieces.len > 0: a.putInCollection(objs, pieces, id)
+  a.mapFilter = ""   # or it may not show
+  var c = parent
+  while c != 0 and a.collAt(c) >= 0:
+    a.expanded.incl "C#" & $c
+    c = a.collParent(c)
+  a.expanded.incl "C#" & $id
+  a.pushVisibility(if objs.len + pieces.len > 0: "Move to New Collection" else: "New Collection", before)
+  a.startCollRename(id)
+
+proc moveToCollection(a: App, objs: seq[LevelObject], pieces: seq[int32], id: int32) =
+  if objs.len + pieces.len == 0: return
+  let before = a.visState
+  a.putInCollection(objs, pieces, id)
+  if id != 0: a.expanded.incl "C#" & $id
+  a.pushVisibility(if id == 0: "Remove from Collection" else: "Move to Collection", before)
+
+proc selectCollContents(a: App, id: int32, add = false) =
+  ## A collection's row clicked: it and everything in it selected.
+  if not add: a.clearSelection()
+  a.groupPicked = 0
+  a.collsPicked.incl id
+  let (objs, pieces) = a.collMembers(id)
+  for o in objs: a.pickThing(o, -1, true)
+  for pc in pieces: a.pickThing(nil, pc, true)
+
+proc deleteCollectionStep(a: App, id: int32) =
+  let i = a.collAt(id)
+  if i < 0: return
+  let (name, up) = (a.colls[i].name, a.colls[i].parent)
+  let before = a.visState
+  a.deleteCollection(id)
+  a.pushVisibility("Delete Collection", before)
+  a.say(&"Deleted the collection {name}: what it held is " &
+        (if up != 0: "in " & a.collName(up) & " now" else: "in no collection now"))
+
+proc mapContextTree(a: App, coll, home: int32): MenuNode =
+  ## Right click on the Map tab's list: on a collection, or on anything else
+  ## (home: the collection that row is in).
+  result = newMenuRoot()
+  let root = result
+  if coll != 0:
+    root.item("New Collection Inside", action = proc() = a.newCollection(coll))
+    root.item("Rename", "F2", action = proc() = a.startCollRename(coll))
+    root.item("Select Contents", action = proc() = a.selectCollContents(coll))
+    root.sep()
+    root.item("Delete Collection", action = proc() = a.deleteCollectionStep(coll))
+    return
+  let (objs, pieces) = a.mapSelMembers
+  let some = objs.len + pieces.len > 0
+  root.item("New Collection", action = proc() = a.newCollection(home))
+  root.item("Move to New Collection", enabled = some, action = proc() = a.newCollection(home, objs, pieces))
+  let sub = root.sub("Move to Collection")
+  proc collItem(id: int32, label: string) =
+    sub.item(label, enabled = some, action = proc() = a.moveToCollection(objs, pieces, id))
+  proc walk(parent: int32, depth: int) =
+    if depth > 50: return
+    for c in a.collChildren(parent):
+      collItem(c, repeat("    ", depth) & a.collName(c))
+      walk(c, depth + 1)
+  walk(0, 0)
+  if a.colls.len > 0: sub.sep()
+  collItem(0, "No Collection")
+
 proc drawMapTab(a: App, r: Rect) =
   let ui = a.ui
+  a.pruneMapSelection()
   ui.sectionTitle(rect(r.x, r.y, r.w, 26), "Layers")
+  # New collection: inside the one collection selected, else at the top.
+  let plusR = rect(r.x + 8 + ui.textSize("Layers", FontSmall).x + 6, r.y + 3, 20, 20)
+  if a.proj != nil and ui.iconButton("map.newcoll", plusR, "plus16",
+                                     "New collection: a folder for sorting objects and pieces of any type. " &
+                                     "Drag rows onto it to put them in", focusable = false):
+    a.newCollection(if a.collsPicked.len == 1: toSeq(a.collsPicked)[0] else: 0)
   # The search, at the right of the header. Ctrl+F goes to it with the mouse
   # over the tab, or the list focused and the mouse off the views (there it flips).
   const FilterId = "map.filter"
-  let fx0 = r.x + 16 + ui.textSize("Layers", FontSmall).x + 22   # the magnifier left of it
+  let fx0 = plusR.x + plusR.w + 22   # the magnifier left of it
   let fw = clamp(r.x + r.w - 4 - fx0, 0, 240)
   let fr = rect(r.x + r.w - 4 - fw, r.y + 2, fw, 22)
   let w = a.window
@@ -2720,38 +3123,77 @@ proc drawMapTab(a: App, r: Rect) =
   let filtering = query.len > 0
   let list = rect(r.x, r.y + 26, r.w, max(0'f32, r.h - 26))
   let info = a.pieceInfo
-  # Layers: geometry, then one per object type.
+  # Collections first (any type in each), then the layers: geometry, then one
+  # per object type, with what's in no collection.
+  var collIds: HashSet[int32]
+  for c in a.colls: collIds.incl c.id
+  proc homeOf(c: int32): int32 = (if c in collIds: c else: 0)
+  var allMembers: seq[TreeRow]
+  for pc, pi in info:
+    if pi.world: allMembers.add TreeRow(layer: GeometryLayer, piece: pc.int32, home: homeOf(a.geo.pieces[pc].coll))
+  for o in a.objects: allMembers.add TreeRow(layer: o.layer, obj: o, piece: -1, home: homeOf(o.coll))
   var counts: CountTable[string]
-  for o in a.objects: counts.inc o.tag
+  for o in a.objects: counts.inc o.layer
   var tags = toSeq(counts.keys)
   tags.sort(proc(x, y: string): int = cmp(typeName(x), typeName(y)))
+  let layerOrder = @[GeometryLayer] & tags
   proc found(m: TreeRow): bool =
     ## A member the search shows (all of them without one).
     if not filtering: true
     elif m.obj != nil: mapMatch(query, m.obj.label, m.obj.id)
     else: mapMatch(query, "Piece " & $m.piece & (if a.geo.pieces[m.piece].brush: " (brush)" else: ""), -1)
-  var worldCount, worldFound = 0
-  for pc, pi in info:
-    if pi.world:
-      inc worldCount
-      if found(TreeRow(layer: GeometryLayer, piece: pc.int32)): inc worldFound
-  var foundCounts: CountTable[string]
+  var worldCount = 0
+  var foundCounts, looseFound: CountTable[string]   # while searching: matches, and those in no collection
+  var looseByLayer: Table[string, seq[TreeRow]]
+  var collDirect: Table[int32, seq[TreeRow]]       # members directly in each collection
+  var deep: Table[int32, seq[TreeRow]]             # ...and in the collections inside it too
+  var collFound: HashSet[int32]                    # while searching: collections holding a match
+  proc markFound(c: int32) =
+    var c = c
+    var guard = 0
+    while c != 0 and guard < 1000:
+      collFound.incl c
+      c = a.collParent(c)
+      inc guard
+  for m in allMembers:
+    if m.layer == GeometryLayer: inc worldCount
+    let hit = filtering and m.found
+    if hit: foundCounts.inc m.layer
+    if m.home == 0:
+      looseByLayer.mgetOrPut(m.layer, @[]).add m
+      if hit: looseFound.inc m.layer
+      continue
+    collDirect.mgetOrPut(m.home, @[]).add m
+    if hit: markFound(m.home)
+    var c = m.home
+    var guard = 0
+    while c != 0 and guard < 1000:
+      deep.mgetOrPut(c, @[]).add m
+      c = a.collParent(c)
+      inc guard
   if filtering:
-    for o in a.objects:
-      if found(TreeRow(layer: o.tag, obj: o, piece: -1)): foundCounts.inc o.tag
+    for c in a.colls:
+      if query in c.name.toLowerAscii: markFound(c.id)
   var layers: seq[(string, string, int, string)]
-  if not filtering or worldFound > 0: layers.add (GeometryLayer, "Geometry", worldCount, "pieces")
+  if not filtering or looseFound[GeometryLayer] > 0: layers.add (GeometryLayer, "Geometry", worldCount, "pieces")
   for t in tags:
-    if not filtering or foundCounts[t] > 0: layers.add (t, typeName(t), counts[t], "objects")
+    if not filtering or looseFound[t] > 0: layers.add (t, typeName(t), counts[t], "objects")
   proc countText(key: string, n: int, unit: string): string =
     ## "12 objects", or while searching "3 of 12 objects".
     if not filtering: return &"{n} {unit}"
-    let f = if key == GeometryLayer: worldFound else: foundCounts[key]
-    &"{f} of {n} {unit}"
+    &"{foundCounts[key]} of {n} {unit}"
   let newSearch = query != a.mapFilterSeen
   a.mapFilterSeen = query
-  # Groups are folds inside each layer, before its loose members; a group
-  # shows the layer's members it holds, groups inside it first.
+  proc scopeOf(home: int32): string = (if home == 0: "" else: "C#" & $home & "|")
+  proc openHome(home: int32) =
+    var c = home
+    var guard = 0
+    while c != 0 and guard < 1000:
+      a.expanded.incl "C#" & $c
+      c = a.collParent(c)
+      inc guard
+  # Groups are folds inside each layer (or collection), before its loose members;
+  # a group shows the members it holds there, groups inside it first.
   var objGid: Table[LevelObject, int32]
   var kids: Table[int32, seq[int32]]
   for g in a.groups:
@@ -2760,10 +3202,12 @@ proc drawMapTab(a: App, r: Rect) =
   for k in kids.mvalues:
     k.sort(proc(x, y: int32): int = cmp(a.groupName(x).toLowerAscii, a.groupName(y).toLowerAscii))
   if a.mapReveal != nil:
-    # The groups around the object shown from elsewhere open.
+    # The folds around the object shown from elsewhere open.
+    let home = homeOf(a.mapReveal.coll)
+    if home == 0: a.expanded.incl a.mapReveal.layer else: openHome(home)
     var g = objGid.getOrDefault(a.mapReveal)
     while g != 0 and a.groupAt(g) >= 0:
-      a.expanded.incl a.mapReveal.tag & "/" & $g
+      a.expanded.incl scopeOf(home) & a.mapReveal.layer & "/" & $g
       g = a.groups[a.groupAt(g)].parent
   # A selection made elsewhere (the views, undo...): the Map tab opens the folds
   # it's in and goes to it. A group selected whole stays a closed row.
@@ -2781,8 +3225,9 @@ proc drawMapTab(a: App, r: Rect) =
         whole[g] = (objs.len + pieces.len > 0) and objs.allIt(it.selected) and
                    pieces.allIt(it in a.selPieces)
       whole[g]
-    proc reveal(layer: string, gid: int32) =
-      a.expanded.incl layer
+    proc reveal(layer: string, home, gid: int32) =
+      if home == 0: a.expanded.incl layer else: openHome(home)
+      let scope = scopeOf(home)
       var chain: seq[int32]   # innermost first
       var g = gid
       while g != 0 and a.groupAt(g) >= 0 and chain.len < 1000:
@@ -2793,36 +3238,35 @@ proc drawMapTab(a: App, r: Rect) =
         if chain[k].wholeGroup:
           stop = k
           break
-      for k in min(stop + 1, chain.len) .. chain.high: a.expanded.incl layer & "/" & $chain[k]
+      for k in min(stop + 1, chain.len) .. chain.high: a.expanded.incl scope & layer & "/" & $chain[k]
       if stop == chain.len:
-        for k in chain: a.expanded.incl layer & "/" & $k
-    for o in selNow.objs: reveal(o.tag, objGid.getOrDefault(o))
-    for pc in selNow.pieces: reveal(GeometryLayer, a.pieceGroup(pc))
-    for pc in facePieces: reveal(GeometryLayer, a.pieceGroup(pc))
+        for k in chain: a.expanded.incl scope & layer & "/" & $k
+    proc pieceHome(pc: int32): int32 =
+      if a.geo != nil and pc >= 0 and pc < a.geo.pieces.len: homeOf(a.geo.pieces[pc].coll) else: 0
+    for o in selNow.objs: reveal(o.layer, homeOf(o.coll), objGid.getOrDefault(o))
+    for pc in selNow.pieces: reveal(GeometryLayer, pieceHome(pc), a.pieceGroup(pc))
+    for pc in facePieces: reveal(GeometryLayer, pieceHome(pc), a.pieceGroup(pc))
   var rows: seq[TreeRow]
-  var groupMembers: Table[(string, int32), seq[TreeRow]]   # layer, group -> its members there, nested too
-  for layer in layers:
-    let key = layer[0]
-    rows.add TreeRow(layer: key, depth: 0, piece: -1)
+  var groupMembers: Table[(string, int32), seq[TreeRow]]   # scope & layer, group -> its members there, nested too
+  proc addMembers(key, scope: string, home: int32, members: seq[TreeRow], depth: int) =
+    ## The rows of one layer's members (in a layer, or in a collection): their
+    ## groups as folds, then the loose ones.
     var direct: Table[int32, seq[TreeRow]]
-    if key == GeometryLayer:
-      for pc, pi in info:
-        if pi.world:
-          let g = a.pieceGroup(pc.int32)
-          direct.mgetOrPut(if a.groupAt(g) >= 0: g else: 0, @[]).add TreeRow(layer: key, piece: pc.int32)
-    else:
-      for o in a.objects:
-        if o.tag == key: direct.mgetOrPut(objGid.getOrDefault(o), @[]).add TreeRow(layer: key, obj: o, piece: -1)
+    for m in members:
+      var m = m
+      m.scope = scope
+      let g = if m.obj != nil: objGid.getOrDefault(m.obj) else: a.pieceGroup(m.piece)
+      direct.mgetOrPut(if a.groupAt(g) >= 0: g else: 0, @[]).add m
     for gid, ms in direct:
       var g = gid
       var guard = 0
       while g != 0 and guard < 1000:
-        groupMembers.mgetOrPut((key, g), @[]).add ms
+        groupMembers.mgetOrPut((scope & key, g), @[]).add ms
         let i = a.groupAt(g)
         g = if i >= 0: a.groups[i].parent else: 0
         inc guard
     # While searching: the groups holding a match, nested too. A new search opens
-    # them and the layer, as a selection made in the views does.
+    # them, as a selection made in the views does.
     var foundGroups: HashSet[int32]
     if filtering:
       for gid, ms in direct:
@@ -2834,22 +3278,20 @@ proc drawMapTab(a: App, r: Rect) =
           g = a.groups[a.groupAt(g)].parent
           inc guard
       if newSearch:
-        a.expanded.incl key
-        for g in foundGroups: a.expanded.incl key & "/" & $g
-    if key notin a.expanded: continue
+        for g in foundGroups: a.expanded.incl scope & key & "/" & $g
     proc spawnRows(cls, fold: string, depth: int, above: seq[string]) =
       ## What cls spawns. A class already above is left out, as classes can loop.
       for k in a.spawnKids(cls):
         if k in above: continue
-        var r = TreeRow(layer: key, depth: depth, piece: -1, cls: k)
+        var r = TreeRow(layer: key, depth: depth, piece: -1, cls: k, home: home, scope: scope)
         let path = above & k
         if a.spawnKids(k).anyIt(it notin path) and depth < 10: r.fold = fold & "/" & k
         rows.add r
         if r.fold.len > 0 and r.fold in a.expanded: spawnRows(k, r.fold, depth + 1, path)
     proc emit(gid: int32, depth: int) =
       for c in kids.getOrDefault(gid):
-        if (key, c) notin groupMembers or (filtering and c notin foundGroups): continue
-        let gr = TreeRow(layer: key, depth: depth, piece: -1, group: c)
+        if (scope & key, c) notin groupMembers or (filtering and c notin foundGroups): continue
+        let gr = TreeRow(layer: key, depth: depth, piece: -1, group: c, home: home, scope: scope)
         rows.add gr
         if gr.foldKey in a.expanded: emit(c, depth + 1)
       for m in direct.getOrDefault(gid):
@@ -2862,7 +3304,25 @@ proc drawMapTab(a: App, r: Rect) =
         if root.len > 0 and a.spawnKids(root).len > 0: m.fold = "PART/#" & $m.obj.id
         rows.add m
         if m.fold in a.expanded and m.fold.len > 0: spawnRows(root, m.fold, depth + 1, @[root])
-    emit(0, 1)
+    emit(0, depth)
+  proc emitColl(c: int32, depth: int) =
+    if filtering and c notin collFound: return
+    let row = TreeRow(coll: c, depth: depth, piece: -1, home: a.collParent(c))
+    if filtering and newSearch: a.expanded.incl row.foldKey
+    rows.add row
+    if row.foldKey notin a.expanded or depth > 50: return
+    for k in a.collChildren(c): emitColl(k, depth + 1)
+    var byLayer: Table[string, seq[TreeRow]]
+    for m in collDirect.getOrDefault(c): byLayer.mgetOrPut(m.layer, @[]).add m
+    for key in layerOrder:
+      if key in byLayer: addMembers(key, scopeOf(c), c, byLayer[key], depth + 1)
+  for c in a.collChildren(0): emitColl(c, 0)
+  for layer in layers:
+    let key = layer[0]
+    rows.add TreeRow(layer: key, depth: 0, piece: -1)
+    if filtering and newSearch: a.expanded.incl key
+    if key notin a.expanded: continue
+    addMembers(key, "", 0, looseByLayer.getOrDefault(key), 1)
   let links = a.affectedLinks
   let rowH = 22'f32
   if filtering and newSearch:
@@ -2877,10 +3337,7 @@ proc drawMapTab(a: App, r: Rect) =
     a.clearSelection()
     a.groupPicked = 0
     for row in rows:
-      if not row.isMember: continue
-      if row.obj != nil:
-        if a.pickable(row.obj): row.obj.selected = true
-      elif not a.pieceLocked(row.piece) and not a.geo.pieces[row.piece].hidden: a.selPieces.incl row.piece
+      if row.isMember: a.pickThing(row.obj, row.piece, true)
     if a.hasSelection: a.frameSelection()
   if a.mapReveal != nil:
     # Scrolled to the row of an object shown from elsewhere (the Scripts panel's Ctrl+click).
@@ -2890,14 +3347,26 @@ proc drawMapTab(a: App, r: Rect) =
         a.treeAnchor = i
         a.layersScroll = i.float32 * rowH - list.h / 2
     a.mapReveal = nil
+  if collScrollTo != 0:
+    # A collection just made or being renamed: in sight.
+    for i, row in rows:
+      if row.coll == collScrollTo:
+        a.layersCursor = i
+        let top = i.float32 * rowH
+        let above = row.depth.float32 * rowH
+        if top - above < a.layersScroll or top + rowH > a.layersScroll + list.h: a.layersScroll = top - list.h / 2
+    collScrollTo = 0
+  proc memberSelected(m: TreeRow): bool =
+    if m.obj != nil: m.obj.selected or m.obj in a.mapExtra
+    else: m.piece in a.selPieces or m.piece in a.mapExtraPieces or m.piece in facePieces
   if jump:
     proc memberSel(m: TreeRow): bool =
       if m.obj != nil: m.obj.selected else: m.piece in a.selPieces or m.piece in facePieces
     var target = -1
     for i, row in rows:
-      let hit = if row.depth == 0: false
+      let hit = if row.depth == 0 or row.coll != 0: false
                 elif row.group != 0:
-                  let ms = groupMembers.getOrDefault((row.layer, row.group))
+                  let ms = groupMembers.getOrDefault((row.scope & row.layer, row.group))
                   ms.len > 0 and ms.allIt(it.memberSel)
                 else: row.memberSel
       if hit:
@@ -2925,9 +3394,180 @@ proc drawMapTab(a: App, r: Rect) =
   # Space/Enter fold it or select the member.
   let listFocused = ui.tabStop("map.layers", list)
   let first = int(a.layersScroll / rowH)
+  # --- eyes and locks -------------------------------------------------------------------------
+  proc rowMembers(row: TreeRow): seq[TreeRow] =
+    ## The members a collection, group or member row stands for.
+    if row.coll != 0: deep.getOrDefault(row.coll)
+    elif row.group != 0: groupMembers.getOrDefault((row.scope & row.layer, row.group))
+    elif row.isMember: @[row]
+    else: @[]
+  proc memberFlag(m: TreeRow, col: int): bool =
+    if m.obj != nil: (if col == 0: not a.visible(m.obj) else: m.obj.locked)
+    elif a.geo != nil and m.piece >= 0 and m.piece < a.geo.pieces.len:
+      (if col == 0: a.geo.pieces[m.piece].hidden else: a.geo.pieces[m.piece].locked)
+    else: false
+  proc rowState(row: TreeRow, col: int): (bool, bool) =
+    ## Whether all and whether any of what row stands for is hidden (col 0) or locked (1).
+    if row.coll == 0 and row.depth == 0:
+      let on = if col == 0: row.layer in a.layerHidden else: row.layer in a.layerLocked
+      return (on, on)
+    let ms = rowMembers(row)
+    var all = ms.len > 0
+    var some = false
+    for m in ms:
+      let f = memberFlag(m, col)
+      all = all and f
+      some = some or f
+    (all, some)
+  proc rowSelected(row: TreeRow): bool =
+    if row.coll != 0: row.coll in a.collsPicked
+    elif row.group != 0:
+      let ms = rowMembers(row)
+      ms.len > 0 and ms.allIt(memberSelected(it))
+    elif row.isMember: memberSelected(row)
+    else: false
+  var piecesTouched = false
+  proc setMember(m: TreeRow, col: int, v: bool) =
+    if m.obj != nil:
+      if col != 0: m.obj.locked = v
+      elif v:
+        m.obj.hidden = true
+        m.obj.shown = false
+      else: a.ensureVisible(m.obj)   # in a hidden layer: shown on its own
+    elif a.geo != nil and m.piece >= 0 and m.piece < a.geo.pieces.len:
+      if col == 0: a.geo.pieces[m.piece].hidden = v else: a.geo.pieces[m.piece].locked = v
+      piecesTouched = true
+  proc setRow(row: TreeRow, col: int, v: bool) =
+    if row.cls.len > 0: return
+    if row.coll == 0 and row.depth == 0:
+      if col == 0:
+        if v:
+          a.layerHidden.incl row.layer
+          # Hiding a layer hides what was shown on its own in it too (TrenchBroom's
+          # hideNodes: downgradeShownToInherit).
+          for o in a.objects:
+            if o.layer == row.layer: o.shown = false
+        else: a.layerHidden.excl row.layer
+        if row.layer == GeometryLayer: piecesTouched = true
+      elif v: a.layerLocked.incl row.layer
+      else: a.layerLocked.excl row.layer
+      return
+    for m in rowMembers(row): setMember(m, col, v)
+  proc settleToggles() =
+    if piecesTouched and a.geo != nil: a.geo.bump()
+    piecesTouched = false
+    a.settleMapSelection()
+  proc startToggle(i, col: int, v: bool) =
+    ## A press on row i's eye or lock: it, or every selected row if it's one of
+    ## them, gets v; the rows dragged over next get it too.
+    let row = rows[i]
+    mapToggle = (on: true, col: col, value: v, before: a.visState, done: initHashSet[string](), lastY: ui.mouse.y)
+    mapToggle.done.incl row.rowKey
+    if row.coll != 0 and row.coll in a.collsPicked:
+      for c in toSeq(a.collsPicked):
+        for m in deep.getOrDefault(c): setMember(m, col, v)
+    elif (row.isMember or row.group != 0) and rowSelected(row):
+      let (objs, pieces) = a.mapSelMembers
+      for o in objs: setMember(TreeRow(obj: o, piece: -1), col, v)
+      for pc in pieces: setMember(TreeRow(piece: pc), col, v)
+    else: setRow(row, col, v)
+    settleToggles()
+  proc toggles(i: int, rr: Rect, what: string): float32 =
+    ## Row i's eye and lock at its right. Returns where the eye starts.
+    let row = rows[i]
+    let lockR = rect(rr.x + rr.w - 24, rr.y + 1, 20, 20)
+    let eyeR = rect(lockR.x - 20, rr.y + 1, 20, 20)
+    for col in 0 .. 1:
+      let (all, some) = rowState(row, col)
+      let tr = if col == 0: eyeR else: lockR
+      let hov = ui.hover(tr) and ui.mouse.inside(list) and not mapDrag.moving and not mapToggle.on
+      if hov: ui.rect(tr, colHover)
+      let icon = if col == 0: (if all: "eyeoff16" else: "eye16") else: (if all: "lock16" else: "unlock16")
+      let c = if col == 1 and all: colAccent
+              elif some and not all: colTextDim
+              elif hov: colWhite
+              else: colText
+      ui.icon(icon, tr.xy + tr.wh / 2, c)
+      let verb = if col == 0: (if all: "Show" else: "Hide") else: (if all: "Unlock" else: "Lock")
+      ui.tip(tr, verb & (if what.len > 0: " " & what else: "") &
+             ". Drag up or down to do the same to the rows the mouse goes over; on a selected row, " &
+             "it does it to everything selected")
+      if hov and ui.pressed():
+        ui.consumeClick()
+        startToggle(i, col, not all)
+    eyeR.x
+  proc pressRow(row: TreeRow) =
+    ## A press on a row's name: a drag from here carries it into a collection.
+    mapDrag.pressed = true
+    mapDrag.moving = false
+    mapDrag.key = row.rowKey
+    mapDrag.at = ui.mouse
+  var renameDrawn = false
   proc drawRow(i: int, rr: Rect) =
     let row = rows[i]
     let hov = ui.hover(rr) and ui.mouse.inside(list)
+    if row.coll != 0:
+      # A collection: folds its collections, then its members by type.
+      let c = row.coll
+      let picked = c in a.collsPicked
+      let open = row.foldKey in a.expanded
+      let indent = row.depth.float32 * 14
+      ui.rect(rr, if picked: colAccentDim elif hov: colHover else: colPanelRaised)
+      ui.foldArrow(open, vec2(rr.x + 10 + indent, rr.y + rowH / 2))
+      let (allHidden, _) = rowState(row, 0)
+      ui.icon("collection16", vec2(rr.x + 27 + indent, rr.y + rowH / 2),
+              if allHidden: colTextDisabled else: colTextDim)
+      let eyeX = toggles(i, rr, "collection")
+      let nx = rr.x + 40 + indent
+      let room = eyeX - nx - 6
+      if a.collRename == c:
+        renameDrawn = true
+        if collRenameFresh:
+          ui.focusId = CollRenameId
+          ui.navId = CollRenameId
+          ui.focusFresh = true
+          collRenameFresh = false
+        let editing = ui.focusId == CollRenameId
+        let esc = editing and ui.window.buttonPressed[KeyEscape]
+        if editing: ui.navTaken.incl {KeyEscape, KeyEnter, NumpadEnter}
+        let ev = ui.textField(CollRenameId, rect(nx - 4, rr.y + 1, max(40'f32, room + 4), rowH - 2), collRenameText)
+        if eeCommitted in ev:
+          if not esc: a.renameCollection(c, collRenameText)
+          a.collRename = 0
+          ui.enterUsed = true
+      else:
+        let name = a.collName(c)
+        let n = deep.getOrDefault(c).len
+        let detail = if n == 1: "1 item" else: &"{n} items"
+        let nameW = min(ui.textSize(name, FontSmall).x, room)
+        ui.textIn(ui.ellipsize(name, room, FontSmall), rect(nx, rr.y, room, rowH),
+                  if allHidden: colTextDisabled else: colText, FontSmall)
+        let dw = max(0, room - nameW - 8)
+        ui.textIn(ui.ellipsize(detail, dw, FontSmall), rect(nx + nameW + 8, rr.y, dw, rowH), colTextDim, FontSmall)
+      let hit = rect(rr.x + indent, rr.y, 20, rowH)
+      let body = rect(hit.x + hit.w, rr.y, eyeX - hit.x - hit.w, rowH)
+      if ui.hover(hit) and ui.pressed() and ui.mouse.inside(list):
+        ui.consumeClick()
+        a.layersCursor = i
+        if open: a.expanded.excl row.foldKey else: a.expanded.incl row.foldKey
+      elif a.collRename != c and ui.hover(body) and ui.pressed() and ui.mouse.inside(list):
+        ui.consumeClick()
+        a.layersCursor = i
+        a.treeAnchor = i
+        if ui.countClick("tree.c" & $c) >= 2:
+          a.startCollRename(c)   # a double-click names it, as in Blender
+          return
+        if ui.window.ctrl:
+          if picked:
+            a.collsPicked.excl c
+            let (objs, pieces) = a.collMembers(c)
+            for o in objs: a.pickThing(o, -1, false)
+            for pc in pieces: a.pickThing(nil, pc, false)
+          else: a.selectCollContents(c, add = true)
+        elif picked: mapDrag.reselect = proc() = a.selectCollContents(c)
+        else: a.selectCollContents(c)
+        pressRow(row)
+      return
     if row.depth == 0:
       let key = row.layer
       var name, unit: string
@@ -2935,34 +3575,21 @@ proc drawMapTab(a: App, r: Rect) =
       for (k, nm, c, u) in layers:
         if k == key: (name, n, unit) = (nm, c, u)
       let hidden = key in a.layerHidden
-      let locked = key in a.layerLocked
       let open = key in a.expanded
       ui.rect(rr, if hov: colHover else: colPanelRaised)
       ui.foldArrow(open, vec2(rr.x + 10, rr.y + rowH / 2))
-      let lockR = rect(rr.x + rr.w - 24, rr.y + 1, 20, 20)
-      let eyeR = rect(lockR.x - 20, rr.y + 1, 20, 20)
-      if ui.iconButton("layer.eye." & key, eyeR, (if hidden: "eyeoff16" else: "eye16"),
-                       if hidden: "Show layer" else: "Hide layer", focusable = false):
-        let before = a.visState
-        if hidden: a.layerHidden.excl key else: a.layerHidden.incl key
-        if key == GeometryLayer and a.geo != nil: a.geo.bump()
-        a.pushVisibility(if hidden: "Show Layers" else: "Hide Layers", before)
-      if ui.iconButton("layer.lock." & key, lockR, (if locked: "lock16" else: "unlock16"),
-                       if locked: "Unlock layer" else: "Lock layer", toggled = locked, focusable = false):
-        let before = a.visState
-        if locked: a.layerLocked.excl key else: a.layerLocked.incl key
-        a.pushVisibility(if locked: "Unlock Layers" else: "Lock Layers", before)
+      let eyeX = toggles(i, rr, "layer")
       if key != GeometryLayer:
         # The type's color, as the Entity tab's browser marks it.
         let col = LevelObject(tag: key).look.col
         ui.rect(rect(rr.x + 22, rr.y + 6, 10, 10), rgbx(col[0], col[1], col[2], 255))
       let nx = rr.x + 38
-      let countR = rect(min(nx + nameColW + 10, eyeR.x - 8 - countW), rr.y, countW, rowH)
+      let countR = rect(min(nx + nameColW + 10, eyeX - 8 - countW), rr.y, countW, rowH)
       ui.textIn(ui.ellipsize(name, countR.x - nx - 6), rect(nx, rr.y, countR.x - nx - 6, rowH),
                 if hidden: colTextDisabled else: colText)
       ui.textIn(countText(key, n, unit), countR, colTextDim, FontSmall, h = RightAlign)
       let hit = rect(rr.x, rr.y, 20, rowH)
-      let body = rect(rr.x + 20, rr.y, eyeR.x - rr.x - 20, rowH)
+      let body = rect(rr.x + 20, rr.y, eyeX - rr.x - 20, rowH)
       if ui.hover(hit) and ui.pressed():
         ui.consumeClick()
         a.layersCursor = i
@@ -2971,17 +3598,11 @@ proc drawMapTab(a: App, r: Rect) =
         ui.consumeClick()
         a.layersCursor = i
         if ui.countClick("layer." & key) >= 2:
-          # Double-click: select everything in the layer.
+          # Double-click: select everything in the layer (what's hidden on this tab only).
           if not ui.window.ctrl: a.clearSelection()
-          if key == GeometryLayer:
-            if a.geo != nil:
-              for f in a.geo.faces:
-                if f.objectId == -1 and not a.geo.pieces[f.piece].hidden and
-                   found(TreeRow(layer: key, piece: f.piece)): a.selPieces.incl f.piece
-          else:
-            for o in a.objects:
-              if o.tag == key and a.pickable(o) and found(TreeRow(layer: key, obj: o, piece: -1)):
-                o.selected = true
+          a.groupPicked = 0
+          for m in allMembers:
+            if m.layer == key and m.found: a.pickThing(m.obj, m.piece, true)
         else:
           if open: a.expanded.excl key else: a.expanded.incl key
       return
@@ -2989,15 +3610,9 @@ proc drawMapTab(a: App, r: Rect) =
     if row.group != 0:
       # A group: folds its members of this layer; a click selects the group.
       let gi = a.groupAt(row.group)
-      let ms = groupMembers.getOrDefault((row.layer, row.group))
-      var allSel, allHidden = ms.len > 0
-      for m in ms:
-        if m.obj != nil:
-          allSel = allSel and m.obj.selected
-          allHidden = allHidden and m.obj.hidden
-        else:
-          allSel = allSel and m.piece in a.selPieces
-          allHidden = allHidden and a.geo.pieces[m.piece].hidden
+      let ms = rowMembers(row)
+      let allSel = ms.len > 0 and ms.allIt(memberSelected(it))
+      let (allHidden, _) = rowState(row, 0)
       let open = row.foldKey in a.expanded
       ui.rect(rr, if allSel: colAccentDim elif hov: colHover else: colPanel)
       if gi >= 0 and a.groups[gi].link in links:
@@ -3005,32 +3620,25 @@ proc drawMapTab(a: App, r: Rect) =
         ui.dashedBorder(rect(rr.x + 1, rr.y + 1, rr.w - 2, rr.h - 2), colAccent, 4, 3)
       ui.foldArrow(open, vec2(rr.x + 24 + indent, rr.y + rowH / 2))
       ui.icon("folder16", vec2(rr.x + 42 + indent, rr.y + rowH / 2), if allHidden: colTextDisabled else: colTextDim)
-      let eyeR = rect(rr.x + rr.w - 44, rr.y + 1, 20, 20)
-      let gid = "grp." & row.layer & "." & $row.group
-      if ui.iconButton("tree.eye." & gid, eyeR, (if allHidden: "eyeoff16" else: "eye16"),
-                       if allHidden: "Show" else: "Hide", focusable = false):
-        let before = a.visState
-        for m in ms:
-          if m.obj != nil:
-            m.obj.hidden = not allHidden
-            if m.obj.hidden: m.obj.selected = false
-          else:
-            a.geo.pieces[m.piece].hidden = not allHidden
-            if not allHidden: a.selPieces.excl m.piece
-        if row.layer == GeometryLayer: a.geo.bump()
-        a.pushVisibility(if allHidden: "Show Objects" else: "Hide Objects", before)
+      let eyeX = toggles(i, rr, "group")
+      let gid = "grp." & row.scope & row.layer & "." & $row.group
       let n = a.linkedCount(row.group)
       let name = a.groupName(row.group)
       let detail = $ms.len & (if n > 1: &" · linked ×{n}" else: "")
-      let nx = rr.x + 54 + indent
-      let room = eyeR.x - nx - 6
+      var nx = rr.x + 54 + indent
+      if row.home != 0:
+        # In a collection, beside other types: the type's color.
+        let col = (if row.layer == GeometryLayer: [uint8 160, 160, 160, 255] else: LevelObject(tag: row.layer).look.col)
+        ui.rect(rect(nx, rr.y + 6, 10, 10), rgbx(col[0], col[1], col[2], 255))
+        nx += 16
+      let room = eyeX - nx - 6
       let nameW = min(ui.textSize(name, FontSmall).x, room)
       ui.textIn(ui.ellipsize(name, room, FontSmall), rect(nx, rr.y, room, rowH),
                 if allHidden: colTextDisabled else: colText, FontSmall)
       let dw = max(0, room - nameW - 8)
       ui.textIn(ui.ellipsize(detail, dw, FontSmall), rect(nx + nameW + 8, rr.y, dw, rowH), colTextDim, FontSmall)
       let hit = rect(rr.x + 14 + indent, rr.y, 20, rowH)
-      let body = rect(hit.x + hit.w, rr.y, eyeR.x - hit.x - hit.w, rowH)
+      let body = rect(hit.x + hit.w, rr.y, eyeX - hit.x - hit.w, rowH)
       if ui.hover(hit) and ui.pressed() and ui.mouse.inside(list):
         ui.consumeClick()
         a.layersCursor = i
@@ -3040,18 +3648,21 @@ proc drawMapTab(a: App, r: Rect) =
         a.layersCursor = i
         a.treeAnchor = i
         let dbl = ui.countClick("tree." & gid) >= 2
-        # The groups around this row are the open ones, so it selects as one.
-        let opened = gi >= 0 and a.openTo(a.groups[gi].parent)
-        let on = opened or not (ui.window.ctrl and allSel)
-        if not ui.window.ctrl or a.selFaces.len > 0: a.clearSelection()
-        a.groupPicked = if on: row.group else: 0
-        if gi >= 0 and not a.groupLocked(a.groups[gi].parent):
-          let (objs, pieces) = a.members(row.group)
-          for o in objs:
-            if a.pickable(o) or not on: o.selected = on
-          for pc in pieces:
-            if on: a.selPieces.incl pc else: a.selPieces.excl pc
+        let group = row.group
+        proc pick(add: bool) =
+          # The groups around this row are the open ones, so it selects as one.
+          let opened = gi >= 0 and a.openTo(a.groups[gi].parent)
+          let on = opened or not (add and allSel)
+          if not add or a.selFaces.len > 0: a.clearSelection()
+          a.groupPicked = if on: group else: 0
+          if gi >= 0 and not a.groupLocked(a.groups[gi].parent):
+            let (objs, pieces) = a.members(group)
+            for o in objs: a.pickThing(o, -1, on)
+            for pc in pieces: a.pickThing(nil, pc, on)
+        if allSel and not ui.window.ctrl and not dbl: mapDrag.reselect = proc() = pick(false)
+        else: pick(ui.window.ctrl)
         if dbl: a.frameSelection()
+        pressRow(row)
       return
     if row.cls.len > 0:
       # A class the object spawns: it isn't in the level, so a click opens the class.
@@ -3077,23 +3688,11 @@ proc drawMapTab(a: App, r: Rect) =
         else: a.openSpawned(row.cls)
       return
     # A member: a geometry piece or an object.
-    let sel = if row.obj != nil: row.obj.selected
-              else: row.piece in a.selPieces or row.piece in facePieces
-    let hiddenM = if row.obj != nil: row.obj.hidden else: a.geo.pieces[row.piece].hidden
+    let sel = memberSelected(row)
+    let hiddenM = memberFlag(row, 0)
     ui.rect(rr, if sel: colAccentDim elif hov: colHover else: colPanel)
-    let eyeR = rect(rr.x + rr.w - 44, rr.y + 1, 20, 20)
+    let eyeX = toggles(i, rr, "")
     let id = if row.obj != nil: "obj." & $cast[int](row.obj) else: "pc." & $row.piece
-    if ui.iconButton("tree.eye." & id, eyeR, (if hiddenM: "eyeoff16" else: "eye16"),
-                     if hiddenM: "Show" else: "Hide", focusable = false):
-      let before = a.visState
-      if row.obj != nil:
-        row.obj.hidden = not row.obj.hidden
-        if row.obj.hidden: row.obj.selected = false
-      else:
-        a.geo.pieces[row.piece].hidden = not hiddenM
-        if not hiddenM: a.selPieces.excl row.piece
-        a.geo.bump()
-      a.pushVisibility(if hiddenM: "Show Objects" else: "Hide Objects", before)
     var name, detail: string
     if row.obj != nil:
       name = row.obj.label
@@ -3106,7 +3705,7 @@ proc drawMapTab(a: App, r: Rect) =
       let col = row.obj.look.col
       ui.rect(rect(rr.x + 28 + indent, rr.y + 6, 10, 10), rgbx(col[0], col[1], col[2], 255))
     let nx = rr.x + 44 + indent
-    let room = eyeR.x - nx - 6
+    let room = eyeX - nx - 6
     let nameW = min(ui.textSize(name, FontSmall).x, room)
     ui.textIn(ui.ellipsize(name, room, FontSmall), rect(nx, rr.y, room, rowH),
               if hiddenM: colTextDisabled else: colText, FontSmall)
@@ -3123,32 +3722,38 @@ proc drawMapTab(a: App, r: Rect) =
         a.layersCursor = i
         if open: a.expanded.excl row.fold else: a.expanded.incl row.fold
         return
-    let body = rect(rr.x, rr.y, eyeR.x - rr.x, rowH)
+    let body = rect(rr.x, rr.y, eyeX - rr.x, rowH)
     if ui.hover(body) and ui.pressed() and ui.mouse.inside(list):
       ui.consumeClick()
       a.layersCursor = i
       let dbl = ui.countClick("tree." & id) >= 2
-      let opened = a.openRowGroup(row)
-      a.groupPicked = 0
-      proc setSel(rw: TreeRow, on: bool) =
-        if rw.obj != nil:
-          if a.pickable(rw.obj) or not on: rw.obj.selected = on
-        elif not on: a.selPieces.excl rw.piece
-        elif not a.pieceLocked(rw.piece): a.selPieces.incl rw.piece
+      proc only() =
+        # This row alone.
+        discard a.openRowGroup(row)
+        a.clearSelection()
+        a.groupPicked = 0
+        a.pickThing(row.obj, row.piece, true)
+        a.treeAnchor = i
       if ui.window.shiftDown and a.treeAnchor >= 0 and a.treeAnchor < rows.len:
         # Shift+click: everything between the last clicked row and this one.
+        discard a.openRowGroup(row)
+        a.groupPicked = 0
         if not ui.window.ctrl: a.clearSelection()
         for k in min(a.treeAnchor, i) .. max(a.treeAnchor, i):
-          if rows[k].isMember: setSel(rows[k], true)
+          if rows[k].isMember: a.pickThing(rows[k].obj, rows[k].piece, true)
       elif ui.window.ctrl:
+        let opened = a.openRowGroup(row)
+        a.groupPicked = 0
         if a.selFaces.len > 0: a.clearSelection()
-        setSel(row, opened or not sel)
+        a.pickThing(row.obj, row.piece, opened or not sel)
         a.treeAnchor = i
-      else:
-        a.clearSelection()
-        setSel(row, true)
-        a.treeAnchor = i
+      elif sel and not dbl:
+        # Maybe the start of a drag of everything selected: this row alone only
+        # once it's let go without dragging.
+        mapDrag.reselect = only
+      else: only()
       if dbl: a.frameSelection()
+      pressRow(row)
   # Parents scrolled out stick to the top; the rest scroll out of sight (and
   # reach) under them.
   let stuck = stickyRows(rows, a.layersScroll, rowH, list.h)
@@ -3172,6 +3777,155 @@ proc drawMapTab(a: App, r: Rect) =
   if filtering and rows.len == 0:
     ui.textIn("Nothing named like that, nor with that #id", rect(list.x + 10, list.y + 6, list.w - 20, 20),
               colTextDim, FontSmall)
+  if a.collRename != 0 and not renameDrawn and not collRenameFresh:
+    a.collRename = 0   # scrolled or folded away: the name stays as it was
+  proc rowTop(i: int): float32 =
+    for (k, y) in stuck:
+      if k == i: return list.y + y
+    list.y + i.float32 * rowH - a.layersScroll
+  proc rowAtY(y: float32): int =
+    ## The row at y in the list (a stuck one where it covers the rest), or -1.
+    if y < list.y or y >= list.y + list.h: return -1
+    for (k, sy) in stuck:
+      if y >= list.y + sy and y < list.y + sy + rowH: return k
+    let i = int(floor((y - list.y + a.layersScroll) / rowH))
+    if i >= 0 and i < rows.len: i else: -1
+  # The eye or lock pressed: the rows the mouse goes over get the same.
+  if mapToggle.on:
+    if ui.down():
+      let (y0, y1) = (mapToggle.lastY, ui.mouse.y)
+      let steps = max(1, int(abs(y1 - y0) / (rowH / 2)))
+      for s in 0 .. steps:
+        let k = rowAtY(y0 + (y1 - y0) * s.float32 / steps.float32)
+        if k < 0 or rows[k].cls.len > 0: continue
+        let key = rows[k].rowKey
+        if key in mapToggle.done: continue
+        mapToggle.done.incl key
+        setRow(rows[k], mapToggle.col, mapToggle.value)
+      settleToggles()
+      mapToggle.lastY = y1
+    else:
+      mapToggle.on = false
+      let verb = if mapToggle.col == 0: (if mapToggle.value: "Hide" else: "Show")
+                 else: (if mapToggle.value: "Lock" else: "Unlock")
+      a.pushVisibility(verb & " Objects", mapToggle.before)
+  # Drag and drop: rows into collections, collections into or beside each other.
+  var dropLabel = ""
+  if mapDrag.pressed and not mapDrag.moving and ui.down() and (ui.mouse - mapDrag.at).length > 4:
+    var src = -1
+    for i, row in rows:
+      if row.rowKey == mapDrag.key:
+        src = i
+        break
+    mapDrag.objs.setLen 0
+    mapDrag.pieces.setLen 0
+    mapDrag.colls.setLen 0
+    if src >= 0:
+      let row = rows[src]
+      if row.coll != 0:
+        if row.coll in a.collsPicked:
+          for c in a.colls:
+            if c.id notin a.collsPicked: continue
+            var p = c.parent
+            var inPicked = false
+            var guard = 0
+            while p != 0 and guard < 1000:
+              if p in a.collsPicked: inPicked = true
+              p = a.collParent(p)
+              inc guard
+            if not inPicked: mapDrag.colls.add c.id   # one inside another goes with it
+        else: mapDrag.colls.add row.coll
+      elif row.isMember or row.group != 0:
+        if rowSelected(row): (mapDrag.objs, mapDrag.pieces) = a.mapSelMembers
+        elif row.group != 0:
+          let (objs, pieces) = a.members(row.group)
+          mapDrag.objs = objs
+          for pc in pieces:
+            if pc >= 0 and pc < info.len and info[pc].world: mapDrag.pieces.add pc
+        elif row.obj != nil: mapDrag.objs.add row.obj
+        else: mapDrag.pieces.add row.piece
+    if mapDrag.objs.len + mapDrag.pieces.len + mapDrag.colls.len > 0:
+      mapDrag.moving = true
+      mapDrag.reselect = nil
+    else: mapDrag.pressed = false
+  var drop: tuple[ok: bool, into, before, after: int32, row: int]
+  if mapDrag.moving and ui.mouse.inside(list):
+    let i = rowAtY(ui.mouse.y)
+    drop = (ok: true, into: 0'i32, before: 0'i32, after: 0'i32, row: i)
+    if i >= 0:
+      let row = rows[i]
+      if row.coll != 0:
+        let f = (ui.mouse.y - rowTop(i)) / rowH
+        let shut = row.foldKey notin a.expanded
+        if mapDrag.colls.len > 0 and f < 0.25: (drop.before, drop.into) = (row.coll, a.collParent(row.coll))
+        elif mapDrag.colls.len > 0 and f > 0.75 and shut: (drop.after, drop.into) = (row.coll, a.collParent(row.coll))
+        else: drop.into = row.coll
+      else: drop.into = row.home
+    for c in mapDrag.colls:
+      if drop.into != 0 and a.collInside(drop.into, c): drop.ok = false
+    let n = mapDrag.objs.len + mapDrag.pieces.len + mapDrag.colls.len
+    let what = if n == 1: "1 item" else: &"{n} items"
+    dropLabel =
+      if not drop.ok: "A collection can't go inside itself"
+      elif drop.before != 0: &"{what}: before {a.collName(drop.before)}"
+      elif drop.after != 0: &"{what}: after {a.collName(drop.after)}"
+      elif drop.into != 0: &"{what}: into {a.collName(drop.into)}"
+      elif mapDrag.objs.len + mapDrag.pieces.len > 0: &"{what}: out of collections"
+      else: &"{what}: to the top"
+    # Where it goes: the collection's row framed, or a line between two.
+    if drop.ok:
+      if drop.before != 0 or drop.after != 0:
+        let y = clamp(rowTop(i) + (if drop.after != 0: rowH - 1 else: -1), list.y, list.y + list.h - 2)
+        ui.rect(rect(list.x + 4, y, list.w - 8, 2), colAccent)
+      elif drop.into != 0:
+        for k in first ..< min(rows.len, first + int(list.h / rowH) + 2):
+          if rows[k].coll == drop.into: ui.border(rect(list.x + 1, rowTop(k), list.w - 2, rowH), colAccent, 2)
+        for (k, _) in stuck:
+          if rows[k].coll == drop.into: ui.border(rect(list.x + 1, rowTop(k), list.w - 2, rowH), colAccent, 2)
+  if mapDrag.pressed and not ui.down():
+    if mapDrag.moving and drop.ok and ui.mouse.inside(list):
+      let before = a.visState
+      var after = drop.after
+      for c in mapDrag.colls:
+        if c == drop.before or c == drop.after: continue
+        if drop.before != 0: discard a.moveCollection(c, drop.into, before = drop.before)
+        elif after != 0:
+          discard a.moveCollection(c, drop.into, after = after)
+          after = c
+        else: discard a.moveCollection(c, drop.into)
+      a.putInCollection(mapDrag.objs, mapDrag.pieces, drop.into)
+      if drop.into != 0: openHome(drop.into)
+      a.pushVisibility(if mapDrag.colls.len > 0 and mapDrag.objs.len + mapDrag.pieces.len == 0: "Move Collections"
+                       elif drop.into == 0: "Remove from Collection"
+                       else: "Move to Collection", before)
+    elif not mapDrag.moving and mapDrag.reselect != nil:
+      mapDrag.reselect()
+    mapDrag.pressed = false
+    mapDrag.moving = false
+    mapDrag.reselect = nil
+  if mapDrag.moving or mapToggle.on:
+    # Held past the list's top or bottom: it scrolls.
+    if ui.mouse.y < list.y + 4: a.layersScroll -= rowH / 2
+    elif ui.mouse.y > list.y + list.h - 4: a.layersScroll += rowH / 2
+    a.animUntil = max(a.animUntil, epochTime() + 0.1)
+  # Right click: collections' menu (a row not selected is selected first, as a click does).
+  if ui.hover(list) and ui.pressed(MouseRight) and not mapDrag.moving and not mapToggle.on:
+    let i = rowAtY(ui.mouse.y)
+    var coll, home = 0'i32
+    if i >= 0:
+      let row = rows[i]
+      a.layersCursor = i
+      if row.coll != 0: coll = row.coll
+      else:
+        home = row.home
+        if row.isMember and not rowSelected(row):
+          discard a.openRowGroup(row)
+          a.clearSelection()
+          a.groupPicked = 0
+          a.pickThing(row.obj, row.piece, true)
+          a.treeAnchor = i
+    a.ctx = CtxMenu(pos: ui.mouse, view: -1, face: -1, mapMenu: true, mapColl: coll, mapHome: home)
+    a.menuSys.openContext(ui.mouse)
   var rowRects = newSeq[Rect](rows.len)
   for i in 0 ..< rows.len:
     rowRects[i] = rect(list.x, list.y + i.float32 * rowH - a.layersScroll, list.w, rowH)
@@ -3198,19 +3952,19 @@ proc drawMapTab(a: App, r: Rect) =
         while k > 0 and rows[k].depth >= row.depth: dec k
         a.layersCursor = k
     if ui.navKey("map.layers", KeyRight) and fk.len > 0: a.expanded.incl fk
+    if ui.navKey("map.layers", KeyF2) and row.coll != 0: a.startCollRename(row.coll)
     if ui.navActivate("map.layers"):
       if row.cls.len > 0: a.openSpawned(row.cls)
       elif fk.len > 0 and row.obj == nil:
         if open: a.expanded.excl fk else: a.expanded.incl fk
       elif row.obj != nil:
         discard a.openRowGroup(row)
-        if a.pickable(row.obj):
-          a.clearSelection()
-          row.obj.selected = true
+        a.clearSelection()
+        a.pickThing(row.obj, -1, true)
       else:
         discard a.openRowGroup(row)
         a.clearSelection()
-        a.selPieces.incl row.piece
+        a.pickThing(nil, row.piece, true)
       a.treeAnchor = c
   for (i, y) in stuck:
     if rows[i].foldKey notin a.expanded:
@@ -3219,6 +3973,16 @@ proc drawMapTab(a: App, r: Rect) =
       break
   ui.popClip()
   ui.scrollbar("map.layers", list, a.layersScroll, rows.len.float32 * rowH)
+  if dropLabel.len > 0:
+    # What a drop there does, by the mouse.
+    let sz = vec2(ui.textSize(dropLabel, FontSmall).x + 14, 22)
+    var p = vec2(ui.mouse.x + 14, ui.mouse.y + 12)
+    p.x = clamp(p.x, 4, max(4'f32, ui.size.x - sz.x - 4))
+    ui.sk.pushLayer(PopupsLayer)
+    ui.rect(rect(p, sz), colPopup)
+    ui.border(rect(p, sz), if drop.ok: colBorder else: colError)
+    ui.textIn(dropLabel, rect(p.x + 7, p.y, sz.x - 14, sz.y), if drop.ok: colText else: colError, FontSmall)
+    ui.sk.popLayer()
   a.mapSeen = a.currentSel   # What was clicked here isn't a jump next frame.
 
 proc drawLevelInfo(a: App, r: Rect) =
@@ -3302,8 +4066,9 @@ proc commitFieldAll(a: App, objs: seq[LevelObject], f: ObjectField, value: strin
 
 proc isVecField(fld: ObjectField): bool =
   ## An XYZ value (a sound's Box Min and Max, a door's Center, a trigger
-  ## volume's Size): edited as three number fields. Colors stay text.
-  if fld.attr.len > 0 or fld.path.endsWith("Color"): return false
+  ## volume's Size, a patrol point's Point): edited as three number fields.
+  ## Colors stay text.
+  if fld.path.endsWith("Color") or fld.attr.endsWith("Color"): return false
   let parts = strutils.splitWhitespace(fld.value)
   if parts.len != 3: return false
   for p in parts:
@@ -3461,7 +4226,9 @@ proc commitColor(a: App, objs: seq[LevelObject], fld: ObjectField, text: string,
   else: a.commitFieldAll(objs, fld, fmtRgb(c))
 
 proc commitVecAll(a: App, objs: seq[LevelObject], f: ObjectField, axis: int, value: float32) =
-  ## Sets one component of an XYZ field on every object, keeping the others' own.
+  ## Sets one component of an XYZ field on every object, keeping the others' own
+  ## (ratio locked: each object's others scale with its own).
+  let locked = a.ratioLocked(fieldLockKey(objs[0].tag, f))
   var changed: seq[LevelObject]
   var before: seq[string]
   for o in objs:
@@ -3471,7 +4238,8 @@ proc commitVecAll(a: App, objs: seq[LevelObject], f: ObjectField, axis: int, val
       if v[axis] != value:
         changed.add o
         before.add o.snapshot
-        v[axis] = value
+        if locked: v = keepRatio(v, axis, value, -100000, 100000)
+        else: v[axis] = value
         o.setField(ofl, fmtVec3(v))
         o.syncFromNode()
       break
@@ -3479,16 +4247,17 @@ proc commitVecAll(a: App, objs: seq[LevelObject], f: ObjectField, axis: int, val
     a.push editCmd("Edit " & f.path.split('/')[^1], changed, before)
 
 proc vecFields(a: App, id: string, x, y, w: float32, v: var Vec3,
-               mixed = [false, false, false]): int =
+               mixed = [false, false, false], lockKey = ""): int =
   ## Three number fields (X Y Z) side by side in w, stepping by the grid. Returns the
-  ## component changed, or -1.
+  ## component changed, or -1; with lockKey's ratio locked, v's others follow it.
   result = -1
   let cw = (w - 4) / 3
   for i in 0 .. 2:
     var f = v[i].float
     let rr = rect(x + i.float32 * (cw + 2), y, cw, 26)
     if a.ui.numberField(&"{id}.{i}", rr, f, a.grid.float, -100000, 100000, 2, axis = i, mixed = mixed[i]):
-      v[i] = f.float32
+      if lockKey.len > 0 and a.ratioLocked(lockKey): v = keepRatio(v, i, f.float32, -100000, 100000)
+      else: v[i] = f.float32
       result = i
 
 proc typedField(a: App, id: string, r: Rect, objs: seq[LevelObject], fld: ObjectField,
@@ -3511,14 +4280,17 @@ proc typedField(a: App, id: string, r: Rect, objs: seq[LevelObject], fld: Object
     var s = uniq[0]
     if ui.numberField(id, r, v, ft.step, ft.lo, ft.hi, decimals, mixed = mixed,
                       free = if ft.free: s.addr else: nil):
-      a.commitFieldAll(objs, fld, if ft.free: s else: fmtNumber(v, decimals))
+      let value = if ft.free: s else: fmtNumber(v, decimals)
+      if not a.commitTriple(objs, fld, value, decimals): a.commitFieldAll(objs, fld, value)
   of fkToggle:
     let word = uniq[0].strip in ["true", "false"]   # A particle class's.
     var on = uniq[0].strip notin ["", "0", "false"]
     if ui.checkbox(id, vec2(r.x, r.y + 2), "", on, mixed):
       a.commitFieldAll(objs, fld, if word: $on elif on: "1" else: "0")
   of fkPair:
-    # Each component set on its own, keeping the other one each object has.
+    # Each component set on its own, keeping the other one each object has
+    # (ratio locked: scaling each object's other one with its own).
+    let locked = a.ratioLocked(fieldLockKey(objs[0].tag, fld))
     let cw = (r.w - 2) / 2
     for i in 0 .. 1:
       var vals: seq[float]
@@ -3536,7 +4308,13 @@ proc typedField(a: App, id: string, r: Rect, objs: seq[LevelObject], fld: Object
             if ofl.path != fld.path or ofl.attr != fld.attr: continue
             var p = strutils.splitWhitespace(ofl.value)
             while p.len < 2: p.add "0"
-            p[i] = fmtNumber(v, -1)
+            var nums: seq[float]
+            for q in p[0 .. 1]: nums.add parse(q)
+            if locked:
+              let k = keepRatio(nums, i, v, ft.lo, ft.hi)
+              p[0] = fmtNumber(k[0], -1)
+              p[1] = fmtNumber(k[1], -1)
+            else: p[i] = fmtNumber(v, -1)
             let s = p.join(" ")
             if s != ofl.value:
               changed.add o
@@ -3881,7 +4659,8 @@ proc multiPoseRow(a: App, sel: seq[LevelObject], k: PoseKind, x: float32, y: var
     of pkScale: "Size along each furniture's own X, Y and Z (1: as made). Oni has no furniture " &
                 "scale: Catwalk scales the geometry they own, and the level is built with it. " &
                 "An axis that differs between them is blank."
-  let vr = a.propName(title, x, y, w, tip)
+  let vr = a.lockName("mprop." & title, PoseLockKeys[k.ord], title, x, y, w, tip)
+  let locked = a.ratioLocked(PoseLockKeys[k.ord])
   let cw = (vr.w - 4) / 3
   let v0 = sel[0].poseOf(k)
   for i in 0 .. 2:
@@ -3892,8 +4671,12 @@ proc multiPoseRow(a: App, sel: seq[LevelObject], k: PoseKind, x: float32, y: var
       of pkPosition: a.grid.float
       of pkRotation: 15.0
       of pkScale: 0.1
+    if k == pkScale: f = parseFloat($v0[i])   # 0.001, not 0.0010000000474.
     if ui.numberField(&"mprop.{title}.{i}", rr, f, step, -100000, 100000,
-                      (if k == pkRotation: 1 else: 2), axis = i, mixed = mixed):
+                      (case k
+                       of pkRotation: 1
+                       of pkScale: -1   # As many places as it has: 0.001 is a model made in mm.
+                       else: 2), axis = i, mixed = mixed):
       var val = f.float32
       if k == pkScale: val = clamp(val, MinScale, MaxScale)   # As setScale stores it.
       var changed: seq[LevelObject]
@@ -3905,7 +4688,9 @@ proc multiPoseRow(a: App, sel: seq[LevelObject], k: PoseKind, x: float32, y: var
         let geoBefore = if changed.anyIt(a.hasGeometry(it)): a.geo.clone else: nil
         for o in changed:
           var v = o.poseOf(k)
-          v[i] = val
+          if not locked: v[i] = val
+          elif k == pkScale: v = keepRatio(v, i, val, MinScale, MaxScale)
+          else: v = keepRatio(v, i, val, -100000, 100000)
           case k
           of pkPosition: a.setPose(o, v, o.rot)
           of pkRotation: a.setPose(o, o.pos, v)
@@ -4017,8 +4802,8 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
         for i in 0 .. 2:
           if u[i] != v[i]: mix[i] = true
       let kw = w * 0.42
-      ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
-      if mixed: ui.tip(rect(x, y, kw, 26), uniq.join(";"))
+      a.lockLabel(id, fieldLockKey(sel[0].tag, fld), name, rect(x, y, kw, 26),
+                  if mixed: uniq.join(";") else: "")
       let k = a.vecFields(id, x + kw, y, w - kw, v, mix)
       if k >= 0: a.commitVecAll(sel, fld, k, v[k])
       y += 30
@@ -4034,8 +4819,11 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
       continue
     let kw = w * 0.42
     if a.typedField(id, rect(x + kw, y, w - kw, 26), sel, fld, uniq):
-      ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
-      if mixed: ui.tip(rect(x, y, kw, 26), uniq.join(";"))
+      let lk = rowLockKey(sel, fld)
+      if lk.len > 0: a.lockLabel(id, lk, name, rect(x, y, kw, 26), if mixed: uniq.join(";") else: "")
+      else:
+        ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
+        if mixed: ui.tip(rect(x, y, kw, 26), uniq.join(";"))
       y += 30
       continue
     let row = rect(x, y, w, 26)
@@ -4083,16 +4871,19 @@ proc placeAtView(a: App): Vec3 =
   if hit.kind != hkNone: return a.snapV(hit.point)
   a.snapV(cam.pos + cam.forward * 200)
 
-proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = false, credit = "") =
-  ## Model files (File > Import > Models as furniture, MCP import_model) become
-  ## furniture placed where the active view looks (or at at), side by side
-  ## along X when there are several, and selected. credit: theirs, for
-  ## Third-party licenses.txt (credits.nim); "" = none.
+proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = false, credit = "",
+                   asGeometry = false) =
+  ## Model files (File > Import > Models, MCP import_model) become furniture
+  ## (or, asGeometry, pieces of the level's own geometry) placed where the
+  ## active view looks (or at at), side by side along X when there are
+  ## several, and selected. credit: theirs, for Third-party licenses.txt
+  ## (credits.nim); "" = none.
   if a.busy or a.proj == nil:
     a.say("Busy: import the models once the current job ends", true)
     return
   if a.geo == nil:
-    a.say("This project has no editable geometry, so it can't take furniture", true)
+    a.say("This project has no editable geometry, so it can't take " &
+          (if asGeometry: "models" else: "furniture"), true)
     return
   let models = files.filterIt(it.isModelFile)
   if models.len < files.len:
@@ -4106,6 +4897,7 @@ proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = fal
   for f in models: names.add a.creditedClass(className(f), credit)
   a.startJob(importModelsJob(a.cfg, a.proj, models, names = names, onDone = proc(rs: seq[ImportedModel]) =
     var objs: seq[LevelObject]
+    var pieces: seq[int32]
     var x = 0'f32
     var notes: seq[string]
     var warn = false
@@ -4117,9 +4909,14 @@ proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = fal
         try: app.proj.save()
         except CatchableError: discard
       if i > 0: x += rs[i - 1].size.x / 2 + 5 + r.size.x / 2
-      let o = app.addImportedModel(r, start + vec3(x, 0, 0))
-      if o == nil: return
-      objs.add o
+      if asGeometry:
+        let pc = app.addImportedGeometry(r, start + vec3(x, 0, 0))
+        if pc < 0: return
+        pieces.add pc
+      else:
+        let o = app.addImportedModel(r, start + vec3(x, 0, 0))
+        if o == nil: return
+        objs.add o
       # Kept in the entity browser, to place again here or in other levels.
       try: discard saveImported(r, app.proj.imagesDir)
       except CatchableError as e: r.warnings.add "not in the Entity Browser (" & e.msg & ")"
@@ -4136,11 +4933,46 @@ proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = fal
     app.browserOpen.incl ImportedGroup
     app.clearSelection()
     for o in objs: o.selected = true
-    app.say("Imported as furniture: " & notes.join("; "), warning = warn)))
+    for pc in pieces: app.selPieces.incl pc
+    app.say((if asGeometry: "Imported as level geometry: " else: "Imported as furniture: ") &
+            notes.join("; "), warning = warn)))
 
 proc drawCornerAnims(a: App, corners: seq[(int, int)], baked: array[4, uint8], x: float32,
                      y: var float32, w: float32)
 proc editCornerAnims(a: App, corners: seq[(int, int)], label: string, change: proc(m: var CornerAnim))
+
+proc importTbMap*(a: App, file: string, scale: float32, textureDir = "") =
+  ## A TrenchBroom map (File > Import > TrenchBroom map, MCP import_map)
+  ## becomes brushes and groups where the map has them (tbmap.nim), selected,
+  ## and the views go to them.
+  if a.busy or a.proj == nil:
+    a.say("Busy: import the map once the current job ends", true)
+    return
+  if a.geo == nil:
+    a.say("This project has no editable geometry, so it can't take a map", true)
+    return
+  let app = a
+  a.startJob(importTbMapJob(a.proj, file, scale, textureDir, onDone = proc(r: TbImport) =
+    let pieces = app.addTbMap(r)
+    if pieces.len == 0: return
+    app.refreshCollections()
+    if "custom" notin app.proj.textureCollections:
+      app.proj.textureCollections.add "custom"
+      app.proj.save()
+    app.clearSelection()
+    for pc in pieces:
+      if not app.geo.pieces[pc].hidden: app.selPieces.incl pc
+    app.expandGroupSelection()
+    app.frameSelection()
+    var note = &"Imported {file.extractFilename}: {r.brushes} brushes, {r.faces} faces, " &
+               &"{r.groups.len} groups, {r.textures.len} textures"
+    if r.hidden > 0: note.add &"; {r.hidden} brushes on hidden layers are hidden (and left out of the build)"
+    if r.omitted > 0: note.add &"; {r.omitted} brushes on layers omitted from export left out"
+    if r.empty > 0: note.add &"; {r.empty} brushes that enclose nothing left out"
+    if r.missing.len > 0:
+      note.add "; no picture found for " & r.missing.join(", ") & " (checkered stand-ins under their names)"
+    for w in r.warnings: note.add "; " & w
+    app.say(note, warning = r.missing.len > 0 or r.warnings.len > 0 or r.empty > 0)))
 
 proc setCornerColors(a: App, corners: seq[(int, int)], label: string, ch: int, c: RGB) =
   ## Sets the corners' baked color (channel ch, or all of them for -1). Repeats
@@ -4440,15 +5272,19 @@ proc drawLightObjAnims(a: App, objs: seq[LevelObject], x: float32, y: var float3
 proc openClass(a: App, name: string): LevelObject =
   ## Character class name as the project has it, loaded the first time; nil
   ## when level 0 has no such class or its classes aren't extracted yet.
+  ## A particle class only the project has (an imported decal's) opens too;
+  ## its classOrig is "": there are no game values to go back to.
   if name in a.classes: return a.classes[name]
   let particle = name.startsWith(ParticlePrefix)
   let plain = if particle: name[ParticlePrefix.len .. ^1] else: name
+  let ownOnly = particle and a.proj != nil and plain.len > 0 and
+                not fileExists(originalParticlePath(plain)) and fileExists(a.proj.particlePath(plain))
   if a.proj == nil or name.len == 0 or
-     (if particle: not hasParticleCache() or not fileExists(originalParticlePath(plain))
+     (if particle: not ownOnly and (not hasParticleCache() or not fileExists(originalParticlePath(plain)))
       else: not hasClassCache() or not fileExists(originalClassPath(plain))): return nil
   try:
     let o = if particle: loadParticle(a.proj, plain) else: loadClass(a.proj, plain)
-    a.classOrig[name] = if particle: originalParticle(plain) else: originalClass(plain)
+    a.classOrig[name] = if ownOnly: "" elif particle: originalParticle(plain) else: originalClass(plain)
     a.files.add o.file
     result = o
   except CatchableError as e:
@@ -4478,6 +5314,147 @@ proc nothingSelected(a: App): bool =
   a.selection.len == 0 and a.selPieces.len == 0 and a.selFaces.len == 0 and a.selHandles.len == 0
 
 proc showClassOf(a: App, o: LevelObject)
+
+var filterHeights: Table[string, int]   ## Texture name -> pixels high, for textures texSizes doesn't list.
+
+proc filterHeight(a: App, name: string): int =
+  ## The texture's height in pixels: its filter's sizes show in them. A decal's
+  ## or particle's texture is found where the views read it; DefaultFilterHeight
+  ## when it's nowhere.
+  if name in a.texSizes: return max(1, a.texSizes[name][1])
+  if name in filterHeights: return filterHeights[name]
+  result = DefaultFilterHeight
+  var dirs = @[particleDir() / "textures"]
+  if a.proj != nil: dirs.add levelTextureDir(a.proj.oniDir)
+  block found:
+    for d in dirs:
+      for f in [d / "TXMP" & name & ".tga", d / "TXMP" & name & "_000.tga"]:
+        if not fileExists(f): continue
+        try:
+          var head = newString(18)
+          let fh = open(f)
+          let n = fh.readBuffer(head[0].addr, 18)
+          fh.close()
+          if n == 18:
+            result = max(1, tgaSize(head)[1])
+            break found
+        except CatchableError: discard
+  filterHeights[name] = result
+
+proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
+  ## The texture's filter (texfilter.nim): scan lines and a sweep line drawn over
+  ## it wherever it's used, in the views and the game (Arklite). Sizes show in the
+  ## texture's pixels. Saved with the level's settings (project.json), so an edit
+  ## is undone like theirs.
+  if a.proj == nil or name.len == 0: return
+  let ui = a.ui
+  let p = a.proj
+  let h = a.filterHeight(name)
+  let hf = h.float
+  var yy = y
+  a.propGroup("Filter · " & name, x, yy, w)
+  var cur = TexFilter(lines: defaultLines(h), sweep: defaultSweep(h))
+  if name in p.texFilters: cur = p.texFilters[name]
+  else: (cur.lines.on, cur.sweep.on) = (false, false)
+  proc edit(label, merge: string, change: proc(f: var TexFilter)) =
+    let before = p.projSettings
+    var f = cur
+    change(f)
+    p.texFilters[name] = f
+    cur = f
+    a.editProject(label, before, merge)
+  for sweep in [false, true]:
+    let isSweep = sweep
+    let e = if isSweep: cur.sweep else: cur.lines
+    let what = if isSweep: "Sweep line" else: "Scan lines"
+    let k = "tf." & name & (if isSweep: ".sweep" else: ".lines")
+    proc setE(f: var TexFilter, change: proc(e: var FilterEffect)) =
+      if isSweep: change(f.sweep) else: change(f.lines)
+    let vr = a.propName(what, x, yy, w, (if isSweep:
+      "One line that crosses the texture, then waits before the next pass. "
+    else:
+      "Evenly spaced lines that drift along the texture. ") &
+      "On the texture (" & name & "): every face, decal and model that uses it shows it, here and " &
+      "in the game (Arklite draws it).")
+    var on = e.on
+    if ui.checkbox(k & ".on", vec2(vr.x, yy + 2), "", on):
+      let v = on
+      edit((if v: "Turn on " else: "Turn off ") & what.toLowerAscii, "", proc(f: var TexFilter) =
+        setE(f, proc(e: var FilterEffect) = e.on = v))
+    yy += 30
+    if not e.on: continue
+    let dr = a.propName("Direction", x, yy, w, "Down: from the picture's top to its bottom. Up: the other way.")
+    let picked = a.dropdown(k & ".dir", dr, (if e.down: "Down" else: "Up"), @["Down", "Up"])
+    if picked >= 0:
+      let d = picked == 0
+      edit(what & " direction", "", proc(f: var TexFilter) =
+        setE(f, proc(e: var FilterEffect) = e.down = d))
+    yy += 30
+    proc num(label, key, tip: string, value, scale, step, lo, hi: float, decimals: int,
+             setv: proc(e: var FilterEffect, v: float)) =
+      let r = a.propName(label, x, yy, w, tip)
+      var v = value * scale
+      if ui.numberField(key, r, v, step, lo, hi, decimals, live = true):
+        let nv = v / scale
+        # One undo step while the field is being typed in (numberField focuses id#field).
+        edit(what & " " & label.split(" (")[0].toLowerAscii, key & "#field", proc(f: var TexFilter) =
+          setE(f, proc(e: var FilterEffect) = setv(e, nv)))
+      yy += 30
+    if not isSweep:
+      num("Spacing (px)", k & ".spacing", "From one line to the next, in the texture's pixels (" & $h & " high)",
+          e.spacing, hf, 1, 1, 4096, 2, proc(e: var FilterEffect, v: float) = e.spacing = v)
+    num("Thickness (px)", k & ".thick", "The line's solid middle, in the texture's pixels; 0 = only its soft edge",
+        e.thickness, hf, 1, 0, 4096, 2, proc(e: var FilterEffect, v: float) = e.thickness = v)
+    num("Feather (px)", k & ".feather", "The soft edge on each side of the line, in the texture's pixels; 0 = a hard edge",
+        e.feather, hf, 1, 0, 4096, 2, proc(e: var FilterEffect, v: float) = e.feather = v)
+    num("Speed (px/s)", k & ".speed", (if isSweep: "How fast the line crosses, in the texture's pixels a second"
+        else: "How fast the lines drift, in the texture's pixels a second; 0 = they stand still"),
+        e.speed, hf, 1, (if isSweep: 0.1 else: 0), 100000, 2, proc(e: var FilterEffect, v: float) = e.speed = v)
+    if isSweep:
+      num("Interval (s)", k & ".interval", "Seconds from the line leaving the texture to the next pass",
+          e.interval, 1, 0.5, 0, 3600, 2, proc(e: var FilterEffect, v: float) = e.interval = v)
+    # Color: typed channels, or the picker (live; one undo step when it closes).
+    block:
+      let cid = k & ".color"
+      if ui.focusId != cid and not pickerOpen(cid): a.fieldText[cid] = fmtRgb(e.color)
+      var before: ProjSettings
+      var started = false
+      let target = ColorTarget(
+        live: proc(c: RGB) =
+          if not started:
+            before = p.projSettings
+            started = true
+          var f = p.texFilters.getOrDefault(name, cur)
+          if isSweep: f.sweep.color = c else: f.lines.color = c
+          p.texFilters[name] = f
+          p.save(),
+        done: proc(changed: bool) =
+          if not started or p != a.proj: return
+          if changed: a.editProject(what & " color", before)
+          else:
+            p.texFilters = before.texFilters
+            p.save())
+      let cr = a.propName("Color", x, yy, w, "The line's color, mixed in by the layer mode")
+      let ev = ui.colorField(cid, cr, a.fieldText[cid], target)
+      if eeCommitted in ev:
+        let (ok, c) = parseColor(a.fieldText[cid])
+        if ok:
+          edit(what & " color", "", proc(f: var TexFilter) =
+            setE(f, proc(e: var FilterEffect) = e.color = c))
+      yy += 30
+    num("Opacity", k & ".opacity", "How much of the layer mode's result shows where the line is: 0 = none, 1 = all",
+        e.opacity, 1, 0.05, 0, 1, 2, proc(e: var FilterEffect, v: float) = e.opacity = v)
+    var modes: seq[string]
+    for m in FilterBlend: modes.add FilterBlendNames[m]
+    let mr = a.propName("Layer mode", x, yy, w, "How the line's color mixes with the texture: Normal paints it " &
+      "over, Add brightens, Multiply darkens, Screen lightens, Overlay adds contrast, Difference inverts")
+    let mp = a.dropdown(k & ".blend", mr, FilterBlendNames[e.blend], modes)
+    if mp >= 0:
+      let m = FilterBlend(mp)
+      edit(what & " layer mode", "", proc(f: var TexFilter) =
+        setE(f, proc(e: var FilterEffect) = e.blend = m))
+    yy += 30
+  y = yy
 
 proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
   ## Properties for objects (the selection, or what the lock keeps): the type
@@ -4539,6 +5516,24 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
         a.showClassOf(o)
       ui.tip(br, "Edit " & cls & " for this level: every Particle object of that class changes")
       y += 30
+      # A decal's Unlit: its class's DecalFullBrightness (Appearance), the
+      # game's only switch for it, so every decal of the class follows.
+      let co = if o.isDecal: a.openClass(ParticlePrefix & cls.toLowerAscii) else: nil
+      let full = if co != nil: co.node.xpath("Appearance/DecalFullBrightness") else: nil
+      if full != nil:
+        var on = full.innerText.strip == "true"
+        let vr = a.propName("Unlit", x, y, w, "Drawn at full brightness, without the wall's light. " &
+          "It's set on the class (" & cls & "): every decal of that class changes, here and in the game.")
+        if ui.checkbox("entity.decalUnlit." & $o.id, vec2(vr.x, y + 2), "", on):
+          let before = @[co.snapshot]
+          full.setText(if on: "true" else: "false")
+          co.file.dirty = true
+          a.push editCmd((if on: "Make decal unlit" else: "Make decal lit"), @[co], before)
+        y += 30
+      # Its texture's filter (on the texture: every decal and face with it shows it).
+      if o.isDecal and sel.len == 1:
+        let tex = decalInfo(cls).texture
+        if tex.len > 0: a.filterRows(tex, x, y, w)
     if a.hasGeometry(o): a.propText("Geometry", "Owns level geometry (moves with it)", x, y, w)
     if o.tag in LightTags:
       var on = o.lightOn
@@ -4554,14 +5549,19 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
         o.file.dirty = true
         a.push editCmd((if on: "Enable " else: "Disable ") & typeName(o.tag), @[o], before)
       y += 30
-    proc vecRow(title: string, v: var Vec3, step: float, isRot: bool, tip = ""): bool =
-      let vr = a.propName(title, x, y, w, tip)
+    proc vecRow(title: string, v: var Vec3, step: float, isRot: bool, tip = "", decimals = 2,
+                lo = -100000'f32, hi = 100000'f32): bool =
+      ## decimals -1: as many places as the value has (Scale: 0.001). Ratio
+      ## locked (the lock by the name): the other two follow a changed one.
+      let vr = a.lockName(&"prop.{title}.{o.id}", title, title, x, y, w, tip)
       let cw = (vr.w - 4) / 3
       for i in 0 .. 2:
-        var f = v[i].float
+        var f = if decimals < 0: parseFloat($v[i]) else: v[i].float   # 0.001, not 0.0010000000474.
         let rr = rect(vr.x + i.float32 * (cw + 2), y, cw, 26)
-        if ui.numberField(&"prop.{title}.{i}.{o.id}", rr, f, step, -100000, 100000, (if isRot: 1 else: 2), axis = i):
-          v[i] = f.float32
+        if ui.numberField(&"prop.{title}.{i}.{o.id}", rr, f, step, -100000, 100000,
+                          (if isRot: 1 else: decimals), axis = i):
+          if a.ratioLocked(title): v = keepRatio(v, i, f.float32, lo, hi)
+          else: v[i] = f.float32
           result = true
       y += 30
     var p = o.pos
@@ -4581,7 +5581,7 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
       var sc = o.scale
       if vecRow("Scale", sc, 0.1, false, "Size along the furniture's own X, Y and Z (1: as made). " &
                 "Oni has no furniture scale: Catwalk scales the geometry it owns, and the level is " &
-                "built with it. Scale tool (T): drag the gizmo."):
+                "built with it. Scale tool (T): drag the gizmo.", decimals = -1, lo = MinScale, hi = MaxScale):
         let objBefore = @[o.snapshot]
         let geoBefore = if a.hasGeometry(o): a.geo.clone else: nil
         a.setScale(o, sc)
@@ -4607,8 +5607,10 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
       if fld.isVecField:
         var v = parseVec3(fld.value)
         let kw = w * 0.42
-        ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
-        if a.vecFields(&"prop.{key}.{o.id}", x + kw, y, w - kw, v) >= 0: a.commitField(o, fld, fmtVec3(v))
+        let lk = fieldLockKey(o.tag, fld)
+        a.lockLabel(&"prop.{key}.{o.id}", lk, name, rect(x, y, kw, 26))
+        if a.vecFields(&"prop.{key}.{o.id}", x + kw, y, w - kw, v, lockKey = lk) >= 0:
+          a.commitField(o, fld, fmtVec3(v))
         y += 30
         continue
       if fld.isColorField:
@@ -4625,7 +5627,9 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
         dec shown   # The Enabled box above.
         continue
       if a.typedField(&"prop.{key}.{o.id}", rect(x + kw, y, w - kw, 26), @[o], fld, @[fld.value]):
-        ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
+        let lk = rowLockKey(@[o], fld)
+        if lk.len > 0: a.lockLabel(&"prop.{key}.{o.id}", lk, name, rect(x, y, kw, 26))
+        else: ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
         y += 30
         continue
       if key notin a.fieldText or ui.focusId != "prop." & key: a.fieldText[key] = fld.value
@@ -4695,6 +5699,13 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
   ui.popClip()
   ui.scrollbar("props", props, a.propsScroll, propsContent)
 
+proc presetLayer(p: Preset): string =
+  ## The layer a preset's object goes in: decals have their own heading.
+  if p.tag == "PART":
+    for (path, v) in p.fields:
+      if path == "OSD/Class" and decalInfo(v).decal: return DecalLayer
+  p.tag
+
 proc drawEntityBrowser(a: App, br: Rect) =
   ## Presets in collapsible groups: drag one into a view, or click to place it.
   let ui = a.ui
@@ -4727,7 +5738,7 @@ proc drawEntityBrowser(a: App, br: Rect) =
     if p.group notin members: groups.add p.group
     members.mgetOrPut(p.group, @[]).add i
   # Groups under their category's heading (the category of the group's first entry).
-  proc groupCategory(g: string): int = categoryIndex(a.presets[members[g][0]].tag)
+  proc groupCategory(g: string): int = categoryIndex(presetLayer(a.presets[members[g][0]]))
   groups.sort(proc(x, y: string): int = cmp(groupCategory(x), groupCategory(y)))   # stable
   const CatH = 24'f32
   const HeadH = 24'f32
@@ -4746,7 +5757,7 @@ proc drawEntityBrowser(a: App, br: Rect) =
     contentH += HeadH + 2
     if g in a.browserOpen or filter.len > 0:
       contentH += ((members[g].len + cols - 1) div cols).float32 * cellH + 4
-  contentH += 40
+  contentH += 40 + 32   # the library's button, then Import decal images
   if ui.hover(list) and not ui.scrollConsumed:
     a.entityScroll += ui.wheelNotches * 26 * 3
     if ui.wheelNotches != 0: ui.scrollConsumed = true
@@ -4801,7 +5812,7 @@ proc drawEntityBrowser(a: App, br: Rect) =
       let visible = cell.y + cell.h > list.y and cell.y < list.y + list.h
       let hov = visible and ui.hover(cell) and inList
       if visible:
-        let col = LevelObject(tag: p.tag).look.col
+        let col = LevelObject(tag: presetLayer(p)).look.col
         let typeCol = rgbx(col[0], col[1], col[2], 255)
         ui.rect(cell, if hov: colHover else: colPanelRaised)
         if tiles:
@@ -4824,7 +5835,7 @@ proc drawEntityBrowser(a: App, br: Rect) =
                     colText, FontSmall)
         var tip = p.label
         if p.detail.len > 0: tip.add " · " & p.detail
-        if not p.generic: tip.add " (" & typeName(p.tag) & ")"
+        if not p.generic: tip.add " (" & typeName(presetLayer(p)) & ")"
         if p.imported.len > 0: tip.add ". Right click to remove it from the browser"
         elif p.prefab.len > 0: tip.add ", with its geometry"
         ui.tip(cell, tip)
@@ -4862,6 +5873,14 @@ proc drawEntityBrowser(a: App, br: Rect) =
                      "of the Texture Collections you use, in the background (about 15 s)")
   else:
     discard ui.tabStop("entity.library", lb)  # Out of sight: Tab still gets there.
+  let db = rect(list.x + 8, lb.y + 32, list.w - 16, 26)
+  if db.y < list.y + list.h:
+    if ui.textButton("entity.decals", db, "Import decal images...") and a.proj != nil and not a.busy:
+      a.pickDecalImages()
+    ui.tip(db, "Make decals from pictures (PNG, JPG, TGA...): each becomes a decal of this project, " &
+               "under Imported decals. Also in File > Import")
+  else:
+    discard ui.tabStop("entity.decals", db)
   discard ui.listNav("entity.list", list, navItems, a.entityCursor)
   if listFocused and a.entityCursor in 0 ..< navItems.len:
     let c = a.entityCursor
@@ -5300,7 +6319,8 @@ proc drawClassFields(a: App, o: LevelObject, props: Rect) =
   for ob in a.objects:
     if ob.tag == (if particle: "PART" else: "CHAR") and
        cmpIgnoreCase(ob.node.xpath("OSD/Class").str.strip, plain) == 0: inc users
-  let edited = a.className in a.editedClasses
+  # A class only the project has (an imported decal's) has no game values to go back to.
+  let edited = a.className in a.editedClasses and a.classOrig.getOrDefault(a.className).len > 0
   let thing = if particle: "Particle object" else: "character"
   let note = (if users == 0: "No " & thing & " in this level uses it"
               elif users == 1: "1 " & thing & " in this level uses it"
@@ -5598,7 +6618,9 @@ proc drawClassFields(a: App, o: LevelObject, props: Rect) =
         fieldLabel(lr)
         a.drawColorRow(o, fld, key, id, fr, x)
     elif a.typedField(id, fr, @[o], fld, @[fld.value]):
-      fieldLabel(lr)
+      let lk = rowLockKey(@[o], fld)
+      if lk.len > 0: a.lockLabel(id, lk, leaf, lr, fieldPath)
+      else: fieldLabel(lr)
     elif y + 26 <= list.y or y >= list.y + list.h:
       discard ui.tabStop(id, fr, edit = true)  # Out of sight: Tab still gets there.
     else:
@@ -5665,7 +6687,8 @@ proc openClassOf(a: App, o: LevelObject) =
   if o.tag == "PART":
     if a.particleClasses.len == 0 and hasParticleCache(): a.particleClasses = particleNames()
     let key = ParticlePrefix & cn.toLowerAscii
-    if key in a.particleClasses:
+    if key in a.particleClasses or
+       (a.proj != nil and cn.len > 0 and fileExists(a.proj.particlePath(cn))):
       if not a.classParticles: a.classOther = a.className
       a.classParticles = true
       a.className = key
@@ -5951,10 +6974,12 @@ proc drawFaceProps(a: App, x, y0, w: float32): float32 =
   var vr: Rect
   for i in 0 .. 4:
     case i
-    of 0: vr = a.propName("Shift", x, y, w, "Offset in texture repeats (U, V). Arrows move textures, " &
+    of 0: vr = a.lockName("face.uv.shift", FaceShiftLock, "Shift", x, y, w,
+                          "Offset in texture repeats (U, V). Arrows move textures, " &
                           "PgUp/PgDn rotate (Shift coarse, Ctrl fine).")
-    of 2: vr = a.propName("Scale", x, y, w, "Texture size (U, V): 1 = World align's, 2 = twice as big, " &
-                          "negative = flipped")
+    of 2: vr = a.lockName("face.uv.scale", FaceScaleLock, "Scale", x, y, w,
+                          "Texture size (U, V): 1 = World align's, 2 = twice as big, " &
+                          "negative = flipped. Locked, the UV view's grid lines scale both ways too.")
     of 4: vr = a.propName("Rotation", x, y, w, "Texture rotation in degrees")
     else: discard
     let pw = if i == 4: vr.w else: (vr.w - 2) / 2
@@ -5965,8 +6990,11 @@ proc drawFaceProps(a: App, x, y0, w: float32): float32 =
       of 2, 3: shown.scale[i - 2]
       else: shown.rot
     let (step, decimals) = if i < 2: (0.0625, 4) elif i < 4: (0.25, 4) else: (15.0, 2)
+    # Ratio locked, a value is taken when it's done (Enter, a step), not on
+    # every keystroke: "0" on the way to "0.5" would lose the ratio.
+    let locked = i < 4 and a.ratioLocked(if i < 2: FaceShiftLock else: FaceScaleLock)
     if ui.numberField("face.uv." & $i, fr, v, step, -1000, 1000, decimals,
-                      axis = (if i < 4: i mod 2 else: -1), live = true):
+                      axis = (if i < 4: i mod 2 else: -1), live = not locked):
       if not (i in 2 .. 3 and abs(v) < 1e-4):  # No zero scale.
         let app = a
         let (val, idx) = (v, i)
@@ -5975,8 +7003,17 @@ proc drawFaceProps(a: App, x, y0, w: float32): float32 =
           if not old.ok: return
           var t = old
           case idx
-          of 0, 1: t.shift[idx] = val
-          of 2, 3: t.scale[idx - 2] = val
+          of 0, 1:
+            if locked:
+              let k = keepRatio([old.shift[0].float, old.shift[1].float], idx, val, -1000, 1000)
+              t.shift = [typeof(t.shift[0])(k[0]), typeof(t.shift[0])(k[1])]
+            else: t.shift[idx] = val
+          of 2, 3:
+            if locked:
+              let k = keepRatio([old.scale[0].float, old.scale[1].float], idx - 2, val, -1000, 1000)
+              if abs(k[0]) < 1e-4 or abs(k[1]) < 1e-4: return   # No zero scale.
+              t.scale = [typeof(t.scale[0])(k[0]), typeof(t.scale[0])(k[1])]
+            else: t.scale[idx - 2] = val
           else: t.rot = val
           app.texFrames[fi] = app.geo.setTexFrame(fi, old, t))
         a.texFramesFor.version = a.geo.version
@@ -6119,6 +7156,11 @@ proc drawFaceProps(a: App, x, y0, w: float32): float32 =
         else: app.geo.faces[fi].flags = app.geo.faces[fi].flags and not bit)
     ui.tip(rect(cx, y, cellW, 26), name & ": " & desc)
     if i mod 2 == 1 or i == EditableFlags.high: y += 28
+  # The texture's filter: on the texture, so every face with it shows it.
+  var sameTex = true
+  for fi in key:
+    if a.geo.faces[fi].texture != f0.texture: sameTex = false
+  if sameTex and not f0.texture.startsWith("_marker"): a.filterRows(f0.texture, x, y, w)
   y
 
 proc pickedGroup(a: App): int32 =
@@ -6332,12 +7374,24 @@ proc drawTextureBrowser(a: App, br: Rect) =
       a.say("Removed unused " & said.join("; "))
   ui.tip(cleanR, "Remove the level collections none of whose textures the level uses, and the textures " &
                  "applied from a collection that no face uses now (they stay in their collections)")
-  discard ui.textField("tex.filter", rect(br.x + 8, br.y + 32, max(40'f32, br.w - 276), 26), a.texFilter,
-                       "Search name or size...")
-  let alphaR = rect(br.x + br.w - 260, br.y + 32, 56, 26)
-  let usedR = rect(br.x + br.w - 200, br.y + 32, 56, 26)
-  let groupR = rect(br.x + br.w - 140, br.y + 32, 60, 26)
-  let importR = rect(br.x + br.w - 76, br.y + 32, 68, 26)
+  # Narrow, the search gets a row of its own above the buttons.
+  let twoRows = br.w - 356 < 160
+  let by = if twoRows: br.y + 64 else: br.y + 32
+  discard ui.textField("tex.filter", rect(br.x + 8, br.y + 32, (if twoRows: br.w - 16 else: br.w - 356), 26),
+                       a.texFilter, "Search name or size...")
+  # Their row, right-aligned (332 wide); on a narrow panel, fitted to its width.
+  var bx = br.x + br.w - 340
+  let k = if twoRows: clamp((br.w - 16) / 332, 0.3, 1) else: 1'f32
+  if twoRows: bx = br.x + 8
+  var rs: array[5, Rect]
+  for i, wd in [76'f32, 56, 56, 60, 68]:
+    rs[i] = rect(bx, by, wd * k, 26)
+    bx += (wd + 4) * k
+  let (animR, alphaR, usedR, groupR, importR) = (rs[0], rs[1], rs[2], rs[3], rs[4])
+  if ui.textButton("tex.anim", animR, "Animated"): a.texAnimOnly = not a.texAnimOnly
+  if a.texAnimOnly: ui.border(animR, colAccent, 2)
+  ui.tip(animR, "Only animated textures: the game plays their frames (screens, goo, propellers...), " &
+                "and so do the views")
   if ui.textButton("tex.alpha", alphaR, "Alpha"): a.texAlphaOnly = not a.texAlphaOnly
   if a.texAlphaOnly: ui.border(alphaR, colAccent, 2)
   ui.tip(alphaR, "Only transparent textures: ones with see-through pixels, like glass and grates")
@@ -6352,7 +7406,7 @@ proc drawTextureBrowser(a: App, br: Rect) =
                            @DirectFormats & @OniSplitFormats, "Images")
   ui.tip(importR, &"Import pictures as textures: PNG, JPG, BMP, GIF, QOI, PPM, TGA, DDS or TIFF. " &
                   &"Sides become powers of 2, at most {MaxTextureSide}.")
-  let list = rect(br.x, br.y + 64, br.w, br.h - 64)
+  let list = rect(br.x, by + 32, br.w, br.y + br.h - by - 32)
   if a.proj == nil: return
   a.loadThumbnails()
   # The Face tab's texture link: whatever hides the texture here (the search,
@@ -6379,6 +7433,7 @@ proc drawTextureBrowser(a: App, br: Rect) =
       if q.len > 0 and q notin t.toLowerAscii and qs notin a.texSizeText(t): a.texFilter = ""
       if a.texUsedOnly and t notin a.usedTextures: a.texUsedOnly = false
       if a.texAlphaOnly and not a.texAlpha.getOrDefault(t): a.texAlphaOnly = false
+      if a.texAnimOnly and t notin a.texAnimated: a.texAnimOnly = false
       a.texClosed.excl a.texCollections[ci].id
   let f = a.texFilter.strip.toLowerAscii
   let used = a.usedTextures
@@ -6399,7 +7454,8 @@ proc drawTextureBrowser(a: App, br: Rect) =
   let fs = f.replace("x", "×")
   for (t, ci) in a.enabledTextures:
     if (f.len == 0 or f in t.toLowerAscii or (fs.len > 0 and fs in a.texSizeText(t))) and
-       (not a.texUsedOnly or t in used) and (not a.texAlphaOnly or a.texAlpha.getOrDefault(t)):
+       (not a.texUsedOnly or t in used) and (not a.texAlphaOnly or a.texAlpha.getOrDefault(t)) and
+       (not a.texAnimOnly or t in a.texAnimated):
       if groups.len == 0 or groups[^1] != ci: groups.add ci
       groupCount.inc ci
       if not folded(ci):
@@ -6523,6 +7579,21 @@ proc drawTextureBrowser(a: App, br: Rect) =
       let badge = rect(r.x + 5, r.y + 5, ls.x + 6, ls.y + 1)
       ui.rect(badge, colAccent)
       ui.text("Live", vec2(badge.x + 3, badge.y), colText, FontSmall)
+    # Animated: its frame count (upper right), "15 fr".
+    let anim = a.texAnimated.getOrDefault(t)
+    if anim.frames > 1:
+      let label = $anim.frames & " fr"
+      let ws = ui.textSize(label, FontSmall)
+      let badge = rect(r.x + r.w - 5 - ws.x - 6, r.y + 5, ws.x + 6, ws.y + 1)
+      ui.rect(badge, pm(0, 0, 0, 190))
+      ui.text(label, vec2(badge.x + 3, badge.y), colText, FontSmall)
+    # A filter on (texfilter.nim): "Filter" (lower left).
+    let filter = if a.proj != nil: a.proj.texFilters.getOrDefault(t) else: TexFilter()
+    if filter.active:
+      let fs = ui.textSize("Filter", FontSmall)
+      let badge = rect(r.x + 5, r.y + r.h - 5 - fs.y - 1, fs.x + 6, fs.y + 1)
+      ui.rect(badge, pm(0, 0, 0, 190))
+      ui.text("Filter", vec2(badge.x + 3, badge.y), colText, FontSmall)
     ui.text(ui.ellipsize(t, cell - 4, FontSmall), vec2(cx, cy + cell - 6), colTextDim, FontSmall)
     if ui.hover(r) and ui.pressed():
       ui.consumeClick()
@@ -6533,6 +7604,8 @@ proc drawTextureBrowser(a: App, br: Rect) =
       a.ctx = CtxMenu(pos: ui.mouse, view: -1, face: -1, texture: t)
       a.menuSys.openContext(ui.mouse)
     ui.tip(r, t & (if size.len > 0: " · " & size else: "") & (if t in used: " (used)" else: "") &
+              (if anim.frames > 1: " · animated: " & anim.describe else: "") &
+              (if filter.active: " · filter: " & filter.describe else: "") &
               (if live: " · live editing " & a.liveTextures[t].file else: ""))
   discard ui.listNav("tex.list", list, cells, a.texCursor)
   if listFocused and a.texCursor in 0 ..< shown.len:
@@ -7150,7 +8223,7 @@ proc fileContextTree(a: App, rel: string): MenuNode =
   if isDir and rel != ".":
     result.item(if rel in a.filesOpen: "Collapse" else: "Expand", action = proc() =
       if rel in a.filesOpen: a.filesOpen.excl rel else: a.filesOpen.incl rel)
-  if not isDir and rel.toLowerAscii.endsWith(".bsl"):
+  if not isDir and rel.isScriptFile:
     result.item("Open in the Scripts panel", action = proc() = a.openScriptAt(path, 0, 0))
     result.item("Open with the default app", action = proc() = openPath(path))
   else:
@@ -7212,7 +8285,7 @@ proc drawFilesTab(a: App, r: Rect) =
   proc activate(row: FileRow) =
     if f.len > 0 and row.dir: a.revealFile(row.path); a.filesOpen.incl row.path
     elif row.dir: toggle(row)
-    elif row.path.toLowerAscii.endsWith(".bsl"): a.openScriptAt(root / row.path, 0, 0)
+    elif row.path.isScriptFile: a.openScriptAt(root / row.path, 0, 0)
     else: openPath(root / row.path)
 
   if ui.hover(list) and not ui.scrollConsumed:
@@ -7804,7 +8877,7 @@ proc modifierHints(a: App): seq[seq[KeyHint]] =
     if handlesTool:
       mouse = @[("LMB", "Toggle handle"), ("Drag", "Lasso: toggle handles")]
     else:
-      mouse = @[("LMB", "Add / remove from selection"), ("Drag", "Paint select")]
+      mouse = @[("LMB", "Add / remove from selection"), ("Drag", "Paint select (from a decal: decals only)")]
       if noTool and a.hasSelection: mouse.add ("Drag", "On the selection: duplicate and move")
       if noTool and a.selection.len > 0: mouse.add ("Drag", "On an arrow or square: duplicate and move along it")
       if noTool and a.selection.len > 0: mouse.add ("Drag", "Empty space: rectangle, toggle entities or sound faces")
@@ -7827,7 +8900,9 @@ proc modifierHints(a: App): seq[seq[KeyHint]] =
           mouse.add ("Drag", "On the polygon: raise it into a brush")
       if in3D: mouse.add ("Wheel", "Zoom")
   elif held == {'a'}:
-    if drawing: mouse = @[("Drag", "Change height")]
+    if a.drag.kind == dkPlace and a.drag.placed != nil and a.drag.placed.isDecal:
+      mouse = @[("Drag", "Decal: stay put, turn it toward the mouse")]
+    elif drawing: mouse = @[("Drag", "Change height")]
     elif moving or (noTool and a.hasNodeSelection and in3D): mouse = @[("Drag", "Move vertically")]
     if oneFace:
       mouse.add ("LMB", "Copy the selected face's texture here")
@@ -8611,21 +9686,21 @@ proc modelFilesProblem(files: seq[string], what: string): string =
       return "Not a model Catwalk reads (" & ModelFormats.join(", ") & "): " & f.extractFilename
 
 proc drawModelImport*(a: App) =
-  ## File > Import > Models as furniture: the model files and, when Credits
-  ## is on, their credit (credits.nim). Import places them where the view
-  ## looks, side by side.
+  ## File > Import > Models: the model files, whether they become furniture
+  ## or level geometry and, when Credits is on, their credit (credits.nim).
+  ## Import places them where the view looks, side by side.
   if not a.modelImportOpen: return
   const (BoxW, Pad) = (600'f32, 16'f32)
   let ui = a.ui
   let firstStop = ui.tabStops.len
   let innerW = BoxW - Pad * 2
-  let boxH = 196 + a.creditsHeight(a.modelImportCreditOn, a.modelImportCredit, innerW)
+  let boxH = 270 + a.creditsHeight(a.modelImportCreditOn, a.modelImportCredit, innerW)
   ui.sk.pushLayer(PopupsLayer)
   ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
   let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - boxH) / 2)), BoxW, boxH)
   ui.rect(box, colPopup)
   ui.border(box, colBorder)
-  ui.text("Import Models as Furniture", vec2(box.x + Pad, box.y + 12), colText, FontTitle)
+  ui.text("Import Models", vec2(box.x + Pad, box.y + 12), colText, FontTitle)
   let x = box.x + Pad
   var y = box.y + 46
   ui.text("Model files", vec2(x, y), colTextDim, FontSmall)
@@ -8633,11 +9708,22 @@ proc drawModelImport*(a: App) =
   discard ui.textField("modelimport.file", rect(x, y, innerW - 96, 28), a.modelImportFile)
   let files = parseFileList(a.modelImportFile)
   if ui.textButton("modelimport.browse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
-    a.dialog = startDialog(dkOpenFiles, "modelfile", "Import models as furniture",
+    a.dialog = startDialog(dkOpenFiles, "modelfile", "Import models",
                            if files.len > 0: files[0].parentDir else: a.cfg.importDir("models"),
                            @ModelFormats, "Models (OBJ, glTF, Collada, FBX)")
   y += 32
   ui.text("OBJ, glTF, Collada or binary FBX; placed side by side where the view looks", vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  ui.text("Import as", vec2(x, y), colTextDim, FontSmall)
+  y += 20
+  if ui.radioButton("modelimport.furniture", vec2(x, y), "Furniture", not a.modelImportGeometry):
+    a.modelImportGeometry = false
+  if ui.radioButton("modelimport.geometry", vec2(x + 200, y), "Level geometry", a.modelImportGeometry):
+    a.modelImportGeometry = true
+  y += 24
+  ui.text(if a.modelImportGeometry: "Level faces: edited one by one, and the game skips drawing what they hide"
+          else: "One object: moved, turned and scaled as a whole",
+          vec2(x, y), colTextDim, FontSmall)
   y += 30
   a.creditRows("modelimport.credit", x, y, innerW, a.modelImportCreditOn, a.modelImportCredit)
   let by = box.y + box.h - 46
@@ -8660,11 +9746,86 @@ proc drawModelImport*(a: App) =
       a.modelImportOpen = false
       ui.focusId = ""
       a.cfg.noteImportDir("models", files[0].parentDir)
-      a.importModels(files, credit = if a.modelImportCreditOn: credit else: "")
+      a.importModels(files, credit = if a.modelImportCreditOn: credit else: "",
+                     asGeometry = a.modelImportGeometry)
   elif choice == "cancel":
     a.modelImportOpen = false
     ui.focusId = ""
   if a.modelImportOpen: discard ui.tabNavigate(firstStop)
+
+proc drawTbMapImport*(a: App) =
+  ## File > Import > TrenchBroom map: the .map file, its scale and,
+  ## optionally, a folder to look for its textures in first.
+  if not a.tbMapOpen: return
+  const (BoxW, BoxH, Pad) = (640'f32, 350'f32, 16'f32)
+  let ui = a.ui
+  let firstStop = ui.tabStops.len
+  let innerW = BoxW - Pad * 2
+  ui.sk.pushLayer(PopupsLayer)
+  ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
+  let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - BoxH) / 2)), BoxW, BoxH)
+  ui.rect(box, colPopup)
+  ui.border(box, colBorder)
+  ui.text("Import TrenchBroom Map", vec2(box.x + Pad, box.y + 12), colText, FontTitle)
+  let x = box.x + Pad
+  var y = box.y + 46
+  ui.text("Map file", vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  if eeChanged in ui.textField("tbmap.file", rect(x, y, innerW - 96, 28), a.tbMapFile): a.tbMapError = ""
+  let file = a.tbMapFile.strip
+  if ui.textButton("tbmap.browse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
+    a.dialog = startDialog(dkOpenFile, "tbmapfile", "Import TrenchBroom map",
+                           if file.len > 0: file.parentDir else: a.cfg.importDir("maps"),
+                           @["map"], "TrenchBroom maps")
+  y += 32
+  ui.text("Its brushes, groups and linked groups, placed where the map has them", vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  ui.text("Scale", vec2(x, y + 5), colTextDim, FontSmall)
+  if ui.numberField("tbmap.scale", rect(x + 60, y, 90, 26), a.tbMapScale, 0.05,
+                    MinTbScale, MaxTbScale, -1): a.tbMapError = ""
+  ui.text("Oni units per TrenchBroom unit", vec2(x + 162, y + 5), colTextDim, FontSmall)
+  y += 32
+  ui.text("At 0.25 the 16-unit grid becomes 4 and a 56-unit Quake player 14 tall (Konoko is 17)",
+          vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  ui.text("Textures folder (optional)", vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  if eeChanged in ui.textField("tbmap.textures", rect(x, y, innerW - 96, 28), a.tbMapTextures,
+                               "the map's game in TrenchBroom, then next to the map"): a.tbMapError = ""
+  if ui.textButton("tbmap.texbrowse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
+    a.dialog = startDialog(dkOpenDir, "tbmaptextures", "Folder of the map's textures",
+                           if a.tbMapTextures.strip.len > 0: a.tbMapTextures.strip
+                           elif file.len > 0: file.parentDir else: a.cfg.importDir("maps"), @[])
+  y += 32
+  ui.text("Looked up by their names in the map: colors/grayscale_5 is <folder>/colors/grayscale_5.png",
+          vec2(x, y), colTextDim, FontSmall)
+  let by = box.y + box.h - 46
+  if a.tbMapError.len > 0:
+    ui.text(ui.ellipsize(a.tbMapError, innerW, FontSmall), vec2(x, by - 22), colError, FontSmall)
+  var choice = ""
+  if ui.textButton("tbmap.ok", rect(box.x + box.w - 200, by, 88, 30), "Import", primary = true) and
+     not a.busy: choice = "ok"
+  if ui.textButton("tbmap.cancel", rect(box.x + box.w - 104, by, 88, 30), "Cancel") or
+     (ui.window.buttonPressed[KeyEscape] and ui.focusId.len == 0 and choice.len == 0): choice = "cancel"
+  ui.sk.popLayer()
+  ui.captured = true
+  if choice == "ok":
+    let tex = a.tbMapTextures.strip
+    if file.len == 0: a.tbMapError = "Pick the map file"
+    elif not fileExists(file): a.tbMapError = "File not found: " & file.extractFilename
+    elif not file.isTbMap: a.tbMapError = "Not a .map file: " & file.extractFilename
+    elif tex.len > 0 and not dirExists(tex): a.tbMapError = "Folder not found: " & tex
+    elif not (a.tbMapScale >= MinTbScale and a.tbMapScale <= MaxTbScale):
+      a.tbMapError = &"The scale goes from {MinTbScale} to {MaxTbScale}"
+    else:
+      a.tbMapOpen = false
+      ui.focusId = ""
+      a.cfg.noteImportDir("maps", file.parentDir)
+      a.importTbMap(file, a.tbMapScale.float32, tex)
+  elif choice == "cancel":
+    a.tbMapOpen = false
+    ui.focusId = ""
+  if a.tbMapOpen: discard ui.tabNavigate(firstStop)
 
 proc lowPolyDefaultOut(srcs: seq[string]): string =
   ## One model: its OBJ next to it. Several: the folder of the first.
@@ -8672,16 +9833,16 @@ proc lowPolyDefaultOut(srcs: seq[string]): string =
   elif srcs.len == 1: srcs[0].parentDir / srcs[0].splitFile.name & "_low.obj"
   else: srcs[0].parentDir
 
-proc lowPolyPairs(srcs: seq[string], output: string): seq[(string, string)] =
+proc outputPairs(srcs: seq[string], output, suffix: string): seq[(string, string)] =
   ## (source, OBJ written) for each model. Several go into the output folder
-  ## as <name>_low.obj, two of the same name as <name>_low_2.obj and so on.
+  ## as <name><suffix>.obj, two of the same name as <name><suffix>_2.obj and so on.
   if srcs.len == 1:
     var dst = output
     if dst.len > 0 and dst.splitFile.ext.len == 0: dst.add ".obj"
     return @[(srcs[0], dst)]
   var used: HashSet[string]
   for src in srcs:
-    let stem = src.splitFile.name & "_low"
+    let stem = src.splitFile.name & suffix
     var name = stem & ".obj"
     var n = 2
     while name.toLowerAscii in used:
@@ -8696,7 +9857,8 @@ proc countStamp(path: string): string =
   except CatchableError: ""
 
 proc pollTriangleCounts*(a: App, srcs: seq[string]) =
-  ## Counts the triangles of the converter's source models in a catwalk
+  ## Counts the triangles (and measures the size) of the converter's or the
+  ## resizer's source models in a catwalk
   ## --count-triangles process (lowpoly.countTrianglesCli), one batch at a
   ## time, so a big model doesn't stop the editor. Counted again when a file
   ## changes. srcs empty: only collects a count that is running.
@@ -8707,7 +9869,7 @@ proc pollTriangleCounts*(a: App, srcs: seq[string]) =
     a.triangleCounting = nil
     let counts = readTriangleCounts(a.triangleCountResult, a.triangleCountFiles.mapIt(it[0]))
     for i, (f, st) in a.triangleCountFiles:
-      a.triangleCounts[f] = TriangleCount(stamp: st, count: counts[i][0], error: counts[i][1])
+      a.triangleCounts[f] = TriangleCount(stamp: st, count: counts[i][0], size: counts[i][1], error: counts[i][2])
     a.triangleCountFiles.setLen 0
     try: removeFile(a.triangleCountResult)
     except CatchableError: discard
@@ -8734,7 +9896,7 @@ proc drawLowPoly*(a: App) =
   ## Run > Add-Ons > High-to-Low Poly Converter (lowpoly.nim): models with
   ## fewer faces written as OBJs (one to a file, several into a folder), and
   ## imported as furniture when Import is on (with their credit, as File >
-  ## Import > Models as furniture takes it).
+  ## Import > Models takes it).
   if not a.lowPolyOpen: return
   const (BoxW, Pad) = (600'f32, 16'f32)
   let ui = a.ui
@@ -8866,7 +10028,7 @@ proc drawLowPoly*(a: App) =
     let output = a.lowPolyOut.strip
     let credit = cleanCredit(a.lowPolyCredit)
     let problem = modelFilesProblem(srcs, if many: "models to convert" else: "model to convert")
-    let pairs = if problem.len == 0 and output.len > 0: lowPolyPairs(srcs, output) else: @[]
+    let pairs = if problem.len == 0 and output.len > 0: outputPairs(srcs, output, "_low") else: @[]
     var replacesSource = false
     var existing: seq[string]
     for (_, dst) in pairs:
@@ -8943,7 +10105,7 @@ proc drawSplitModel*(a: App) =
   ## (its objects, or its loose parts) as its own OBJ in a folder, centered,
   ## its origin at its lowest point or its middle; several models each get a
   ## folder in the output folder. Imported as furniture when Import is on
-  ## (with their credit, as File > Import > Models as furniture takes it).
+  ## (with their credit, as File > Import > Models takes it).
   if not a.splitOpen: return
   const (BoxW, Pad) = (600'f32, 16'f32)
   let ui = a.ui
@@ -9075,6 +10237,401 @@ proc drawSplitModel*(a: App) =
     a.splitOpen = false
     ui.focusId = ""
   if a.splitOpen: discard ui.tabNavigate(firstStop)
+
+proc resizeDefaultOut(srcs: seq[string]): string =
+  ## One model: <name>_resized.obj next to it. Several: the folder of the first.
+  if srcs.len == 0: ""
+  elif srcs.len == 1: srcs[0].parentDir / srcs[0].splitFile.name & "_resized.obj"
+  else: srcs[0].parentDir
+
+proc resizeSide(by: ResizeBy, size: Vec3): float =
+  ## The side of size (Oni units) that by sets; 0 for a percent.
+  case by
+  of rbHeight: size.y.float
+  of rbWidth: size.x.float
+  of rbDepth: size.z.float
+  of rbPercent: 0
+
+proc resizeValue(a: App): float =
+  if ResizeBy(a.resizeBy) == rbPercent: a.resizePercent else: a.resizeSize
+
+proc drawResizeModel*(a: App) =
+  ## Run > Add-Ons > Model Resizer (resizemodel.nim): models at another size,
+  ## by a percent or to a height, width or depth in Oni units (keeping their
+  ## proportions), written as OBJs (one to a file, several into a folder), and
+  ## imported as furniture when Import is on (with their credit, as File >
+  ## Import > Models takes it).
+  if not a.resizeOpen: return
+  const (BoxW, Pad) = (600'f32, 16'f32)
+  let ui = a.ui
+  let firstStop = ui.tabStops.len
+  let innerW = BoxW - Pad * 2
+  const (ListRowH, ListRows) = (22'f32, 8)
+  var srcs = parseFileList(a.resizeFile)
+  let many = srcs.len > 1
+  let by = ResizeBy(clamp(a.resizeBy, 0, ResizeBy.high.int))
+  # A typed output was for one model (a file) or several (a folder).
+  if a.resizeOutTyped and a.resizeOutMany != many: a.resizeOutTyped = false
+  if not a.resizeOutTyped: a.resizeOut = resizeDefaultOut(srcs)
+  a.pollTriangleCounts(srcs)
+  proc measured(f: string): bool =
+    f in a.triangleCounts and a.triangleCounts[f].stamp == countStamp(f) and a.triangleCounts[f].error.len == 0
+  # The list of sources under the field: at most ListRows rows, then it scrolls.
+  let listH = min(srcs.len, ListRows).float32 * ListRowH
+  let boxH = 390 + listH +
+             (if a.resizeImport: a.creditsHeight(a.resizeCreditOn, a.resizeCredit, innerW) else: 0)
+  ui.sk.pushLayer(PopupsLayer)
+  ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
+  let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - boxH) / 2)), BoxW, boxH)
+  ui.rect(box, colPopup)
+  ui.border(box, colBorder)
+  ui.text("Model Resizer", vec2(box.x + Pad, box.y + 12), colText, FontTitle)
+  let x = box.x + Pad
+  var y = box.y + 46
+  # Sources.
+  ui.text("Source models", vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  discard ui.textField("resize.file", rect(x, y, innerW - 96, 28), a.resizeFile)
+  if ui.textButton("resize.browse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
+    a.dialog = startDialog(dkOpenFiles, "resizesrc", "Models to resize",
+                           if srcs.len > 0: srcs[0].parentDir else: a.cfg.importDir("models"),
+                           @ModelFormats, "Models (OBJ, glTF, Collada, FBX)")
+  y += 34
+  # Each source with its size now and after, and a cross that takes it out.
+  if srcs.len > 0:
+    let area = rect(x, y, innerW, listH)
+    let contentH = srcs.len.float32 * ListRowH
+    ui.scrollArea("resize.list", area, a.resizeListScroll)
+    if ui.hover(area) and not ui.scrollConsumed: a.resizeListScroll += ui.wheelNotches * ListRowH * 2
+    a.resizeListScroll = clamp(a.resizeListScroll, 0, max(0'f32, contentH - area.h))
+    ui.pushClip(area)
+    var remove = -1
+    for i, f in srcs:
+      let ry = area.y + i.float32 * ListRowH - a.resizeListScroll
+      if ry + ListRowH <= area.y or ry >= area.y + area.h: continue
+      # Room on the right for the cross and the scrollbar.
+      let row = rect(area.x, ry, area.w - 32, ListRowH)
+      var note = ""
+      var bad = true
+      if not fileExists(f): note = "(not found)"
+      elif not f.isModelFile: note = "(not a model Catwalk reads)"
+      elif f in a.triangleCounts and a.triangleCounts[f].stamp == countStamp(f):
+        let c = a.triangleCounts[f]
+        if c.error.len > 0: note = "(can't read it: " & c.error & ")"
+        elif c.count == 0: note = "(no faces)"
+        else:
+          let k = resizeFactor(c.size, by, a.resizeValue)
+          if k > 0:
+            note = "(" & sizeText(c.size) & " → " & sizeText(c.size * k.float32) & ")"
+            bad = false
+          else: note = "(" & sizeText(c.size) & ": it has no " & $by & ")"
+      else:
+        note = "(measuring...)"
+        bad = false
+      let name = ui.ellipsize(f.extractFilename, row.w * 0.4)
+      let nameW = ui.textSize(name).x
+      ui.textIn(name, rect(row.x, ry, nameW + 2, ListRowH), colText)
+      let noteX = row.x + nameW + 8
+      ui.textIn(ui.ellipsize(note, row.x + row.w - noteX, FontSmall), rect(noteX, ry, row.x + row.w - noteX, ListRowH),
+                if bad: colError else: colTextDim, FontSmall)
+      ui.tip(rect(row.x, ry, row.w, ListRowH), f & "\n" & note)
+      if ui.iconButton("resize.remove." & $i, rect(area.x + area.w - 32, ry + 1, 20, 20), "close16",
+                       "Take " & f.extractFilename & " out of the source models", focusable = false):
+        remove = i
+    ui.popClip()
+    ui.scrollbar("resize.list", area, a.resizeListScroll, contentH)
+    if remove >= 0:
+      srcs.delete remove
+      a.resizeFile = fileListText(srcs)
+      a.resizeError = ""
+      a.resizeAsk = false
+    y += listH
+  y += 6
+  # How: a percent, or one side in Oni units.
+  ui.text("Resize by", vec2(x, y), colTextDim, FontSmall)
+  y += 20
+  const Labels = ["Percent", "Height", "Width", "Depth"]
+  for k, label in Labels:
+    if ui.radioButton("resize.by." & $k, vec2(x + k.float32 * 130, y), label, by.int == k):
+      a.resizeBy = k
+      a.resizeError = ""
+      a.resizeAsk = false
+      # A side starts at the first model's own, when it's measured.
+      let side = resizeSide(ResizeBy(k), if srcs.len > 0 and measured(srcs[0]): a.triangleCounts[srcs[0]].size
+                                         else: vec3(0))
+      if side >= MinSize: a.resizeSize = round(side * 100) / 100
+  y += 28
+  let fr = rect(x, y, 120, 26)
+  if by == rbPercent:
+    if ui.numberField("resize.percent", fr, a.resizePercent, 10, 0.01, 10000, -1, live = true): a.resizeAsk = false
+    ui.text("%", vec2(fr.x + fr.w + 8, y + 4), colText)
+  else:
+    if ui.numberField("resize.size", fr, a.resizeSize, 1, MinSize, MaxSize, -1, live = true): a.resizeAsk = false
+    ui.text("Oni units", vec2(fr.x + fr.w + 8, y + 4), colText)
+  y += 34
+  ui.text(case by
+          of rbPercent: (if many: "Each model is scaled by this much on every side"
+                         else: "The model is scaled by this much on every side")
+          of rbHeight: (if many: "Each model gets this height; its width and depth follow"
+                        else: "The model gets this height; its width and depth follow")
+          of rbWidth: (if many: "Each model gets this width (X); its height and depth follow"
+                       else: "The model gets this width (X); its height and depth follow")
+          of rbDepth: (if many: "Each model gets this depth (Z); its width and height follow"
+                       else: "The model gets this depth (Z); its width and height follow"),
+          vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  ui.text("Konoko is 17.15 Oni units tall. Furniture already in the level resizes with its Scale",
+          vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  # Output.
+  ui.text(if many: "Output folder (each model as <name>_resized.obj, its textures next to it)"
+          else: "Output file (OBJ, its textures copied next to it)", vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  let ev = ui.textField("resize.out", rect(x, y, innerW - 96, 28), a.resizeOut)
+  if eeChanged in ev:
+    a.resizeOutTyped = a.resizeOut.strip.len > 0
+    a.resizeOutMany = many
+  if ui.textButton("resize.outbrowse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
+    if many:
+      let start = if dirExists(a.resizeOut.strip): a.resizeOut.strip else: a.cfg.importDir("models")
+      a.dialog = startDialog(dkOpenDir, "resizeoutdir", "Folder for the resized models", start, @[], "")
+    else:
+      let start = if a.resizeOut.strip.len > 0: a.resizeOut.strip else: a.cfg.importDir("models")
+      a.dialog = startDialog(dkSaveFile, "resizeout", "Save the resized model as", start, @["obj"], "Wavefront OBJ")
+  y += 40
+  # Import.
+  discard ui.checkbox("resize.import", vec2(x, y), "Import", a.resizeImport)
+  ui.text(if many: "Places the results in the level as furniture, side by side"
+          else: "Places the result in the level as furniture", vec2(x + 96, y + 3), colTextDim, FontSmall)
+  y += 30
+  if a.resizeImport: a.creditRows("resize.credit", x, y, innerW, a.resizeCreditOn, a.resizeCredit)
+  let bty = box.y + box.h - 46
+  if a.resizeError.len > 0:
+    ui.text(ui.ellipsize(a.resizeError, innerW, FontSmall), vec2(x, bty - 22),
+            if a.resizeAsk: colWarning else: colError, FontSmall)
+  var choice = ""
+  if ui.textButton("resize.ok", rect(box.x + box.w - 200, bty, 88, 30), "Resize", primary = true) and
+     not a.busy: choice = "ok"
+  if ui.textButton("resize.cancel", rect(box.x + box.w - 104, bty, 88, 30), "Cancel") or
+     (ui.window.buttonPressed[KeyEscape] and ui.focusId.len == 0 and choice.len == 0): choice = "cancel"
+  ui.sk.popLayer()
+  ui.captured = true
+  if choice == "ok":
+    let output = a.resizeOut.strip
+    let credit = cleanCredit(a.resizeCredit)
+    let value = a.resizeValue
+    let problem = modelFilesProblem(srcs, if many: "models to resize" else: "model to resize")
+    let pairs = if problem.len == 0 and output.len > 0: outputPairs(srcs, output, "_resized") else: @[]
+    var replacesSource = false
+    var existing: seq[string]
+    for (_, dst) in pairs:
+      for src in srcs:
+        if samePath(dst, src): replacesSource = true
+      if fileExists(dst): existing.add dst.extractFilename
+    let again = if existing.len == 1: existing[0] & " exists: Resize again to replace it"
+                else: $existing.len & " of the files exist: Resize again to replace them"
+    a.resizeAsk = false
+    if problem.len > 0: a.resizeError = problem
+    elif not (value > 0): a.resizeError = if by == rbPercent: "Type the percent" else: "Type the " & $by
+    elif output.len == 0: a.resizeError = if many: "Name the output folder" else: "Name the output file"
+    elif many and fileExists(output): a.resizeError = output.lastPathPart & " is a file: pick a folder"
+    elif not many and pairs[0][1].splitFile.ext.toLowerAscii != ".obj":
+      a.resizeError = "The output is written as an OBJ: name it .obj"
+    elif replacesSource: a.resizeError = "The output would replace a source: pick another " &
+                                         (if many: "folder" else: "file")
+    elif a.resizeImport and a.resizeCreditOn and credit.len == 0:
+      a.resizeError = "Type or paste the credit, or turn Credits off"
+    elif existing.len > 0 and a.resizeError != again:
+      a.resizeError = again
+      a.resizeAsk = true
+    else:
+      a.resizeOpen = false
+      a.resizeError = ""
+      ui.focusId = ""
+      a.cfg.noteImportDir("models", srcs[0].parentDir)
+      let app = a
+      let importIt = a.resizeImport
+      let credit = if a.resizeCreditOn: credit else: ""
+      a.startJob(resizeJob(pairs, by, value, a.proj.logPath, a.proj.buildDir / "import" / "resize",
+                           proc(rs: seq[ResizeResult]) =
+        var made: seq[string]
+        for r in rs:
+          if r.error.len > 0:
+            app.say("Model Resizer: " & r.error, true)
+            continue
+          var msg = &"Model Resizer: {r.file.extractFilename} is {sizeText(r.after)} Oni units " &
+                    &"(was {sizeText(r.before)})"
+          for w in r.warnings: msg.add "; " & w
+          app.say(msg, warning = r.warnings.len > 0)
+          made.add r.file
+        if importIt and made.len > 0: app.pendingModelImports.add (made, credit)))
+  elif choice == "cancel":
+    a.resizeOpen = false
+    ui.focusId = ""
+  if a.resizeOpen: discard ui.tabNavigate(firstStop)
+
+proc rescaleAnchorAt(a: App): tuple[ok: bool, at: Vec3, text: string] =
+  ## Level Rescale's anchor, or why there is none.
+  case a.rescaleAnchor
+  of 1:
+    let (ok, lo, hi) = a.levelBounds
+    if not ok: return (false, vec3(0, 0, 0), "No geometry is visible to take a corner from")
+    var c: Vec3
+    for i in 0 .. 2: c[i] = if a.rescaleCorner[i]: hi[i] else: lo[i]
+    (true, c, "Anchor: " & fmtVec3(c))
+  of 2:
+    let sel = a.selection
+    if sel.len != 1: return (false, vec3(0, 0, 0), "Select one object to scale the level about it")
+    let o = sel[0]
+    (true, o.pos, &"Anchor: {typeName(o.tag)} {o.id} ({o.label}) at {fmtVec3(o.pos)}")
+  else: (true, vec3(0, 0, 0), "Anchor: 0 0 0")
+
+proc rescaleK(a: App): float =
+  ## Level Rescale's factor, 0 when the numbers typed give none.
+  if a.rescaleBy == 1:
+    if a.rescaleFrom > 0 and a.rescaleTo > 0: a.rescaleTo / a.rescaleFrom else: 0
+  else: a.rescaleFactor
+
+proc drawRescaleLevel*(a: App) =
+  ## Run > Add-Ons > Level Rescale (appstate.rescaleLevel): the whole level
+  ## scaled about the world origin, a corner of the visible geometry's box or
+  ## the one selected object, by a factor or from the TrenchBroom map scale it
+  ## was imported at to another (so a map imported at 0.075 can go to 0.05
+  ## without scaling 0.05 on top of 0.075).
+  if not a.rescaleOpen: return
+  if a.proj == nil or a.geo == nil:
+    a.rescaleOpen = false
+    return
+  const (BoxW, Pad) = (600'f32, 16'f32)
+  let ui = a.ui
+  let firstStop = ui.tabStops.len
+  let innerW = BoxW - Pad * 2
+  let maps = a.geo.mapScales
+  let mapRows = if a.rescaleBy == 1 and maps.len > 1: maps.len.float32 * 24 + 4 else: 0
+  let boxH = 374 + mapRows + (if a.rescaleBy == 1: 18 else: 0) + (if a.rescaleAnchor == 1: 24 else: 0)
+  ui.sk.pushLayer(PopupsLayer)
+  ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
+  let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - boxH) / 2)), BoxW, boxH)
+  ui.rect(box, colPopup)
+  ui.border(box, colBorder)
+  ui.text("Level Rescale", vec2(box.x + Pad, box.y + 12), colText, FontTitle)
+  let x = box.x + Pad
+  var y = box.y + 46
+  # How much.
+  ui.text("Scale by", vec2(x, y), colTextDim, FontSmall)
+  y += 20
+  for k, label in ["Factor", "TrenchBroom map scale"]:
+    if ui.radioButton("rescale.by." & $k, vec2(x + k.float32 * 130, y), label, a.rescaleBy == k):
+      a.rescaleBy = k
+      a.rescaleError = ""
+  y += 30
+  if a.rescaleBy == 0:
+    discard ui.numberField("rescale.factor", rect(x, y, 120, 26), a.rescaleFactor, 0.1, MinRescale,
+                           MaxRescale, -1, live = true)
+    ui.text("times its size (0.5 halves it, 2 doubles it)", vec2(x + 128, y + 4), colText)
+    y += 34
+    ui.text("Every length in the level is multiplied by this", vec2(x, y), colTextDim, FontSmall)
+    y += 18
+  else:
+    ui.text("Now", vec2(x, y + 4), colText)
+    if ui.numberField("rescale.from", rect(x + 40, y, 100, 26), a.rescaleFrom, 0.005, MinTbScale,
+                      MaxTbScale, -1, live = true):
+      a.rescaleFromMap = ""
+    ui.text("New", vec2(x + 160, y + 4), colText)
+    discard ui.numberField("rescale.to", rect(x + 196, y, 100, 26), a.rescaleTo, 0.005, MinTbScale,
+                           MaxTbScale, -1, live = true)
+    ui.text("Oni units per TrenchBroom unit", vec2(x + 306, y + 4), colTextDim, FontSmall)
+    y += 34
+    if maps.len == 0:
+      ui.text("No TrenchBroom import is recorded in this level: type the scale it was imported at",
+              vec2(x, y), colTextDim, FontSmall)
+      y += 18
+    elif maps.len == 1:
+      let note = if a.rescaleFromMap == maps[0].file: &"{maps[0].file} is at {maps[0].scale:g} now"
+                 else: &"{maps[0].file} is at {maps[0].scale:g} now (Now was typed)"
+      ui.text(ui.ellipsize(note, innerW, FontSmall), vec2(x, y), colTextDim, FontSmall)
+      y += 18
+    else:
+      ui.text("Maps in the level, at the scale each is at now: Now comes from the one picked",
+              vec2(x, y), colTextDim, FontSmall)
+      y += 20
+      for i, m in maps:
+        if ui.radioButton("rescale.map." & $i, vec2(x + 8, y), &"{m.file}   {m.scale:g}",
+                          a.rescaleFromMap == m.file):
+          a.rescaleFromMap = m.file
+          a.rescaleMapPick()
+        y += 24
+      y -= 2
+  let k = a.rescaleK
+  if a.rescaleBy == 1:
+    proc num(v: float): string =
+      result = formatFloat(v, ffDecimal, 6)
+      result.trimZeros()
+    ui.text(if k > 0: &"The level becomes {num(k)} times its size ({num(k * 100)}%)" else: "",
+            vec2(x, y), colTextDim, FontSmall)
+    y += 18
+  y += 12
+  # About what.
+  ui.text("Anchor (the point that stays where it is)", vec2(x, y), colTextDim, FontSmall)
+  y += 20
+  let one = a.selection.len == 1
+  for i, label in ["World origin", "Corner of the level", "Selected object"]:
+    if ui.radioButton("rescale.anchor." & $i, vec2(x + i.float32 * 170, y), label, a.rescaleAnchor == i,
+                      enabled = i != 2 or one or a.rescaleAnchor == 2):
+      a.rescaleAnchor = i
+      a.rescaleError = ""
+  y += 30
+  if a.rescaleAnchor == 1:
+    const Sides = [("X", "Min", "Max"), ("Y", "Bottom", "Top"), ("Z", "Min", "Max")]
+    var cx = x + 8
+    for i, (axis, low, high) in Sides:
+      ui.text(axis, vec2(cx, y + 3), colText)
+      cx += 16
+      if ui.radioButton(&"rescale.corner.{i}.0", vec2(cx, y), low, not a.rescaleCorner[i]):
+        a.rescaleCorner[i] = false
+      cx += 30 + ui.textSize(low).x
+      if ui.radioButton(&"rescale.corner.{i}.1", vec2(cx, y), high, a.rescaleCorner[i]):
+        a.rescaleCorner[i] = true
+      cx += 46 + ui.textSize(high).x
+    y += 28
+  else: y += 4
+  let anchor = a.rescaleAnchorAt
+  ui.text(ui.ellipsize(anchor.text, innerW, FontSmall), vec2(x, y),
+          if anchor.ok: colTextDim else: colWarning, FontSmall)
+  y += 30
+  for line in ["Geometry and furniture are scaled, their textures with them. Characters, weapons, doors,",
+               "consoles, turrets and the rest keep their size and move with the level. Trigger volumes,",
+               "sounds' boxes, lights' reach and patrol paths follow. Hidden and locked parts are rescaled too."]:
+    ui.text(line, vec2(x, y), colTextDim, FontSmall)
+    y += 17
+  let bty = box.y + box.h - 46
+  if a.rescaleError.len > 0:
+    ui.text(ui.ellipsize(a.rescaleError, innerW, FontSmall), vec2(x, bty - 22), colError, FontSmall)
+  var choice = ""
+  if ui.textButton("rescale.ok", rect(box.x + box.w - 200, bty, 88, 30), "Rescale", primary = true) and
+     not a.busy: choice = "ok"
+  if ui.textButton("rescale.cancel", rect(box.x + box.w - 104, bty, 88, 30), "Cancel") or
+     (ui.window.buttonPressed[KeyEscape] and ui.focusId.len == 0 and choice.len == 0): choice = "cancel"
+  ui.sk.popLayer()
+  ui.captured = true
+  if choice == "ok":
+    if not (k >= MinRescale and k <= MaxRescale):
+      a.rescaleError = if a.rescaleBy == 1: "Type both scales" else: &"The factor goes from {MinRescale:g} to {MaxRescale:g}"
+    elif k == 1: a.rescaleError = "That's the size it is: nothing to rescale"
+    elif not anchor.ok: a.rescaleError = anchor.text
+    else:
+      a.rescaleOpen = false
+      a.rescaleError = ""
+      ui.focusId = ""
+      discard a.rescaleLevel(k, anchor.at)
+      if a.rescaleBy == 1:
+        a.rescaleMapPick()
+        if a.rescaleFromMap.len == 0: a.rescaleFrom = a.rescaleTo
+      else: a.rescaleFactor = 1
+  elif choice == "cancel":
+    a.rescaleOpen = false
+    ui.focusId = ""
+  if a.rescaleOpen: discard ui.tabNavigate(firstStop)
 
 proc drawSkyImport*(a: App) =
   ## After Import custom sky...: a row per picture with the side it goes on.

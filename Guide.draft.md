@@ -89,6 +89,20 @@ header that names it:
 - **Face** (faces or pieces): the UV view, texture shift, scale and rotation, Face and
   World align, flips and 90° turns, script id, shade, tint, unlit, emissive and surface flags.
 
+Every value made of several numbers that isn't a color has a lock by its name: Position,
+Rotation and Scale, a door's Center, a sound's Box Min and Max, a trigger volume's Size, a
+decal's DecalScale, a patrol point's Point (or X, Y and Z), a particle emitter's Offset X,
+Y and Z and Drift's DirX, DirY and DirZ (on the X row), the Face tab's Shift and Scale, and
+the tool strip's x y z fields. Locked, changing one of its numbers in any way (typed,
+worked out, the wheel, Up/Down) scales the others with it, so their ratio holds: a 20 40
+20 trigger volume given X 30 becomes 30 60 30. With several objects selected each keeps its
+own ratio. The handles that change the same value keep it too: a locked Size or Box Min/Max
+when dragging a volume's face, a locked Scale with the furniture scale gizmo, a locked Face
+Scale in the UV view. A number at 0 can't set a ratio: changing it changes only it (unless
+they're all 0: they stay alike). A lock is for that field of every object, and is kept
+between sessions. In a tool strip field, changing one of the numbers scales the others;
+change several at once and they're taken as typed.
+
 #### UV view
 
 With one face selected, the top of the Face page shows it from the front with its texture
@@ -130,7 +144,10 @@ front.
 
 Ctrl+1. Layers as a tree (geometry and each object type, with counts). Open a layer to
 see its groups, pieces and objects; click, Ctrl+click and Shift+click select,
-double-click focuses. Eye and lock icons hide and lock. Groups are folders inside their
+double-click focuses. Eye and lock icons hide and lock. Whatever is hidden (here, with
+View > Hide selection or Isolate, or a whole layer) stays out of the game: Build leaves it
+out, Bake light ignores it, and the project keeps it hidden next time it's opened.
+Groups are folders inside their
 layer: clicking one selects the group, and a member's row opens the groups around it so
 the member alone is selected. A selection made in the views opens the folders it is in.
 A Particle object unfolds to the classes its effect spawns, nested; these aren't objects
@@ -182,7 +199,7 @@ edit as you make it, and particles that a trigger volume's Entry or Inside scrip
 Ready-to-use entities in collapsible groups, with a search field. Drag one into a view,
 or click to place it. Built in: a generic object of each type, the game's characters
 (players, enemies, TCTF, civilians, with their usual team and weapon), weapons,
-power-ups, turrets and particles (lights, fire, steam, sparks, weather, decals).
+power-ups, turrets, particles (lights, fire, steam, sparks, weather) and decals.
 Furniture, consoles, doors and triggers come from the entity library, which the
 browser's button builds from the game files (about 15 s, into
 `~/.local/share/catwalk/library/`, on Windows `%LOCALAPPDATA%\catwalk\library\`). It starts with the Warehouse's (level 1); each
@@ -191,7 +208,7 @@ triggers too, in the same few seconds that extract its textures. The game has no
 furniture classes: each piece is level geometry linked to its object, so the library
 keeps that geometry and its textures, and placing one adds them to the level.
 
-**File > Import > Models as furniture...** brings in your own models the same way: OBJ
+**File > Import > Models...** brings in your own models the same way: OBJ
 (with its MTL), glTF (.gltf, .glb), Collada (.dae) and binary FBX files, from Blender or
 anywhere else. Pick the files in the window that opens; each model becomes one piece of
 furniture where the view looks (several go side by side), standing on its bottom: a meter becomes 10 Oni units (Konoko is about 17
@@ -201,6 +218,13 @@ furniture needs nothing from Arklite in the game; a material with no texture kee
 color as the faces' tint. Faces Oni can't take whole (bent or dented polygons) are cut
 into triangles. The model gets a plain light from above until you bake the level's
 lights.
+
+Under **Import as**, pick **Level geometry** instead to make the model part of the level
+itself: its faces are edited one by one like any other (retexture, clip, cut with
+brushes), and in the game it hides what's behind it, so Oni skips drawing that. Furniture
+never hides anything, so a large model (a building, a big rock, a wall) is better as level
+geometry, and small props are better as furniture, which moves, turns and scales as one
+object. Oni draws at most 8192 faces at once: past that, faces start disappearing.
 
 Imported models also stay in the Entity Browser, in the Imported models group, to place
 again in this level or any other (they're kept in `~/.local/share/catwalk/imported/`, on
@@ -212,11 +236,26 @@ texture names, placing the model adds its own as `_2` and uses that.
 
 Turn on **Credits** in the import window to type or paste the models' credit, such as
 `"Model" (link) by Author is licensed under Creative Commons Attribution (link).`. The
-project's `Third-party licenses.txt` then lists it under `Model: <furniture class>` for as
-long as the model is in the level: delete the furniture and its entry goes (the Console
+project's `Third-party licenses.txt` then lists it under `Model: <name>` for as
+long as the model is in the level: delete the furniture (or every face of a model imported
+as level geometry) and its entry goes (the Console
 says so), undo and it comes back. Your own lines in that file, after a blank line, stay as
 they are, and so does an entry you edit. Build copies the file next to the level, so it
 ships with the map. The credit stays with the model in the Entity Browser too.
+
+**File > Import > TrenchBroom map...** adds a map made in TrenchBroom (a .map file) to the
+level, where the map has it. Every brush comes in as a Catwalk brush with its textures
+lined up as in TrenchBroom, groups stay groups and linked groups stay linked, so an edit
+inside one copy still reaches the others. Brushes on a layer hidden in TrenchBroom start
+hidden, so they stay out of the game until you show them (View > Show all), and a layer
+marked "Omit from export" is left out.
+**Scale** sets how many Oni units one TrenchBroom unit becomes: at 0.25, the 16-unit grid
+becomes 4 and a Quake-sized player 14 units tall (Konoko is 17). Textures are found the way
+TrenchBroom finds them, in the map's game folder, then next to the map; pick a **Textures
+folder** to look there first. A texture that isn't found comes in as a checkerboard
+under its own name. Tool textures work as in Quake: skip, nodraw, caulk and clip faces are
+invisible but solid; hint, origin and trigger faces are invisible and let everything
+through.
 
 **Run > Add-Ons > High-to-Low Poly Converter...** makes models with fewer faces: pick
 the models, how many of their triangles to keep, and the OBJ to write (its textures are
@@ -240,6 +279,30 @@ asks once more; pieces from an earlier split are replaced, and any other file st
 piece whose name is taken gets `_2`). Tick **Import** to place all the pieces as
 furniture right away, side by side, with their credit if you give one.
 
+**Run > Add-Ons > Model Resizer...** saves models at another size, as OBJs with their
+textures copied next to them; several models go into one folder, each as
+`<name>_resized.obj`. **Resize by** a **Percent**, or to a **Height**, **Width** (X) or
+**Depth** (Z) in Oni units: the other sides follow, so the model keeps its shape. Konoko
+is 17.15 units tall. The models are listed under the field with their size now and after.
+Picking Height, Width or Depth starts at the first model's own. Writing over a file asks
+once more. Tick **Import** to place the results as furniture right away, with their credit
+if you give one. Furniture already in the level resizes with its **Scale** in Properties.
+
+**Run > Add-Ons > Level Rescale...** makes the whole level bigger or smaller, hidden and
+locked parts too, in one step you can undo. **Scale by** a **Factor** (0.5 halves the level),
+or by **TrenchBroom map scale**: a map imported with File > Import > TrenchBroom map keeps
+the scale it was imported at, so for a map imported at 0.075 that you want at 0.05, type
+0.05 in **New** and the level is scaled from 0.075 to 0.05, not by 0.05 again. With several
+maps in the level, pick the one **Now** comes from; for a map imported before Catwalk kept
+its scale, type the scale you imported it at. The **Anchor** is the point that stays where
+it is: the **World origin**, a **Corner of the level** (the box around what's visible; pick
+the low or high side of X, Y and Z), or the **Selected object** when one object is selected.
+The geometry and furniture are scaled, their textures with them. Characters, weapons,
+doors, consoles, turrets and the rest keep their size and move with the level, so they
+stay where they were in it. Trigger volumes, sounds' boxes, lights' reach and patrol paths
+follow, and so do a game level's AI rooms when you build. The views keep showing the same
+spot.
+
 The first time a level is open, Catwalk loads what it takes from the game in the
 background while you work: the entity library, then level 0's skies, particles and
 sounds, one at a time (about a minute in all, once per computer). The status bar shows
@@ -255,6 +318,43 @@ weapons, power-ups, turrets, doors, furniture, consoles and triggers), as Trench
 does. Particles show a still frame of what they emit (glows, fire, smoke, sparks,
 decals). The library build renders these previews, by itself the first time they're
 needed.
+
+
+### Decals
+
+A decal is a picture the game lays on a wall, floor or ceiling: a sign, a crack, a
+scorch mark. In the level file it's a Particle whose class draws a decal, but Catwalk
+keeps decals apart: they have their own heading in the Entity Browser, their own Decal
+layer on the Map panel (hide it and Build leaves them out), their own entry in the
+Gizmos menu and their own color.
+
+Dropped on a surface, a decal turns to face it, upright, a unit off it. On a floor or
+ceiling it lines up with the world axes, the way up that reads upright from where you
+look (a floor's top away from the camera, a ceiling's toward it).
+Hold Alt while dragging it to keep it where it is and turn it about its normal: its top
+points toward the mouse, in the rotate tool's steps. Let go of Alt and it follows the
+mouse again, keeping the turn. The game looks
+for the decal's surface along its -Y, at most 10 units away, and lays the picture where
+it hits: the gizmo shows that stretch as a box, and the picture's place on the surface as
+a rectangle around it; a click or a paint selection anywhere on the picture or that box
+picks the decal. A yellow box means there's no surface within reach (or it has the No
+decals flag), so the game draws nothing; Build lists those under Issues. DecalScale is
+half the decal's width and height. The 3D views draw decals' pictures whether Realtime
+preview is on or off: in the game they're part of the walls, and they cost about as much.
+
+A decal takes its wall's light, as in the game: each spot of it is as bright and colored
+as the wall under it (the wall's baked corner colors, with their Unlit and tint), so a sign
+in a dark corridor is dark. The game reads that light once, when it makes the decal at the
+level's start, so animated lights don't change it. A class with **Full bright decal**
+(Appearance) ignores the light, and so does any decal in the Unlit render mode. The class's
+Tint doesn't color a decal: the game draws the wall's light in its place. View > Render >
+**Unlit decals** shows every decal at full brightness, to see them clearly in a dark spot
+(photos still show them lit).
+
+File > Import > Decal images... (or the button at the bottom of the Entity Browser)
+makes a decal from each picture you pick (PNG, JPG, BMP, GIF, QOI, PPM, TGA, DDS,
+TIFF). They're the project's own, under Imported decals, 10 units across to begin with,
+in the picture's shape. See-through pixels stay see-through.
 
 ### Texture Browser and Texture Collections
 
@@ -601,7 +701,7 @@ no tool active:
 | Shift+double-click, Shift+Alt+double-click | All faces of a piece, connected coplanar faces (Shift+Alt with one face selected: see below) |
 | Alt+click, Alt+drag, Alt+double-click | With one face selected: copy its texture, flags, tint and alignment to the clicked face, to every face the mouse passes over while the button is held, or to the whole piece (Alt+Ctrl: texture only; Alt+Shift: the alignment wraps around corners, and a drag turns it along curved strips) |
 | Drag the selection | Move (Alt: vertically in 3D, Shift: lock to one axis, Ctrl: duplicate first) |
-| Ctrl+drag | Paint select (Ctrl+Shift, with no face selected: faces) |
+| Ctrl+drag | Paint select (Ctrl+Shift, with no face selected: faces; started on a decal, only decals join) |
 | Shift+drag with faces selected | Paint more faces into the selection |
 | Ctrl+Shift+drag with faces selected | Cut them in two with a line parallel to the edge nearest the mouse, through every selected face the line crosses; dragged out past the edge instead, it adds a new face on the same plane, its texture running on, and so does every other selected face's open edge at the same distance. The piece stops being a brush: its faces stay separate, but CSG and removing corners no longer work on it. With Multisurface snapping on (toolbar, Edit menu), the line snaps to another selected face's parallel edge when it comes within 10 pixels of it, shown in cyan |
 | Drag with nothing selected | Draw a brush in the chosen shape. 2D: its depth comes from the last selection. 3D: on the surface under the mouse, one grid step high; Alt changes the height, Shift makes it square, Shift+Alt a cube. |

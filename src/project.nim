@@ -23,9 +23,9 @@
 
 import std/[os, osproc, json, strutils, strtabs, algorithm, sets, times, tables, uri, strformat, xmltree, xmlparser, sequtils]
 import vmath
-import jobs, geometry, geomops, objtemplates, levelobjects, pictures, skyconvert, skyfit, skygrade, tga
+import jobs, geometry, geomops, collada, objtemplates, levelobjects, pictures, skyconvert, skyfit, skygrade, tga
 export skygrade
-import fieldtypes, ambients, textmatch, credits
+import fieldtypes, ambients, textmatch, credits, bsldefs, bslparse, bslx, texanim, texfilter
 export RecordingPrefix, splitRecording
 from mcp import DefaultMcpPort
 when defined(windows): import std/winlean
@@ -103,6 +103,8 @@ type
                                             ## (Refresh and live editing read it again).
     credits*: OrderedTable[string, Credit]  ## Imported models' credits by furniture class
                                             ## (credits.nim: Third-party licenses.txt lists those in the level).
+    texFilters*: Table[string, TexFilter]   ## Scan lines over textures (texfilter.nim), by texture
+                                            ## name: Build writes those on into texfilters.bin.
     preview*: bool            ## A throwaway copy of a game level, opened to look at (not saved
                               ## in project.json): Save asks for a project folder, Build is off.
 
@@ -651,6 +653,79 @@ proc logPath*(p: Project): string = p.dir / "build" / "last-job.log"
 proc bnvDae*(p: Project): string = p.envDir / p.envName & "_bnv.dae"
 proc geometryPath*(p: Project): string = p.dir / "geometry.json"
 proc lightsPath*(p: Project): string = p.dir / "lights.xml"
+
+const
+  HiddenFile* = "hidden.json"
+  GeometryLayer* = "GEOM"       ## The Map panel's Geometry layer (its other layers are object tags).
+
+type HiddenState* = object
+  ## What's hidden besides pieces (geometry.json keeps those): objects by "TAG:id",
+  ## and the Map panel's hidden layers. Build leaves all of it out.
+  objects*: HashSet[string]
+  layers*: HashSet[string]
+  locked*: HashSet[string]    ## Objects locked on the Map panel ("TAG:id"); Build ignores it.
+  shown*: HashSet[string]     ## Objects shown on their own in a hidden layer ("TAG:id"): built.
+
+proc hiddenKey*(tag: string, id: int): string = tag & ":" & $id
+
+proc leftOut*(h: HiddenState, tag: string, id: int): bool =
+  ## Whether Build leaves this object out: it is hidden, or its layer is and it
+  ## isn't shown on its own.
+  let key = hiddenKey(tag, id)
+  key in h.objects or (tag in h.layers and key notin h.shown)
+
+proc leftOut*(h: HiddenState, o: LevelObject): bool =
+  ## leftOut for an object of the level: decals go by the Decals layer.
+  let key = hiddenKey(o.tag, o.id)
+  key in h.objects or (o.layer in h.layers and key notin h.shown)
+
+proc loadHidden*(dir: string): HiddenState =
+  ## <project>/hidden.json; nothing hidden when there's none. Raises when it
+  ## can't be read, so Build never builds what was meant to stay out.
+  let path = dir / HiddenFile
+  if not fileExists(path): return
+  try:
+    let j = parseFile(path)
+    for e in j{"objects"}.getElems:
+      let k = e.getElems
+      if k.len == 2: result.objects.incl hiddenKey(k[0].getStr, k[1].getInt)
+    for e in j{"layers"}.getElems: result.layers.incl e.getStr
+    for e in j{"locked"}.getElems:
+      let k = e.getElems
+      if k.len == 2: result.locked.incl hiddenKey(k[0].getStr, k[1].getInt)
+    for e in j{"shown"}.getElems:
+      let k = e.getElems
+      if k.len == 2: result.shown.incl hiddenKey(k[0].getStr, k[1].getInt)
+  except CatchableError as e:
+    raise newException(IOError, "could not read " & path & ": " & e.msg)
+
+proc loadHidden*(p: Project): HiddenState = loadHidden(p.dir)
+
+proc saveHidden*(dir: string, objects: seq[(string, int)], layers: seq[string],
+                 locked: seq[(string, int)] = @[], shown: seq[(string, int)] = @[]): bool =
+  ## Writes hidden.json, or removes it when nothing is hidden or locked. True
+  ## when that changed the file.
+  let path = dir / HiddenFile
+  if objects.len == 0 and layers.len == 0 and locked.len == 0 and shown.len == 0:
+    if not fileExists(path): return false
+    removeFile(path)
+    return true
+  var objs = newJArray()
+  for (tag, id) in objects: objs.add %*[tag, id]
+  var j = %*{"version": 1, "objects": objs, "layers": layers}
+  if locked.len > 0:
+    var lk = newJArray()
+    for (tag, id) in locked: lk.add %*[tag, id]
+    j["locked"] = lk
+  if shown.len > 0:
+    var sh = newJArray()
+    for (tag, id) in shown: sh.add %*[tag, id]
+    j["shown"] = sh
+  let text = pretty(j)
+  if fileExists(path) and readFile(path) == text: return false
+  writeFile(path, text)
+  true
+
 proc hasGeometry*(p: Project): bool = fileExists(p.geometryPath)
 proc baseTexturesPath*(p: Project): string = p.dir / "base-textures.txt"
 proc classesDir*(p: Project): string = p.dir / "classes"
@@ -703,6 +778,10 @@ proc save*(p: Project) =
     "customTextures": p.customTextures,
     "adoptedTextures": p.adoptedTextures, "textureCollections": p.textureCollections, "textureSources": p.textureSources,
     "textureOrigins": p.textureOrigins,
+    "textureFilters": (block:
+      var j = newJObject()
+      for n, f in p.texFilters: j[n] = f.toJson
+      j),
     "credits": (block:
       var j = newJObject()
       for cls, c in p.credits: j[cls] = %*{"text": c.text, "file": c.file}
@@ -747,6 +826,9 @@ proc openProject*(dir: string): Project =
   let origins = j{"textureOrigins"}
   if origins != nil and origins.kind == JObject:
     for k, v in origins: result.textureOrigins[k] = v.getStr
+  let tf = j{"textureFilters"}
+  if tf != nil and tf.kind == JObject:
+    for k, v in tf: result.texFilters[k] = texFilterFrom(v)
   let cr = j{"credits"}
   if cr != nil and cr.kind == JObject:
     for k, v in cr:
@@ -781,7 +863,7 @@ proc savePoints*(p: Project): seq[int] =
   ## Save points the level's scripts handle ("if (save_point eq N)" and the like).
   var found: HashSet[int]
   for f in walkDirRec(p.dir / "IGMD"):
-    if not f.endsWith(".bsl"): continue
+    if not (f.endsWith(".bsl") or f.endsWith(".bslx")): continue
     for digits in savePointNumbers(readFile(f)):
       try:
         let n = parseInt(digits)
@@ -1049,12 +1131,16 @@ proc textureSteps(c: Config, p: Project, n: int, src: string): seq[Step] =
     commandFiles("Extracting textures of level " & $n, proc(): FileCommand =
       (c.splitArgs("-extract:dae", src / "env"), globOni(src / "oni", "AKEV"))),
     action("Collecting textures of level " & $n, proc() =
+      var moved: seq[string]
       for sub in [("images", p.imagesDir), ("markers", p.markersDir)]:
         createDir(sub[1])
         for f in walkFiles(src / "env" / sub[0] / "*.tga"):
           let name = f.extractFilename
           if not name.startsWith("bnv_grid") and not fileExists(sub[1] / name):
             moveFile(f, sub[1] / name)
+            if sub[0] == "images": moved.add name.splitFile.name
+      # The animated ones' frames (the TGA is only the first).
+      if moved.len > 0: discard extractLevelAnims(c.gameData, n, p.imagesDir, moved)
       removeDir(src))]
 
 proc newLevelJob*(c: Config, folder, title: string, textureLevels: seq[int], sky: string,
@@ -1114,6 +1200,36 @@ proc levelTexturesDir*(n: int): string =
 
 proc levelTexturesReady*(n: int): bool = fileExists(levelTexturesDir(n) / ".done")
 
+const AnimMarker* = ".anim"   ## In a texture folder: its animated textures' frames were looked for.
+
+proc ensureLevelAnims*(c: Config, n: int) =
+  ## A level's texture cache from before animated textures: their frames, once.
+  let dir = levelTexturesDir(n)
+  if not levelTexturesReady(n) or fileExists(dir / AnimMarker): return
+  try:
+    discard extractLevelAnims(c.gameData, n, dir)
+    writeFile(dir / AnimMarker, "")
+  except CatchableError: discard
+
+proc ensureProjectAnims*(c: Config, p: Project, collectionDirs: seq[string]) =
+  ## A project's textures from before animated textures, once: a game level's
+  ## project reads its own level's frames; any other texture takes a collection's
+  ## frames when its TGA is the same picture.
+  let marker = p.imagesDir / AnimMarker
+  if not dirExists(p.imagesDir) or fileExists(marker): return
+  try:
+    if not p.scratch and p.levelNumber > 0:
+      discard extractLevelAnims(c.gameData, p.levelNumber, p.imagesDir)
+    for f in walkFiles(p.imagesDir / "*.tga"):
+      if readTexAnim(f).frames > 1: continue
+      for d in collectionDirs:
+        let src = d / f.extractFilename
+        if fileExists(animDir(src) / "anim.json") and fileExists(src) and readFile(src) == readFile(f):
+          copyTexAnim(src, f)
+          break
+    writeFile(marker, "")
+  except CatchableError: discard
+
 proc levelTextureSteps(c: Config, n: int): seq[Step] =
   # A proc per level: closures made in a loop would share its variable.
   let dat = c.gameData / "level" & $n & "_Final.dat"
@@ -1129,6 +1245,8 @@ proc levelTextureSteps(c: Config, n: int): seq[Step] =
       for f in walkFiles(src / "env" / "images" / "*.tga"):
         if not f.extractFilename.startsWith("bnv_grid"): moveFile(f, dir / f.extractFilename)
       removeDir(src)
+      discard extractLevelAnims(c.gameData, n, dir)
+      writeFile(dir / AnimMarker, "")
       writeFile(dir / ".done", ""))]
 
 proc levelTexturesJob*(c: Config, levels: seq[int], logPath: string): Job =
@@ -1235,6 +1353,170 @@ proc importTexturesJob*(c: Config, p: Project, files: seq[string],
     p.save()
     onDone(names[]))
   newJob("Importing textures", p.logPath, all)
+
+# --- decals from pictures ---------------------------------------------------------
+# A picture becomes a decal class of the project: its texture TXMPCW_DC_<NAME>
+# in oni/ (packed with the level as is), and the class d_CW_<NAME> in classes/
+# (new, so Build packs it as an edited class, d_CW_<NAME>_cw). The class is the
+# game's decal class layout (every stock decal is d_WH_DCTRBND but for its name
+# and texture). decals/ keeps the fitted picture, a preview and <TEX>.json.
+
+const
+  DecalTexturePrefix* = "CW_DC_"
+  DecalClassPrefix* = "d_CW_"
+  MaxDecalTextureName = 31   ## P3tAppearance.instance is 32 bytes.
+  DecalWidth* = 10'f32
+    ## An imported decal's width (or height, if taller) in world units, to begin with.
+  DecalClassXml = """<?xml version="1.0" encoding="utf-8"?>
+<Oni>
+    <Particle Name="$1">
+        <Options>
+            <Lifetime>0</Lifetime>
+            <DisableDetailLevel>Never</DisableDetailLevel>
+            <Decorative>true</Decorative>
+            <CollideWithWalls>false</CollideWithWalls>
+            <CollideWithChars>false</CollideWithChars>
+            <InitiallyHidden>false</InitiallyHidden>
+            <DrawAsSky>false</DrawAsSky>
+            <DontAttractThroughWalls>false</DontAttractThroughWalls>
+            <ExpireOnCutscene>false</ExpireOnCutscene>
+            <DieOnCutscene>false</DieOnCutscene>
+            <LockPositionToLink>false</LockPositionToLink>
+            <CollisionRadius>0</CollisionRadius>
+            <AIDodgeRadius>0</AIDodgeRadius>
+            <AIAlertRadius>0</AIAlertRadius>
+            <FlyBySoundName />
+        </Options>
+        <Properties>
+            <HasVelocity>false</HasVelocity>
+            <HasOrientation>false</HasOrientation>
+            <HasPositionOffset>false</HasPositionOffset>
+            <HasAttachmentMatrix>false</HasAttachmentMatrix>
+            <HasUnknown>false</HasUnknown>
+            <HasDecalState>true</HasDecalState>
+            <HasTextureStartTick>false</HasTextureStartTick>
+            <HasTextureTick>false</HasTextureTick>
+            <HasDamageOwner>false</HasDamageOwner>
+            <HasContrailData>false</HasContrailData>
+            <HasLensFlareState>false</HasLensFlareState>
+            <HasAttractor>false</HasAttractor>
+            <HasCollisionCache>false</HasCollisionCache>
+        </Properties>
+        <Appearance>
+            <DisplayType>Decal</DisplayType>
+            <TexGeom>$2</TexGeom>
+            <Invisible>false</Invisible>
+            <IsContrailEmitter>false</IsContrailEmitter>
+            <ScaleToVelocity>false</ScaleToVelocity>
+            <Scale>1</Scale>
+            <UseSeparateYScale>false</UseSeparateYScale>
+            <YScale>1</YScale>
+            <Rotation>0</Rotation>
+            <Alpha>1</Alpha>
+            <XOffset>0</XOffset>
+            <XShorten>0</XShorten>
+            <UseSpecialTint>false</UseSpecialTint>
+            <Tint>255 255 255</Tint>
+            <FadeOutOnEdge>false</FadeOutOnEdge>
+            <OneSidedEdgeFade>false</OneSidedEdgeFade>
+            <EdgeFadeMin>0</EdgeFadeMin>
+            <EdgeFadeMax>0.5</EdgeFadeMax>
+            <MaxContrailDistance>0</MaxContrailDistance>
+            <LensFlare>false</LensFlare>
+            <LensFlareDistance>0</LensFlareDistance>
+            <LensFlareFadeInFrames>0</LensFlareFadeInFrames>
+            <LensFlareFadeOutFrames>0</LensFlareFadeOutFrames>
+            <DecalFullBrightness>false</DecalFullBrightness>
+            <MaxDecals>100</MaxDecals>
+            <DecalFadeFrames>60</DecalFadeFrames>
+            <DecalWrapAngle>60</DecalWrapAngle>
+        </Appearance>
+        <Attractor>
+            <Target>None</Target>
+            <Selector>Distance</Selector>
+            <Class />
+            <MaxDistance>150</MaxDistance>
+            <MaxAngle>30</MaxAngle>
+            <AngleSelectMin>3</AngleSelectMin>
+            <AngleSelectMax>20</AngleSelectMax>
+            <AngleSelectWeight>3</AngleSelectWeight>
+        </Attractor>
+        <Variables />
+        <Emitters />
+        <Events />
+    </Particle>
+</Oni>
+"""
+
+type ImportedDecal* = object
+  cls*, texture*: string
+  source*: string       ## The picture it was made from.
+  half*: Vec2           ## DecalScale new objects get: half its width and height.
+
+proc decalsDir*(p: Project): string = p.dir / "decals"
+
+proc importedDecals*(p: Project): seq[ImportedDecal] =
+  ## The project's decals made from pictures, by name.
+  if not dirExists(p.decalsDir): return
+  for f in walkFiles(p.decalsDir / "*.json"):
+    try:
+      let j = parseFile(f)
+      let d = ImportedDecal(cls: j["class"].getStr, texture: j["texture"].getStr, source: j{"source"}.getStr,
+                            half: vec2(j["half"][0].getFloat.float32, j["half"][1].getFloat.float32))
+      if fileExists(p.particlePath(d.cls)): result.add d
+    except CatchableError: discard
+  result.sort(proc(x, y: ImportedDecal): int = cmpIgnoreCase(x.cls, y.cls))
+
+proc importDecalsJob*(c: Config, p: Project, files: seq[string],
+                      onDone: proc(classes: seq[string])): Job =
+  ## Pictures become decal classes (see DecalClassXml). A name already taken,
+  ## by a texture or a class, gets _2, _3...
+  var made = new seq[string]
+  proc steps(i: int, file: string): seq[Step] =
+    let work = p.buildDir / "decal-import" / $i
+    var tga = new string
+    var format = new string
+    result = pictureSteps(c, file.extractFilename, file, work / "read", proc(f: string) =
+      let img = readPicture(f)
+      let base = safeName(file)[0 ..< min(safeName(file).len, MaxDecalTextureName - DecalTexturePrefix.len)]
+      var name = base
+      var n = 2
+      proc taken(nm: string): bool =
+        let tex = DecalTexturePrefix & nm
+        fileExists(p.oniDir / "TXMP" & tex & ".oni") or fileExists(p.imagesDir / tex & ".tga") or
+          fileExists(p.particlePath(DecalClassPrefix & nm)) or fileExists(originalParticlePath(DecalClassPrefix & nm))
+      while taken(name):
+        let suffix = "_" & $n
+        name = base[0 ..< min(base.len, MaxDecalTextureName - DecalTexturePrefix.len - suffix.len)] & suffix
+        inc n
+      let tex = DecalTexturePrefix & name
+      let cls = DecalClassPrefix & name
+      createDir(p.decalsDir)
+      createDir(work)
+      # The game's sides are powers of 2; the decal keeps the picture's shape.
+      let (w, h) = fittedSize(img.width, img.height)
+      let fitted = img.resized(w, h)
+      tga[] = work / tex & ".tga"
+      writeTga(tga[], fitted)
+      copyFile(tga[], p.decalsDir / tex & ".tga")
+      writePreviewPng(p.decalsDir / tex & ".png", img, 144)
+      # As the game's decals: 16 bits, with 4 of alpha if any pixel shows through.
+      format[] = if fitted.seeThrough: "bgra4444" else: "bgr555"
+      let long = max(img.width, img.height).float32
+      let half = vec2(DecalWidth / 2 * img.width.float32 / long, DecalWidth / 2 * img.height.float32 / long)
+      createDir(p.classesDir)
+      writeFile(p.particlePath(cls), DecalClassXml % [cls, tex])
+      writeFile(p.decalsDir / tex & ".json", pretty(%*{"class": cls, "texture": tex,
+        "source": file.absolutePath, "half": [half.x, half.y]}))
+      made[].add cls)
+    result.add command("Packing " & file.extractFilename, proc(): seq[string] =
+      createDir(p.oniDir)
+      c.splitArgs("-create:txmp", p.oniDir, "-format:" & format[], "-large", tga[]))
+    result.add action("Cleaning up", proc() = removeDir(work))
+  var all: seq[Step]
+  for i, file in files: all.add steps(i, file)
+  all.add action("Done", proc() = onDone(made[]))
+  newJob("Importing decals", p.logPath, all)
 
 proc needsOniSplit*(picture: string): bool =
   ## A picture only OniSplit reads (DDS, TIFF): it's converted by a job.
@@ -1396,6 +1678,71 @@ proc oniLinks*(file, tag: string): seq[string] =
     if name.len > 0 and name notin result: result.add name
     i = data.find(tag, j)
 
+proc animFlagNames(a: TexAnim): string =
+  ## OniSplit's names for the texture flags that say how it plays (TXMP +0x88
+  ## bits 6, 7, 8, 14).
+  var names: seq[string]
+  if a.pingPong: names.add "AnimBackToBack"
+  if a.randomFrame: names.add "AnimRandom"
+  if a.randomStart: names.add "AnimUseLocalTime"
+  if a.dontAnimate: names.add "AnimIgnoreGlobalTime"
+  names.join("  ")
+
+proc animatedTextureSteps(c: Config, p: Project, outDir, work: string): seq[Step] =
+  ## The textures OniSplit made from a TGA with frames beside it (texanim.nim)
+  ## hold only that first frame: each is made again from OniSplit's own XML of
+  ## it (format, flags) with the frames, their speed and how they play. Only
+  ## textures the game doesn't have (level 0 in anim.json): Build leaves the
+  ## game's out, and the game's own copy, animated, is used.
+  let xml = work / "xml"
+  let made = work / "made"
+  let todo = new seq[(string, string)]   # (TXMP OniSplit wrote, the texture's TGA)
+  @[action("Finding animated textures", proc() =
+      todo[].setLen 0
+      for d in [xml, made]:
+        if dirExists(d): removeDir(d)
+      for f in walkFiles(outDir / "TXMP*.oni"):
+        let tga = p.imagesDir / decodeUrl(f.splitFile.name)[4 .. ^1] & ".tga"
+        # One from a game level stays out of the package (dropGameTextures): the
+        # game lends its own, frames and all (Arklite's [textures] levels).
+        let a = readTexAnim(tga)
+        if a.frames > 1 and a.level == 0: todo[].add (f, tga)),
+    commandFiles("Reading animated textures", proc(): FileCommand =
+      (c.splitArgs("-extract:xml", xml), todo[].mapIt(it[0]))),
+    action("Adding animation frames", proc() =
+      for (f, tga) in todo[]:
+        let x = xml / f.splitFile.name & ".xml"
+        if not fileExists(x): raise newException(IOError, "OniSplit wrote no XML for " & f.extractFilename)
+        let a = readTexAnim(tga)
+        var s = readFile(x)
+        let flags = animFlagNames(a)
+        if flags.len > 0:
+          let i = s.find("</Flags>")
+          if i < 0: raise newException(ValueError, "no Flags in " & x)
+          s.insert("  " & flags, i)
+        var images = ""
+        for k in 1 ..< a.frames:
+          let name = f.splitFile.name & "_frame" & $k & ".tga"
+          copyFile(framePath(tga, k), xml / name)
+          images &= "\n        <Image>" & name & "</Image>"
+        let last = s.rfind("</Image>")
+        let first = s.find("<Image>")
+        if last < 0 or first < 0: raise newException(ValueError, "no Image in " & x)
+        s.insert(images, last + "</Image>".len)
+        s.insert("<Speed>" & $a.ticks & "</Speed>\n        ", first)
+        writeFile(x, s)),
+    commandFiles("Writing animated textures", proc(): FileCommand =
+      (c.splitArgs("-create", made), todo[].mapIt(xml / it[0].splitFile.name & ".xml"))),
+    action("Packing animated textures", proc() =
+      if todo[].len == 0: return
+      for (f, _) in todo[]:
+        let src = made / f.extractFilename
+        if not fileExists(src): raise newException(IOError, "OniSplit made no " & f.extractFilename)
+        copyFile(src, f)
+      let log = open(p.logPath, fmAppend)
+      log.writeLine $todo[].len & " animated textures: " & todo[].mapIt(it[1].splitFile.name).join(", ")
+      log.close())]
+
 proc findTxmp(dirs: openArray[string], name: string): string =
   ## The exported file of TXMP instance `name` (case ignored); "" if none.
   let k = name.toLowerAscii
@@ -1414,6 +1761,50 @@ proc copyInstanceUpper(src, dir: string) =
     for i, ch in own: data[at + i] = ch.toUpperAscii
   writeFile(dir / src.splitFile.name.toUpperAscii & ".oni", data)
 
+proc builtObjects(p: Project, h: HiddenState): seq[LevelObject] =
+  ## The objects Build puts in the level: the hidden ones left out.
+  if not dirExists(p.objectsDir): return
+  for o in loadObjects(p.objectsDir)[1]:
+    if not h.leftOut(o): result.add o
+
+proc leftOutCodes(p: Project, h: HiddenState): HashSet[int32] =
+  ## The ObjectIds of the hidden objects that own level geometry (appstate.objectCode).
+  if not dirExists(p.objectsDir): return
+  for o in loadObjects(p.objectsDir)[1]:
+    let t = GunkTypes.getOrDefault(o.tag, 0)
+    if t != 0 and h.leftOut(o): result.incl int32((t shl 24) or (o.id and 0xffffff))
+
+proc hidesGeometry(p: Project, h: HiddenState): bool =
+  ## Whether something hidden takes faces out of the level's geometry, so a game
+  ## level's environment has to be rebuilt even with its geometry unedited.
+  GeometryLayer in h.layers or p.leftOutCodes(h).len > 0
+
+proc builtGeometry(p: Project, h: HiddenState, log = false): BuiltGeometry =
+  ## geometry.json as Build makes the level from it: without hidden pieces, the
+  ## geometry of hidden objects, or any of it with the Geometry layer hidden.
+  ## log: say in the build log what was left out.
+  result =
+    if p.hasGeometry: loadGeometry(p.geometryPath).withoutHidden(p.leftOutCodes(h), GeometryLayer in h.layers)
+    else: BuiltGeometry(geo: Geometry())
+  if not log: return
+  var parts: seq[string]
+  if GeometryLayer in h.layers: parts.add "all geometry (the Geometry layer)"
+  elif result.hiddenPieces > 0: parts.add $result.hiddenPieces & " piece(s)"
+  var objs = 0
+  if dirExists(p.objectsDir):
+    for o in loadObjects(p.objectsDir)[1]:
+      if h.leftOut(o): inc objs
+  if fileExists(p.lightsPath):
+    for o in loadObjectFile(p.lightsPath)[1]:
+      if h.leftOut(o): inc objs
+  if objs > 0: parts.add $objs & " object(s)"
+  let layers = toSeq(h.layers).filterIt(it != GeometryLayer).sorted
+  if layers.len > 0: parts.add "layer(s) " & layers.join(", ")
+  if parts.len > 0:
+    let f = open(p.logPath, fmAppend)
+    f.writeLine "left out because they're hidden: " & parts.join("; ")
+    f.close()
+
 type DoorBuild = ref object
   ids: Table[int32, int32]   ## OniSplit's door ObjectId -> Catwalk's.
   wanted: seq[string]        ## Door textures neither the project nor the library has.
@@ -1423,7 +1814,7 @@ proc doorSource(p: Project, dir: string, d: DoorBuild): string =
   ## what OniSplit makes them from in dir/shared (its search folder). Returns
   ## the XML's path; "" when the level has no doors.
   if not dirExists(p.objectsDir): return
-  let (_, objs) = loadObjects(p.objectsDir)
+  let objs = p.builtObjects(p.loadHidden)
   var doors: seq[LevelObject]
   for o in objs:
     if o.tag == "DOOR": doors.add o
@@ -1499,9 +1890,9 @@ proc clampedGameTextures(gameData: string, first: int, names: HashSet[string]): 
       let flags = d.le32(dataAt + d.le32(0x40 + x.desc * 20 + 4).int - 8 + 0x88)
       if (flags and 0xc) != 0: result[key] = ((flags and 4) != 0, (flags and 8) != 0)
 
-proc fitClampedTextures(c: Config, p: Project, model: Geometry) =
+proc fitClampedTextures(c: Config, p: Project, model: Geometry, faceIds: seq[int]) =
   ## The game's non-repeating textures get UVs in 0..1 (fitClampedUvs); faces
-  ## that can't be are listed under Issues.
+  ## that can't be are listed under Issues, by faceIds (the editor's face numbers).
   var names: HashSet[string]
   for f in model.faces:
     if f.verts.len >= 3 and not f.texture.startsWith("_marker"): names.incl f.texture.toUpperAscii
@@ -1511,18 +1902,23 @@ proc fitClampedTextures(c: Config, p: Project, model: Geometry) =
   if wrong.len == 0: return
   let f = open(p.logPath, fmAppend)
   for fi in wrong:
-    f.writeLine &"warning: face {fi}: {model.faces[fi].texture} doesn't repeat in the game, and this face's " &
+    f.writeLine &"warning: face {faceIds[fi]}: {model.faces[fi].texture} doesn't repeat in the game, and this face's " &
                 "texture reaches past one picture (or across its edge): the game stretches the picture's edge " &
                 "pixels there. Fit the texture to the face"
   f.close()
 
-proc logFaceProblems(p: Project, model: Geometry) =
+proc logFaceProblems(p: Project, model: Geometry, faceIds: seq[int]) =
   ## One "<severity>: face N, corner K: ..." line per problem face; the Issues
   ## list turns them into links that put the corner under the vertex tool.
+  ## faceIds: each model face's number in the editor (Build's model leaves hidden
+  ## faces out, so its own numbers differ).
   let probs = model.faceProblems
   if probs.len == 0: return
   let f = open(p.logPath, fmAppend)
-  for fp in probs: f.writeLine &"{fp.severity}: {fp.faceRef}: {fp.text}"
+  for fp in probs:
+    var fp = fp
+    fp.face = faceIds[fp.face]
+    f.writeLine &"{fp.severity}: {fp.faceRef}: {fp.text}"
   f.close()
 
 proc vertexLightPath(p: Project): string = p.buildDir / "vertexlight.bin"
@@ -1540,10 +1936,13 @@ iterator lightsWithAmbients(p: Project, firstId: int): (XmlNode, XmlNode) =
   ## lightAmbients and lightEvents both count through this, so the ids agree.
   if fileExists(p.lightsPath):
     let objs = parseXml(readFile(p.lightsPath)).child("Objects")
+    let hidden = p.loadHidden
     if objs != nil:
       var id = firstId
       for o in objs:
         if o.kind != xnElement or o.tag notin LightTags: continue
+        let lightId = try: parseInt(o.attr("Id")) except ValueError: 0
+        if hidden.leftOut(o.tag, lightId): continue   # hidden: not in the level
         let s = lightAmbientSound(o, id)
         if s != nil: inc id
         yield (o, s)
@@ -1598,8 +1997,20 @@ proc particlePositions(p: Project): Table[int, Vec3] =
   for o in loadObjects(p.objectsDir)[1]:
     if o.tag == "PART": result[o.id] = o.pos
 
-proc projectSpins(p: Project, model: Geometry): seq[SpinGroup] =
-  spinGroups(model, p.dir / "groups.json", p.particlePositions)
+proc projectSpins(p: Project, full: Geometry, built: BuiltGeometry, h: HiddenState): seq[SpinGroup] =
+  ## The spinning groups, with the faces of built.geo (Build's geometry). Each
+  ## turns around the center of all of it, hidden parts too, as the editor shows
+  ## it: hiding a fan's blade doesn't move its axle.
+  result = spinGroups(full, p.dir / "groups.json", p.particlePositions)
+  for s in result.mitems:
+    s.faces = s.faces.filterIt(built.newIndex[it] >= 0).mapIt(built.newIndex[it])
+    s.particles = s.particles.filterIt(not h.leftOut("PART", it))
+
+proc builtSpins(p: Project, h: HiddenState): seq[SpinGroup] =
+  ## projectSpins from geometry.json.
+  if not p.hasGeometry: return
+  let full = loadGeometry(p.geometryPath)
+  p.projectSpins(full, full.withoutHidden(p.leftOutCodes(h), GeometryLayer in h.layers), h)
 
 proc writeAnims(p: Project, model, built: Geometry) =
   ## vertexlight.bin, when the level has animated corners or light sounds. built
@@ -1633,10 +2044,13 @@ proc scratchSteps(c: Config, p: Project, work, geo: string): seq[Step] =
   result = @[
     action("Writing geometry", proc() =
       if dirExists(geo): removeDir(geo)
-      model = if p.hasGeometry: loadGeometry(p.geometryPath) else: Geometry()
-      logFaceProblems(p, model)
-      fitClampedTextures(c, p, model)
-      let spins = p.projectSpins(model).filterIt(it.faces.len > 0)
+      let hidden = p.loadHidden
+      let built = p.builtGeometry(hidden, log = true)
+      model = built.geo
+      logFaceProblems(p, model, built.oldIndex)
+      fitClampedTextures(c, p, model, built.oldIndex)
+      let full = if p.hasGeometry: loadGeometry(p.geometryPath) else: Geometry()
+      let spins = p.projectSpins(full, built, hidden).filterIt(it.faces.len > 0)
       let spinXml = writeSpinSource(model, spins, geo / "src", p.imagesDir, p.markersDir)
       if spins.len > 0:
         model = model.withoutSpinning(spins)
@@ -1672,7 +2086,8 @@ proc scratchSteps(c: Config, p: Project, work, geo: string): seq[Step] =
       if missing.len > 0:
         raise newException(ValueError, "door textures not in the game data: " & missing.join(", "))),
     command("Building level", proc(): seq[string] =
-      c.splitArgs("-create:level", geo / "out", levelXml)),
+      c.splitArgs("-create:level", geo / "out", levelXml))] &
+    animatedTextureSteps(c, p, geo / "out", geo / "anim") & @[
     # Geometry owned by objects (furniture, consoles, triggers): OniSplit doesn't
     # link it, so the quads' ObjectId and the ONLV's object quad lists are put
     # in afterwards, as for rebuilt game levels.
@@ -1742,7 +2157,7 @@ proc scratchSteps(c: Config, p: Project, work, geo: string): seq[Step] =
       var missing: seq[string]
       var untextured = 0
       if p.hasGeometry:
-        for fc in loadGeometry(p.geometryPath).faces:
+        for fc in p.builtGeometry(p.loadHidden).geo.faces:
           if markerMaterial(fc).len > 0: continue
           if fc.texture == "NONE": inc untextured
           elif fc.texture.toLowerAscii notin known and fc.texture notin missing: missing.add fc.texture
@@ -1796,6 +2211,7 @@ proc scriptFog*(p: Project): tuple[fog: Fog, far: float32, file: string, found: 
   result = (DefaultFog, DefaultFarPlane, "", false)
   var files: seq[string]
   for f in walkFiles(p.dir / "IGMD" / p.envName / "*.bsl"): files.add f
+  for f in walkFiles(p.dir / "IGMD" / p.envName / "*.bslx"): files.add f
   files.sort
   for f in files:
     var s: string
@@ -1840,13 +2256,14 @@ proc startOnLoad(p: Project, igmd: string) =
              &"\tgl_fog_red={fogText(p.fog.color[0])}\n\tgl_fog_green={fogText(p.fog.color[1])}\n" &
              &"\tgl_fog_blue={fogText(p.fog.color[2])}\n\tgl_fog_start={fogText(p.fog.start)}\n" &
              &"\tgl_fog_end={fogText(p.fog.finish)}\n"
-  let objs = p.objectsDir / "BINACJBOParticle.xml"
-  if fileExists(objs) and ("<Tag>" & AutoStartTag & "</Tag>") in readFile(objs):
+  let autoStart = p.builtObjects(p.loadHidden).anyIt(
+    it.tag == "PART" and it.node.xpath("OSD/Tag").str.strip == AutoStartTag)
+  if autoStart:
     line.add "\n\t# Added by Catwalk: particles placed to run from the start.\n\tparticle " &
              AutoStartTag & " do start\n"
   # A level's physics objects don't exist until a script creates them.
   if p.hasGeometry:
-    let spins = p.projectSpins(loadGeometry(p.geometryPath)).filterIt(it.faces.len > 0)
+    let spins = p.builtSpins(p.loadHidden).filterIt(it.faces.len > 0)
     if spins.len > 0:
       line.add "\n\t# Added by Catwalk: the spinning groups.\n"
       for s in spins: line.add &"\tobj_create {s.scriptId}\n"
@@ -1869,6 +2286,58 @@ proc startOnLoad(p: Project, igmd: string) =
         return
   createDir(igmd)
   writeFile(igmd / "catwalk_main.bsl", "func void main(void)\n{" & line & "}\n")
+
+proc buildBslx(c: Config, p: Project, igmd: string) =
+  ## Turns the level's .bslx into the plain .bsl the game reads (the .bslx copies go), or
+  ## stops the Build on their errors; warnings go to the build log.
+  if not dirExists(igmd): return
+  var files: seq[string]
+  for f in walkFiles(igmd / "*"): files.add f
+  files.sort
+  var srcs: seq[BslxSource]
+  var plain: seq[(string, seq[string])]
+  var idx: ProjectIndex
+  proc index(path: string, decls: seq[Decl]) =
+    for d in decls:
+      if d.isFunc:
+        if d.name notin idx.funcs: idx.funcs[d.name] = DeclRef(file: path, decl: d)
+      elif d.name notin idx.globals: idx.globals[d.name] = DeclRef(file: path, decl: d)
+  for f in files:
+    let lower = f.toLowerAscii
+    if not (lower.endsWith(".bsl") or lower.endsWith(".bslx")): continue
+    let lines = readFile(f).replace("\r\n", "\n").split('\n')
+    if lower.endsWith(".bslx"):
+      srcs.add BslxSource(path: f, lines: lines)
+      index(f, scanBslxDecls(lines))
+    else:
+      plain.add (f, lines)
+      index(f, scanDecls(lines, lexBsl(lines)))
+  if srcs.len == 0: return
+  let defs = loadBslDefs(oniExePath(c.aeDir))
+  let res = compileBslx(srcs, plain, defs, idx)
+  var errors, warnings: seq[string]
+  for u in res.units:
+    for d in u.an.diags:
+      let at = u.path.extractFilename & ":" & $(d.line + 1) & ": " & d.msg
+      if d.error: errors.add at else: warnings.add at
+  let log = open(p.logPath, fmAppend)
+  if defs.error.len > 0: log.writeLine "bslx: " & defs.error & " (the game's commands unchecked)"
+  for w in warnings: log.writeLine "bslx warning: " & w
+  if errors.len > 0:
+    for e in errors: log.writeLine "bslx error: " & e
+    log.close()
+    raise newException(IOError, $errors.len & " error(s) in the .bslx scripts: " &
+                       errors[0 ..< min(errors.len, 5)].join("; "))
+  for u in res.units:
+    for (name, text) in u.files:
+      if fileExists(igmd / name) and not srcs.anyIt(it.path.changeFileExt("").extractFilename & ".bsl" == name):
+        log.close()
+        raise newException(IOError, name & " is both a .bsl of the level and what " &
+                           u.path.extractFilename & " becomes: rename one")
+      writeFile(igmd / name, text.replace("\n", "\r\n"))
+    removeFile(u.path)
+  log.writeLine $srcs.len & " .bslx file(s) built into plain .bsl"
+  log.close()
 
 proc explainObjectError(output: string): string =
   ## OniSplit reports a bad object field as a .NET stack trace naming only the
@@ -1960,7 +2429,7 @@ proc writeConsoleScripts(p: Project, igmd: string) =
   ## run: each shows the console's page.
   if not dirExists(p.objectsDir): return
   var s = ""
-  for o in loadObjects(p.objectsDir)[1]:
+  for o in p.builtObjects(p.loadHidden):
     if o.consoleMessage.len == 0: continue
     let name = o.consoleMessageName
     s.add &"func void {name}(string ai_name)\n{{\n\ttext_console {name}\n}}\n\n"
@@ -2171,7 +2640,7 @@ proc usedRecordings(p: Project): HashSet[string] =
   var files: seq[string]
   for sub in [p.classesDir, p.objectsDir, p.dir / "IGMD"]:
     for f in walkDirRec(sub):
-      if f.endsWith(".xml") or f.endsWith(".bsl"): files.add f
+      if f.endsWith(".xml") or f.endsWith(".bsl") or f.endsWith(".bslx"): files.add f
   if fileExists(p.lightsPath): files.add p.lightsPath
   for f in files:
     for m in readFile(f).findWordsWithPrefix(RecordingPrefix, {'A'..'Z', 'a'..'z', '0'..'9', '_', '.', '-'}):
@@ -2316,9 +2785,11 @@ proc classSources(p: Project, dir: string): seq[string] =
   let edited = p.editedClasses
   if edited.len > 0: createDir(dir)
   var placed: seq[string]
+  let hidden = p.loadHidden
   let partList = p.objectsDir / "BINACJBOParticle.xml"
   if fileExists(partList):
-    for o in loadObjectFile(partList)[1]: placed.add o.node.xpath("OSD/Class").str.strip
+    for o in loadObjectFile(partList)[1]:
+      if not hidden.leftOut(o): placed.add o.node.xpath("OSD/Class").str.strip
   let (particleFiles, particleNames) = p.particleSources(dir, placed)
   result.add particleFiles
   # Ambient light sounds join the Sound list, numbered after every object.
@@ -2338,10 +2809,21 @@ proc classSources(p: Project, dir: string): seq[string] =
     # Lists with Catwalk's own fields (RespawnTime, ActivationMessage, Scale) go through a
     # copy without them.
     let addSounds = lightSounds.len > 0 and f.extractFilename == "BINACJBOSound.xml"
-    if not renameChars and not renameParts and not addSounds and not hasEditorFields(readFile(f)):
+    # Hidden objects (or a hidden layer's) stay out of the level: a copy without them.
+    let (file, all) = loadObjectFile(f)
+    let objs = all.filterIt(not hidden.leftOut(it))
+    let dropHidden = objs.len < all.len
+    if not renameChars and not renameParts and not addSounds and not dropHidden and
+       not hasEditorFields(readFile(f)):
       result.add f
       continue
-    let (file, objs) = loadObjectFile(f)
+    if dropHidden and file.list != nil:
+      for o in all:
+        if hidden.leftOut(o):
+          for k in 0 ..< file.list.len:
+            if file.list[k] == o.node:
+              file.list.delete(k)
+              break
     if addSounds and file.list != nil:
       for n in lightSounds: file.list.add n
       lightSoundsAdded = true
@@ -2527,21 +3009,31 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
 
   if p.scratch:
     steps.add scratchSteps(c, p, work, geo)
-  elif p.geometryEdited and p.hasGeometry:
+  elif p.hasGeometry and (p.geometryEdited or p.hidesGeometry(p.loadHidden)):
     var model: Geometry
     var levelXml = ""
     var linked: tuple[linked, faces: int, ids: seq[int32], built: Geometry]
     steps.add @[
       action("Writing geometry", proc() =
         if dirExists(geo): removeDir(geo)
-        model = loadGeometry(p.geometryPath)
-        logFaceProblems(p, model)
-        fitClampedTextures(c, p, model)
-        let rooms = if fileExists(p.bnvDae): @[p.bnvDae] else: @[]
+        let built = p.builtGeometry(p.loadHidden, log = true)
+        model = built.geo
+        logFaceProblems(p, model, built.oldIndex)
+        fitClampedTextures(c, p, model, built.oldIndex)
+        var rooms = if fileExists(p.bnvDae): @[p.bnvDae] else: @[]
+        if rooms.len > 0 and model.origMoved:
+          # Level Rescale scaled the level: its AI rooms go in scaled the same way.
+          let scaled = geo / "rooms" / p.bnvDae.extractFilename
+          rescaledDae(p.bnvDae, scaled, model.origScaleNow, model.origOffset)
+          let f = open(p.logPath, fmAppend)
+          f.writeLine &"AI rooms scaled by {model.origScaleNow:g} (Level Rescale): {scaled}"
+          f.close()
+          rooms = @[scaled]
         levelXml = writeLevelSource(model, geo / "src", p.envName, p.builtSky, p.imagesDir,
                                     p.markersDir, rooms)),
       command("Building environment", proc(): seq[string] =
-        c.splitArgs("-create:level", geo / "out", levelXml)),
+        c.splitArgs("-create:level", geo / "out", levelXml))] &
+      animatedTextureSteps(c, p, geo / "out", geo / "anim") & @[
       command("Reading environment back", proc(): seq[string] =
         c.splitArgs("-extract:xml", geo / "xml", geo / "out" / akevName)),
       # OniSplit links ghosts and door frames to TXMP_marker_* but doesn't write
@@ -2588,6 +3080,11 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
         c.splitArgs("-extract:xml", geo / "orig", p.oniDir / akevName, p.oniDir / onlvName)),
       action("Remapping level links", proc() =
         let orig = importAkevXml(geo / "orig" / "AKEV" & p.envName & ".xml")
+        if model.origMoved:
+          # Level Rescale moved the door frames: match them where they are now.
+          let (s, t) = (model.origScaleNow, model.origOffset)
+          for q in orig.points.mitems:
+            q = vec3((q.x * s + t.x).float32, (q.y * s + t.y).float32, (q.z * s + t.z).float32)
         let r = remapLevelLinks(orig, linked.built, linked.ids,
                                 geo / "orig" / "ONLV" & p.envName & ".xml")
         let f = open(p.logPath, fmAppend)
@@ -2634,7 +3131,7 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
       # Items with their own respawn time, for Arklite (matched by type and position).
       var respawn: seq[string]
       if dirExists(p.objectsDir):
-        for o in loadObjects(p.objectsDir)[1]:
+        for o in p.builtObjects(p.loadHidden):
           let e = o.respawnEntry
           if e.len > 0: respawn.add e
       if respawn.len > 0:
@@ -2649,15 +3146,22 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
       elif fileExists(outDir / LicensesFile): removeFile(outDir / LicensesFile)
       # Particles in spinning groups, also for Arklite.
       let spinning = writeSpinParticles(
-        p.projectSpins(if p.hasGeometry: loadGeometry(p.geometryPath) else: Geometry()),
+        p.builtSpins(p.loadHidden),
         outDir / "spinparticles.bin")
       if spinning > 0:
         let f = open(p.logPath, fmAppend)
         f.writeLine $spinning & " spinning particles (spinparticles.bin, turned by Arklite)"
         f.close()
+      # Scan lines over textures (texfilter.nim), drawn by Arklite.
+      let filtered = writeTexFilters(p.texFilters, outDir / "texfilters.bin")
+      if filtered.len > 0:
+        let f = open(p.logPath, fmAppend)
+        f.writeLine $filtered.len & " filtered textures (texfilters.bin, drawn by Arklite): " & filtered.join(", ")
+        f.close()
       let igmd = p.dir / "IGMD"
       if dirExists(outDir / "IGMD"): removeDir(outDir / "IGMD")
       if dirExists(igmd): copyTree(igmd, outDir / "IGMD")
+      buildBslx(c, p, outDir / "IGMD" / p.envName)
       startOnLoad(p, outDir / "IGMD" / p.envName)
       writeConsoleScripts(p, outDir / "IGMD" / p.envName))]
   steps.add then

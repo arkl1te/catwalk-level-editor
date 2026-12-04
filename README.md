@@ -22,6 +22,7 @@ Catwalk's aim is to make Oni levels as easy to build as Quake maps.
 - **Your own models as furniture** (OBJ, glTF, Collada, FBX), kept in the Entity Browser with their credits.
 - **A High-to-Low Poly Converter** that takes faces out of detailed models, keeping their textures in place and round shapes round.
 - **A Model Splitter** that saves each object of a model pack as its own model, centered and standing on its base.
+- **A Model Resizer** that brings models to Oni's scale, by a percent or to a height, width or depth.
 - **Every object's fields** in Properties: characters, flags, triggers, consoles, sounds and the rest, with lists of the values the game knows.
 - **Character and particle classes** edited for this level only, with a live particle preview in the views.
 - **Textures**: the game's own by collection (menu backgrounds too), and your own pictures up to 1024×1024.
@@ -29,6 +30,7 @@ Catwalk's aim is to make Oni levels as easy to build as Quake maps.
 - **Baked lighting** from point, spot and directional lights, with soft shadows, light that bounces off the walls, lights that pulse, flicker or break down (and can make a sound when they do), face tints, and faces that glow and light their surroundings.
 - **Music and sounds**: the game's music, any single recording, your own sounds and your own ambient sounds.
 - **A script editor** for Oni's BSL that knows the game's commands and the level's objects.
+- **.bslx scripts**: BSL with switch, enum, const, structs, `?:`, `&&` and a safe `return`, built into plain BSL.
 - **Claude Code can drive it** through an optional MCP server.
 
 Hold Ctrl, Shift or Alt and the status bar shows what else you can do. Try right-clicking everything, too!

@@ -176,12 +176,13 @@ proc evalField(old, typed: string): string =
 
 const KeyShare = 0.42'f32   ## Properties rows: the name column's share of the width.
 
-proc propName(a: App, name: string, x, y, w: float32, tip = ""): Rect =
-  ## A property row's name, in the left column; returns its value's rect.
+proc propName(a: App, name: string, x, y, w: float32, tip = "", indent = 0'f32): Rect =
+  ## A property row's name, in the left column; returns its value's rect. indent
+  ## moves the name in (a row that belongs to the one above), not the value.
   let ui = a.ui
   let kw = w * KeyShare
-  let lr = rect(x, y, kw, 26)
-  ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), lr, colTextDim, FontSmall)
+  let lr = rect(x + indent, y, kw - indent, 26)
+  ui.textIn(ui.ellipsize(name, kw - indent - 6, FontSmall), lr, colTextDim, FontSmall)
   if tip.len > 0: ui.tip(lr, tip)
   rect(x + kw, y, w - kw, 26)
 
@@ -5351,6 +5352,9 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
   let p = a.proj
   let h = a.filterHeight(name)
   let hf = h.float
+  const
+    Fx = 14'f32    # The effects, indented under the filter's heading,
+    Sub = 28'f32   # and each effect's rows under its on/off row.
   var yy = y
   a.propGroup("Filter · " & name, x, yy, w)
   var cur = TexFilter(lines: defaultLines(h), sweep: defaultSweep(h))
@@ -5370,12 +5374,11 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
     let k = "tf." & name & (if isSweep: ".sweep" else: ".lines")
     proc setE(f: var TexFilter, change: proc(e: var FilterEffect)) =
       if isSweep: change(f.sweep) else: change(f.lines)
-    let vr = a.propName(what, x, yy, w, (if isSweep:
-      "One line that crosses the texture, then waits before the next pass. "
-    else:
-      "Evenly spaced lines that drift along the texture. ") &
+    let tip = (if isSweep: "One line that crosses the texture, then waits before the next pass. "
+               else: "Evenly spaced lines that drift along the texture. ") &
       "On the texture (" & name & "): every face, decal and model that uses it shows it, here and " &
-      "in the game (Arklite draws it).")
+      "in the game (Arklite draws it)."
+    let vr = a.propName(what, x, yy, w, tip, Fx)
     var on = e.on
     if ui.checkbox(k & ".on", vec2(vr.x, yy + 2), "", on):
       let v = on
@@ -5383,7 +5386,7 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
         setE(f, proc(e: var FilterEffect) = e.on = v))
     yy += 30
     if not e.on: continue
-    let dr = a.propName("Direction", x, yy, w, "Down: from the picture's top to its bottom. Up: the other way.")
+    let dr = a.propName("Direction", x, yy, w, "Down: from the picture's top to its bottom. Up: the other way.", Sub)
     let picked = a.dropdown(k & ".dir", dr, (if e.down: "Down" else: "Up"), @["Down", "Up"])
     if picked >= 0:
       let d = picked == 0
@@ -5392,7 +5395,7 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
     yy += 30
     proc num(label, key, tip: string, value, scale, step, lo, hi: float, decimals: int,
              setv: proc(e: var FilterEffect, v: float)) =
-      let r = a.propName(label, x, yy, w, tip)
+      let r = a.propName(label, x, yy, w, tip, Sub)
       var v = value * scale
       if ui.numberField(key, r, v, step, lo, hi, decimals, live = true):
         let nv = v / scale
@@ -5434,7 +5437,7 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
           else:
             p.texFilters = before.texFilters
             p.save())
-      let cr = a.propName("Color", x, yy, w, "The line's color, mixed in by the layer mode")
+      let cr = a.propName("Color", x, yy, w, "The line's color, mixed in by the layer mode", Sub)
       let ev = ui.colorField(cid, cr, a.fieldText[cid], target)
       if eeCommitted in ev:
         let (ok, c) = parseColor(a.fieldText[cid])
@@ -5447,14 +5450,14 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
     var modes: seq[string]
     for m in FilterBlend: modes.add FilterBlendNames[m]
     let mr = a.propName("Layer mode", x, yy, w, "How the line's color mixes with the texture: Normal paints it " &
-      "over, Add brightens, Multiply darkens, Screen lightens, Overlay adds contrast, Difference inverts")
+      "over, Add brightens, Multiply darkens, Screen lightens, Overlay adds contrast, Difference inverts", Sub)
     let mp = a.dropdown(k & ".blend", mr, FilterBlendNames[e.blend], modes)
     if mp >= 0:
       let m = FilterBlend(mp)
       edit(what & " layer mode", "", proc(f: var TexFilter) =
         setE(f, proc(e: var FilterEffect) = e.blend = m))
     yy += 30
-  y = yy
+  y = yy + 8   # (apart from the rows after it)
 
 proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
   ## Properties for objects (the selection, or what the lock keeps): the type

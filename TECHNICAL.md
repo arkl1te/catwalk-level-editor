@@ -113,9 +113,10 @@ Hiding or showing is an unsaved change, so Build (which saves first) always sees
   changes may need room edits that Catwalk can't do yet. Empty levels get one room per
   floor face. Nothing links the rooms yet, so AI may not path from one floor to another.
 - Empty levels have no save point to start from.
-- File > Import map from AE lists the numbered levels in GameDataFolder that no original
-  level has and that hold a level (an ONLV), named from level 0's ONLD, as Arklite's
-  Custom Game does. A built copy takes the map's textures from its level file at play
+- File > Import map from AE, and the welcome screen's Maps from AE packages under Copy of
+  an Oni level, list the numbered levels in GameDataFolder that no original level has and
+  that hold a level (an ONLV), named from level 0's ONLD, as Arklite's Custom Game does.
+  The list is cached while those files keep their names, sizes and times. A built copy takes the map's textures from its level file at play
   time (level.ini `[textures]`), so players need that AE map installed too. A sky of the
   map's own (not one of level 0's) is kept in `<project>/levelsky/<sky>/` for the views
   and for graded copies.

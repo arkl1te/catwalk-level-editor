@@ -1195,7 +1195,7 @@ proc keepUnsnapped(g: Geometry, verts: openArray[int32], raw: var HashSet[int32]
         raw.incl verts[a]
         raw.incl verts[b]
 
-proc writeDae(path: string, g: Geometry, faces: seq[int], imageDir, markerDir: string,
+proc writeDae(path: string, g: Geometry, faces: seq[int], imageOf: proc(name: string): string, markerDir: string,
               spin = SpinGroup()) =
   ## One geometry node; one polylist per material. With a spin the points are
   ## relative to its center and the node carries the turn. Points within
@@ -1223,7 +1223,7 @@ proc writeDae(path: string, g: Geometry, faces: seq[int], imageDir, markerDir: s
   o.add "<asset><unit meter=\"0.1\" name=\"decimeter\"/><up_axis>Y_UP</up_axis></asset>\n"
   o.add "<library_images>\n"
   for m in byMat.keys:
-    let img = if m.startsWith("_marker_"): markerDir / m & ".tga" else: imageDir / m & ".tga"
+    let img = if m.startsWith("_marker_"): markerDir / m & ".tga" else: imageOf(m)
     o.add &"<image id=\"{xmlEsc(m)}_img\"><init_from>{xmlEsc(img)}</init_from></image>\n"
   o.add "</library_images>\n<library_effects>\n"
   for m in byMat.keys:
@@ -1281,7 +1281,8 @@ proc writeDae(path: string, g: Geometry, faces: seq[int], imageDir, markerDir: s
   o.add "<scene><instance_visual_scene url=\"#scene\"/></scene>\n</COLLADA>\n"
   writeFile(path, o)
 
-proc writeSpinSource*(g: Geometry, spins: seq[SpinGroup], dir, imageDir, markerDir: string): string =
+proc writeSpinSource*(g: Geometry, spins: seq[SpinGroup], dir: string, imageOf: proc(name: string): string,
+                      markerDir: string): string =
   ## The spinning groups as an object XML for -create:level; "" with none.
   ## g is the geometry they were found in. Groups of particles alone have none.
   if not spins.anyIt(it.faces.len > 0): return
@@ -1298,7 +1299,7 @@ proc writeSpinSource*(g: Geometry, spins: seq[SpinGroup], dir, imageDir, markerD
       part.name = s.name & "_" & $n
       part.faces = faces
       inc n
-      writeDae(dir / part.name & ".dae", g, faces, imageDir, markerDir, part)
+      writeDae(dir / part.name & ".dae", g, faces, imageOf, markerDir, part)
       x.add &"<Object><ScriptId>{s.scriptId}</ScriptId><Flags>NoCollision</Flags><Physics>Animated</Physics><Import Path=\"{part.name}.dae\">" &
         &"<Animation Name=\"{part.name}\"><Flags>Loop AutoStart</Flags></Animation></Import></Object>\n"
   x.add "</Physics>\n</Oni>\n"
@@ -1312,7 +1313,7 @@ proc textureHasAlpha*(path: string): bool =
     return readTga(readFile(path)).seeThrough
   except CatchableError: discard
 
-proc writeLevelSource*(g: Geometry, dir, envName, sky, imageDir, markerDir: string,
+proc writeLevelSource*(g: Geometry, dir, envName, sky: string, imageOf: proc(name: string): string, markerDir: string,
                        roomDaes: seq[string], objectFiles: seq[string] = @[]): string =
   ## Writes the geometry as .dae files (one per flags/script group) and the
   ## level XML OniSplit -create:level reads. Returns the XML path. objectFiles
@@ -1335,7 +1336,7 @@ proc writeLevelSource*(g: Geometry, dir, envName, sky, imageDir, markerDir: stri
     # after everything solid and sorted, as the viewport does. Without it the
     # face blends in the solid pass, over whatever happens to be drawn yet.
     if markerMaterial(f).len == 0 and not f.texture.startsWith("_marker"):
-      if f.texture notin alphaTex: alphaTex[f.texture] = textureHasAlpha(imageDir / f.texture & ".tga")
+      if f.texture notin alphaTex: alphaTex[f.texture] = textureHasAlpha(imageOf(f.texture))
       if alphaTex[f.texture]: flags = flags or gfTransparent or gfTwoSided
     groups.mgetOrPut((flags, f.scriptId), @[]).add i
   var x = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Oni>\n"
@@ -1345,7 +1346,7 @@ proc writeLevelSource*(g: Geometry, dir, envName, sky, imageDir, markerDir: stri
   for key, faces in groups:
     let file = &"g{n:04}.dae"
     inc n
-    writeDae(dir / file, g, faces, imageDir, markerDir)
+    writeDae(dir / file, g, faces, imageOf, markerDir)
     let (flags, script) = key
     # Properties apply per node (the .dae's single node is "n").
     x.add &"        <Import Path=\"{file}\">\n          <Node Id=\"n\">\n"

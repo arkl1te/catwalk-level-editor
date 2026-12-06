@@ -134,6 +134,10 @@ type
     mapMenu*: bool                     ## Opened on the Map tab's list:
     mapColl*: int32                    ## ...on this collection's row (0: another row),
     mapHome*: int32                    ## ...or on a row in this collection.
+    mapFold*: bool                     ## ...on a row that folds (a layer, collection or group):
+    mapObjs*: seq[LevelObject]         ## ...what it holds, for Select All and Deselect All.
+    mapPieces*: seq[int32]
+    mapGroup*: int32                   ## ...the group's id, on a group's row.
 
   DragPiece* = object
     ## Extrude-type drags: one piece with faces on the dragged face's plane.
@@ -327,10 +331,12 @@ type
     changedAt*: float            ## When a new stamp was first seen (0 = none waiting).
 
   TexCollection* = object
-    ## Textures the Texture Browser can list: the level's own (id "level"), the
-    ## ones imported into the project ("custom"), or another game level's
-    ## ("game:<n>"), level 0's menu pictures ("game:ui"), or a picture file or
-    ## folder's ("path:..."); the last three are copied into the project when first used.
+    ## Textures the Texture Browser can list: a game level's ("game:<n>", the
+    ## level's own among them), level 0's menu pictures ("game:ui"), a picture
+    ## file or folder's ("path:..."), or the ones imported into the project
+    ## ("custom", with any of the project's own no collection has). A game
+    ## level's stay in their collection when used; a picture's are copied into
+    ## the project (the game doesn't have them).
     id*, name*: string
     level*: int                  ## Game level; 0 for the project's own, PictureLevel, UiLevel.
     source*: string              ## The picture file or folder (level -1).
@@ -706,12 +712,14 @@ type
     entityBrowserH*: float32        ## Classes page: the class list's height.
     classListFolded*: bool          ## Classes page: the class list is down to its title.
     classFolded*: HashSet[string]   ## Classes page: folded headings ("c:" or "p:" and the path), for every class.
+    propFolds*: Table[string, bool] ## Properties: headings folded (true) or opened by hand; the others as the page has them.
     splitDrag*: string              ## Divider being dragged.
     splitGrab*: float32
     hintScroll*: float32
     hintScrollKey*: string
     expanded*: HashSet[string]      ## Open layers in the Map tab tree.
     treeAnchor*: int                ## Shift+click range start in the layer tree.
+    treeAnchorKey*: string          ## ...that row's rowKey, so folds opened or shut keep it.
     ctx*: CtxMenu
     fileCache*: FileCache           ## Files tab: folder listings.
     filesOpen*: HashSet[string]     ## Files tab: expanded folders (relative paths).
@@ -2039,6 +2047,29 @@ proc textureFile*(a: App, name: string): string =
   let copy = a.collectionCopy(name)
   if copy.len > 0: return copy
 
+proc migrateLevelCollection(a: App) =
+  ## A project from before "This level" went (id "level"): the game levels
+  ## its own textures come from are enabled in its place, the level's own
+  ## first; what no game level has is under Custom textures.
+  let p = a.proj
+  let at = p.textureCollections.find("level")
+  if at < 0: return
+  p.textureCollections.delete(at)
+  var need: HashSet[string]
+  for t in a.textures:
+    if t notin p.customTextures: need.incl t
+  var ids: seq[string]
+  if not p.scratch: ids.add "game:" & $p.levelNumber
+  for c in a.texCollections:
+    if c.level > 0 and c.id notin ids and c.textures.anyIt(it in need): ids.add c.id
+  var i = at
+  for id in ids:
+    if id notin p.textureCollections and a.texCollections.anyIt(it.id == id):
+      p.textureCollections.insert(id, i)
+      inc i
+  if "custom" notin p.textureCollections: p.textureCollections.insert("custom", i)
+  p.save()
+
 proc refreshCollections*(a: App) =
   ## Rereads what each collection holds; the textures of enabled ones get
   ## thumbnails.
@@ -2052,19 +2083,18 @@ proc refreshCollections*(a: App) =
     ensureLevelAnims(a.cfg, n)
     gameDirs.add levelTexturesDir(n)
   ensureProjectAnims(a.cfg, p, gameDirs)
-  var own, custom: seq[string]
-  for t in a.textures:
-    if t in p.customTextures: custom.add t else: own.add t
-  a.texCollections.add TexCollection(id: "level", name: "This level", dir: p.imagesDir, ready: true, textures: own)
-  a.texCollections.add TexCollection(id: "custom", name: "Custom textures", dir: p.imagesDir, ready: true,
-                                     textures: custom)
   for n in a.cfg.gameLevels:
-    if n == p.levelNumber and not p.scratch: continue
     var c = TexCollection(id: "game:" & $n, name: "Level " & $n, level: n, dir: levelTexturesDir(n),
                           ready: levelTexturesReady(n))
     if c.ready:
       for f in walkFiles(c.dir / "*.tga"): c.textures.add f.splitFile.name
       c.textures.sort
+    elif n == p.levelNumber and not p.scratch:
+      # The level's own, not in the cache yet: its textures, which the import put in env/images.
+      c.dir = p.imagesDir
+      c.ready = true
+      for t in a.textures:
+        if t notin p.customTextures: c.textures.add t
     a.texCollections.add c
   if fileExists(a.cfg.gameData / "level0_Final.dat"):
     # The menu's background pictures: level 0 has them, so every player does.
@@ -2084,6 +2114,18 @@ proc refreshCollections*(a: App) =
       for f in walkFiles(c.dir / "*.tga"): c.textures.add f.splitFile.name
       c.textures.sort
     a.texCollections.add c
+  # The project's own textures: imported ones, and any no collection has (a
+  # level made before textures stayed in their collections keeps its copies,
+  # listed under the collection that has them).
+  var inCollection: HashSet[string]
+  for c in a.texCollections:
+    for t in c.textures: inCollection.incl t
+  var custom: seq[string]
+  for t in a.textures:
+    if t in p.customTextures or t notin inCollection: custom.add t
+  a.texCollections.insert(TexCollection(id: "custom", name: "Custom textures", dir: p.imagesDir, ready: true,
+                                        textures: custom), 0)
+  a.migrateLevelCollection()
   for c in a.texCollections:
     if not c.ready or not dirExists(c.dir / "anim"): continue
     let listed = c.textures.toHashSet
@@ -2104,9 +2146,21 @@ proc enabledTextures*(a: App): seq[(string, int)] =
         for t in c.textures:
           if not seen.containsOrIncl(t): result.add (t, ci)
 
+proc pictureCollectionHas(a: App, name: string): bool =
+  ## A picture file or folder's collection has it (a texture the game doesn't).
+  for c in a.texCollections:
+    if c.level == PictureLevel and c.ready and fileExists(c.dir / name & ".tga"): return true
+
+proc hasTexture*(a: App, name: string): bool =
+  ## The level's own (env/images), or a collection's: what Build can find (project.textureImage).
+  name in a.textures or a.collectionCopy(name).len > 0
+
 proc adoptTexture*(a: App, name: string) =
-  ## A collection's texture was used: the level gets its own copy (Build packs env/images).
+  ## A picture collection's texture was used: the level gets its own copy (the
+  ## game doesn't have it; Build packs env/images). A game level's stays in
+  ## its collection: the views and Build read it there.
   if name in a.textures or a.proj == nil: return
+  if not fileExists(a.texturePath(name)) and not a.pictureCollectionHas(name): return
   let dst = a.texturePath(name)
   try:
     let src = a.textureFile(name)
@@ -2200,7 +2254,7 @@ proc restoreTextures*(a: App) =
        not f.isMarkerFace and not f.isInvisibleFace:
       missing.incl f.texture
   for t in missing:
-    if fileExists(a.texturePath(t)) or a.collectionCopy(t).len > 0:
+    if fileExists(a.texturePath(t)) or a.pictureCollectionHas(t):
       a.adoptTexture(t)
       a.rend.forgetMissingTexture(a.texturePath(t))
 
@@ -2248,8 +2302,15 @@ proc loadThumbnails*(a: App) =
   let sk = a.sk
   if sk.builder == nil: sk.builder = newAtlasBuilderFromAtlas(sk.atlas, sk.image)
   var names = a.textures
+  var listed = names.toHashSet
   for (name, _) in a.enabledTextures:
-    if name notin names: names.add name
+    if not listed.containsOrIncl(name): names.add name
+  # Used lists the level's textures from disabled collections too.
+  if a.geo != nil:
+    for f in a.geo.faces:
+      if f.texture != "NONE" and not f.texture.startsWith("_marker") and not listed.containsOrIncl(f.texture) and
+         a.collectionCopy(f.texture).len > 0:
+        names.add f.texture
   for name in names:
     let key = "tex:" & name
     try:
@@ -2425,6 +2486,8 @@ proc loadLayout*(a: App) =
   a.classListFolded = j{"classListFolded"}.getBool(false)
   if j{"classFolded"} != nil and j["classFolded"].kind == JArray:
     for n in j["classFolded"]: a.classFolded.incl n.getStr
+  if j{"propFolds"} != nil and j["propFolds"].kind == JObject:
+    for k, v in j["propFolds"]: a.propFolds[k] = v.getBool
   # Saved under a new name since step 6 became the default (the old one was mostly 0).
   a.entityPreview = clamp(j{"entityPreviewSize"}.getFloat(a.entityPreview), 0, 1)
   a.texThumb = clamp(j{"texThumb"}.getFloat(a.texThumb), MinTexThumb, MaxTexThumb).float32
@@ -2491,7 +2554,7 @@ proc saveLayout*(a: App) =
     writeFile(layoutPath(), pretty(%*{"layout": $a.layout, "splitX": a.splitX, "splitY": a.splitY,
       "dock": a.dock.toJson, "dockVersion": 3, "textureGroup": a.texGroup,
       "textureGroupsClosed": a.texClosed.toSeq.sorted, "entityBrowserH": a.entityBrowserH,
-      "classListFolded": a.classListFolded, "classFolded": a.classFolded.toSeq.sorted,
+      "classListFolded": a.classListFolded, "classFolded": a.classFolded.toSeq.sorted, "propFolds": a.propFolds,
       "entityPreviewSize": a.entityPreview, "texThumb": a.texThumb, "codeFontSize": a.codeFontSize, "scriptSoundAutoplay": a.scriptSoundAutoplay, "scriptBslPreview": a.scriptBslPreview, "scriptSoundVolume": a.scriptSoundVolume, "entityGroupsOpen": a.browserOpen.toSeq.sorted,
       "soundGroupsOpen": a.soundOpen.toSeq.mapIt($it), "soundUsedOnly": a.soundUsedOnly,
       "flySpeed": a.flySpeed, "renderMode": $a.opts.mode,
@@ -2786,7 +2849,7 @@ proc autoBake*(a: App) =
 proc refreshGeometry*(a: App) =
   if a.geo == nil: return
   let app = a
-  a.rend.setGeometry(a.geo, proc(n: string): string = app.texturePath(n),
+  a.rend.setGeometry(a.geo, proc(n: string): string = app.textureFile(n),
                      proc(fi: int): bool = not app.faceVisible(fi))
 
 proc updateWindowTitle*(a: App) =
@@ -2949,13 +3012,8 @@ proc saveHiddenState(a: App, dir: string): bool =
   try: result = saveHidden(dir, objs, toSeq(a.layerHidden).sorted, locked, shown)
   except CatchableError as e: a.say("Could not save what's hidden: " & e.msg, true)
 
-proc saveProject*(a: App) =
-  if a.proj == nil: return
-  if a.proj.preview:
-    # A preview has no project to save into: ask for one.
-    a.dialog = startDialog(dkSaveFile, "saveas", "Save the preview as a project", a.nextFreeProjectDir())
-    a.say "A preview isn't saved: choose a folder to keep it as a project"
-    return
+proc writeProjectFiles(a: App): int =
+  ## Writes the open level's unsaved changes into its folder; the number of files.
   var n = 0
   for f in a.files:
     if f.dirty:
@@ -2971,8 +3029,25 @@ proc saveProject*(a: App) =
   if a.saveHiddenState(a.proj.dir): inc n
   n += a.scripts.saveAll
   a.proj.save()
+  n
+
+proc saveProject*(a: App) =
+  if a.proj == nil: return
+  if a.proj.preview:
+    # A preview has no project to save into: ask for one.
+    a.dialog = startDialog(dkSaveFile, "saveas", "Save the preview as a project", a.nextFreeProjectDir())
+    a.say "A preview isn't saved: choose a folder to keep it as a project"
+    return
+  let n = a.writeProjectFiles()
   a.cleanAt = a.undoStack.len
   a.say(if n > 0: &"Saved ({n} file(s))" else: "Nothing to save")
+
+proc saveForBuild*(a: App) =
+  ## What Build and Play read: a project is saved; a preview's changes go into its
+  ## throwaway copy, which closing the preview removes (it still counts as unsaved).
+  if a.proj == nil: return
+  if a.proj.preview: discard a.writeProjectFiles()
+  else: a.saveProject()
 
 proc copyName*(base: string, taken: proc(name: string): bool): string =
   ## A free name for a duplicate of base: base itself, then "<base>-Copy2", "-Copy3"...
@@ -4043,8 +4118,8 @@ proc findIssues*(a: App, extra: seq[(Severity, string)] = @[]) =
       let f = g.faces[fi]
       (f.piece >= 0 and f.piece < g.pieces.len and g.pieces[f.piece].hidden) or
         (f.objectId != -1 and f.objectId in hiddenCodes)
-    var known = toHashSet(a.textures)
     var missing: CountTable[string]
+    var found: Table[string, bool]   # Each texture looked up once.
     var untextured = 0
     var firstUntextured = -1
     for i, f in a.geo.faces:
@@ -4057,10 +4132,14 @@ proc findIssues*(a: App, extra: seq[(Severity, string)] = @[]) =
           inc untextured
           if firstUntextured < 0: firstUntextured = i
       elif f.isMarkerFace or f.isInvisibleFace: discard
-      elif f.texture notin known:
+      elif f.texture notin found:
+        found[f.texture] = a.hasTexture(f.texture)
+        if not found[f.texture]: missing.inc f.texture
+      elif not found[f.texture]:
         missing.inc f.texture
     for t, n in missing:
-      a.issues.add Issue(severity: sevWarning, text: &"Texture {t} ({n} faces): no image in env/images", face: -1)
+      a.issues.add Issue(severity: sevWarning, face: -1,
+        text: &"Texture {t} ({n} faces): not in env/images or any Texture Collection: enable the one that has it")
     if untextured > 0:
       # A level made with no textures: they come from Texture Collections.
       a.issues.add Issue(severity: sevWarning, face: firstUntextured,

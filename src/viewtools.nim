@@ -1271,7 +1271,7 @@ proc updatePreview(a: App) =
     if key.len > 0 and key != a.rend.previewKey: g = a.spinPreview.geo
   if key != a.rend.previewKey:
     let app = a
-    a.rend.setPreview(key, g, proc(n: string): string = app.texturePath(n))
+    a.rend.setPreview(key, g, proc(n: string): string = app.textureFile(n))
 
 const DupFlashTime = 0.5  ## Seconds the in-place duplicate flash takes to fade.
 

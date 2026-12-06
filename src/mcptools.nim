@@ -309,8 +309,9 @@ proc listTextures(a: App, j: JsonNode): JsonNode =
   a.needProject()
   let filter = j{"filter"}.getStr.toLowerAscii
   var names: seq[string]
-  for t in a.textures:
-    if filter.len == 0 or filter in t.toLowerAscii: names.add t
+  var seen: HashSet[string]
+  for t in a.textures & a.enabledTextures.mapIt(it[0]):
+    if not seen.containsOrIncl(t) and (filter.len == 0 or filter in t.toLowerAscii): names.add t
   %*{"current": a.currentTexture, "textures": names}
 
 proc createBrush(a: App, j: JsonNode): JsonNode =
@@ -328,7 +329,7 @@ proc createBrush(a: App, j: JsonNode): JsonNode =
   var attr = a.newFaceAttr
   let texture = j{"texture"}.getStr
   if texture.len > 0:
-    if texture notin a.textures: fail "No texture " & texture
+    if not a.hasTexture(texture): fail "No texture " & texture
     attr.texture = texture
   let before = a.geo.clone
   let pc = a.geo.addHull(pts, attr, a.densityFn)
@@ -360,7 +361,7 @@ proc createShapeTool(a: App, j: JsonNode): JsonNode =
   var attr = a.newFaceAttr
   let texture = j{"texture"}.getStr
   if texture.len > 0:
-    if texture notin a.textures: fail "No texture " & texture
+    if not a.hasTexture(texture): fail "No texture " & texture
     attr.texture = texture
   let pieces0 = a.geo.pieces.len
   let err = a.createShape(min(p, q), max(p, q), dir, attr)

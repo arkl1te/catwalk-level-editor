@@ -115,7 +115,7 @@ proc uvLook(a: App, fi: int): UvLook =
       result.lo[i] = min(result.lo[i], q[i])
       result.hi[i] = max(result.hi[i], q[i])
   result.map = g.fitUvAffine(f, result.axes)
-  result.tex = a.texturePath(f.texture)
+  result.tex = a.textureFile(f.texture)
   if f.texture in a.texSizes:
     let (w, h) = a.texSizes[f.texture]
     result.texels = [w.float, h.float]

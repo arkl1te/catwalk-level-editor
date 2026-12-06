@@ -106,7 +106,8 @@ type
     texFilters*: Table[string, TexFilter]   ## Scan lines over textures (texfilter.nim), by texture
                                             ## name: Build writes those on into texfilters.bin.
     preview*: bool            ## A throwaway copy of a game level, opened to look at (not saved
-                              ## in project.json): Save asks for a project folder, Build is off.
+                              ## in project.json): Save asks for a project folder; Build and Play
+                              ## write into the copy and build to CustomLevels/<previewFolder>.
 
 const
   ## Level numbers of the original game. Others in GameDataFolder come from mods.
@@ -520,19 +521,30 @@ proc hasLevel(dat: string): bool =
   except CatchableError: discard
   false
 
+var aeMapCache: tuple[stamp: string, maps: seq[int]]
+
 proc aeMaps*(c: Config): seq[int] =
   ## AE maps: levels an AE package installed in the game folder, numbered
   ## files (level<N>_Final.dat) of no original level, as Arklite's Custom Game
   ## lists them. Only those with the level itself: an add-on whose level isn't
   ## installed leaves a file of its own pieces (Omega Tournament's extra music
-  ## left a level 31 of one texture).
+  ## left a level 31 of one texture). Cached while those files stay the same
+  ## (the welcome screen asks every frame).
+  var files: seq[(int, string)]
+  var stamp = c.gameData & ";"
   for f in walkFiles(c.gameData / "level*_Final.dat"):
     let n = f.extractFilename["level".len .. ^1].split('_')[0]
     if n.len == 0 or n.len > 3 or not n.allCharsInSet(Digits): continue
     let level = n.parseInt
     if level < 1 or level > 126 or level in OriginalLevels: continue
+    try: stamp.add f.extractFilename & " " & $getFileSize(f) & " " & $getLastModificationTime(f).toUnix & ";"
+    except CatchableError: continue
+    files.add (level, f)
+  if aeMapCache.stamp == stamp: return aeMapCache.maps
+  for (level, f) in files:
     if level notin result and f.hasLevel: result.add level
   result.sort
+  aeMapCache = (stamp, result)
 
 var levelEnvCache: tuple[stamp: string, envs: Table[string, int]]
 
@@ -596,13 +608,22 @@ proc projectInfo*(dir: string): tuple[title: string, level: int, scratch: bool] 
   except CatchableError:
     result = (dir.lastPathPart, 0, false)
 
-proc gameTextures(gameData: string, first: int): Table[string, (string, int)] =
-  ## Every texture the game has, by upper-case name: (its name, its level).
-  ## Level 0 and then the project's own level win, as in the game.
+proc gameTextures(gameData: string, first: int, enabled: seq[string]): Table[string, (string, int)] =
+  ## Every texture the game can lend the level, by upper-case name: (its name, its level).
+  ## Level 0 and then the project's own level win, as in the game; then the game levels whose
+  ## Texture Collections are enabled, in the Texture Browser's order (a texture the browser
+  ## shows under one collection is taken from that level: 2026-12-05, Versus's
+  ## AIR_STAIRWALL_LOB1, picked from level 4, was left to level 31, a mod's, found first on
+  ## disk); then the levels every Oni has (OriginalLevels). A level no one enabled that not
+  ## every Oni has (a mod's, on some PCs only) never lends one: those textures are packed with
+  ## the level.
   var levels = @[0, first]
-  for f in walkFiles(gameData / "level*_Final.dat"):
-    let n = f.extractFilename[5 .. ^1].split('_')[0]
-    if n.allCharsInSet(Digits) and n.parseInt notin levels: levels.add n.parseInt
+  for id in enabled:
+    if id.startsWith("game:") and id["game:".len .. ^1].allCharsInSet(Digits) and id.len > "game:".len:
+      let n = parseInt(id["game:".len .. ^1])
+      if n notin levels: levels.add n
+  for n in OriginalLevels:
+    if n notin levels: levels.add n
   for level in levels:
     let path = gameData / &"level{level}_Final.dat"
     if not fileExists(path): continue
@@ -1026,7 +1047,7 @@ proc importSteps(c: Config, levelNumber: int, dir, folder, title: string,
     p = Project(dir: dir, folder: folder, title: title, levelNumber: levelNumber,
                 source: "level" & $levelNumber & "_Final", ambient: DefaultAmbient, skyGrade: PlainSky,
                 bounceStrength: DefaultBounceStrength, bounceTint: true, autoBounce: true,
-                textureCollections: @["level", "custom"])
+                textureCollections: @["game:" & $levelNumber, "custom"])
   if dirExists(dir): raise newException(IOError, "A project named " & folder & " already exists")
   if not fileExists(dat): raise newException(IOError, "Not found: " & dat)
   createDir(dir)
@@ -1063,6 +1084,12 @@ proc importJob*(c: Config, levelNumber: int, folder, title: string,
 proc datStamp(dat: string): string =
   $getFileSize(dat) & " " & $getLastModificationTime(dat).toUnix
 
+proc previewFolder*(levelNumber: int): string =
+  ## The CustomLevels folder a preview of game level <levelNumber> builds to (and the
+  ## autostart key): its own, so Play never writes over a project's build, and Arklite
+  ## keeps its saves apart (AE/saves/<folder>.sav).
+  "Level" & $levelNumber & "-Preview"
+
 proc previewJob*(c: Config, levelNumber: int, onDone: proc(p: Project)): Job =
   ## Opens game level <levelNumber> to look at, without a project: extracts it
   ## into the cache the first time (or after the .dat changed), then opens a
@@ -1088,6 +1115,7 @@ proc previewJob*(c: Config, levelNumber: int, onDone: proc(p: Project)): Job =
     let p = openProject(work)
     p.preview = true
     p.title = "Level " & $levelNumber
+    p.folder = previewFolder(levelNumber)
     onDone(p))
   let stamp = datStamp(dat)
   var steps: seq[Step]
@@ -1123,49 +1151,37 @@ proc envNameFor*(folder: string): string =
     if ch in {'a'..'z', 'A'..'Z', '0'..'9', '_'}: result.add ch
   if result.len == 0 or result[0] in {'0'..'9'}: result = "Level" & result
 
-proc textureSteps(c: Config, p: Project, n: int, src: string): seq[Step] =
-  ## Puts game level n's environment textures into the project's env/.
-  @[
-    command("Reading level " & $n, proc(): seq[string] =
-      c.splitArgs("-export", src / "oni", c.gameData / "level" & $n & "_Final.dat")),
-    commandFiles("Extracting textures of level " & $n, proc(): FileCommand =
-      (c.splitArgs("-extract:dae", src / "env"), globOni(src / "oni", "AKEV"))),
-    action("Collecting textures of level " & $n, proc() =
-      var moved: seq[string]
-      for sub in [("images", p.imagesDir), ("markers", p.markersDir)]:
-        createDir(sub[1])
-        for f in walkFiles(src / "env" / sub[0] / "*.tga"):
-          let name = f.extractFilename
-          if not name.startsWith("bnv_grid") and not fileExists(sub[1] / name):
-            moveFile(f, sub[1] / name)
-            if sub[0] == "images": moved.add name.splitFile.name
-      # The animated ones' frames (the TGA is only the first).
-      if moved.len > 0: discard extractLevelAnims(c.gameData, n, p.imagesDir, moved)
-      removeDir(src))]
+proc levelTextureSteps(c: Config, n: int): seq[Step]
+proc levelTexturesDir*(n: int): string
+proc levelTexturesReady*(n: int): bool
 
 proc newLevelJob*(c: Config, folder, title: string, textureLevels: seq[int], sky: string,
                   onDone: proc(p: Project)): Job =
-  ## A new, empty level: a floor and a player start, with the environment
-  ## textures of the given game levels to build with (none: the floor has no
-  ## texture until one is given from Texture Collections).
+  ## A new, empty level: a floor and a player start, with the given game
+  ## levels' Texture Collections enabled (their textures stay there, extracted
+  ## into the cache when they aren't yet; none: the floor has no texture until
+  ## one is given from Texture Collections).
   let
     dir = c.projectsDir / folder
-    tex = dir / "build" / "textures"
     p = Project(dir: dir, folder: folder, title: title, envName: envNameFor(folder), sky: sky,
                 levelNumber: ScratchLevelNumber, source: "level" & $ScratchLevelNumber & "_Final",
                 scratch: true, ambient: DefaultAmbient, skyGrade: PlainSky,
-                bounceStrength: DefaultBounceStrength, bounceTint: true, autoBounce: true, textureCollections: @["level", "custom"])
+                bounceStrength: DefaultBounceStrength, bounceTint: true, autoBounce: true,
+                textureCollections: textureLevels.mapIt("game:" & $it) & @["custom"])
   if dirExists(dir): raise newException(IOError, "A project named " & folder & " already exists")
   for n in textureLevels:
     if not fileExists(c.gameData / "level" & $n & "_Final.dat"):
       raise newException(IOError, "Not found: " & c.gameData / "level" & $n & "_Final.dat")
   createDir(dir)
   var steps: seq[Step]
-  for n in textureLevels: steps.add textureSteps(c, p, n, tex / $n)
+  for n in textureLevels:
+    if not levelTexturesReady(n): steps.add levelTextureSteps(c, n)
   steps.add @[
     action("Creating level", proc() =
       var names: seq[string]
-      for f in walkFiles(p.imagesDir / "*.tga"): names.add f.splitFile.name
+      for n in textureLevels:
+        for f in walkFiles(levelTexturesDir(n) / "*.tga"): names.add f.splitFile.name
+      names = names.deduplicate
       names.sort
       var floor = if names.len > 0: names[0] else: "NONE"
       if "WH_GREYFLOOR" in names: floor = "WH_GREYFLOOR"   # level 1's plain grey floor
@@ -1178,8 +1194,8 @@ proc newLevelJob*(c: Config, folder, title: string, textureLevels: seq[int], sky
       discard g.addBox(vec3(-256, -16, -256), vec3(256, 0, 256), defaultAttr(floor),
                        proc(t: string): float32 = 64)
       g.save(p.geometryPath)
-      # No game level's textures: the marker textures their extraction brings.
-      if textureLevels.len == 0: writeMarkerTextures(p.markersDir)
+      # The marker textures (ghosts, triggers...): a game level's extraction brought them before.
+      writeMarkerTextures(p.markersDir)
       createDir(p.objectsDir)
       writeFile(p.objectsDir / "BINACJBOCharacter.xml", PlayerStart)
       let igmd = p.dir / "IGMD" / p.envName
@@ -1187,8 +1203,7 @@ proc newLevelJob*(c: Config, folder, title: string, textureLevels: seq[int], sky
       writeFile(igmd / p.envName & "_main.bsl",
         "# " & p.title & ": level scripts. Oni runs main() when the level starts.\n\n" &
         "func void main(void)\n{\n\tgs_farclipplane_set 5000\n}\n")
-      p.save()
-      if dirExists(tex): removeDir(tex)),
+      p.save()),
     action("Done", proc() = onDone(p))]
   newJob("Creating " & folder, dir / "build" / "last-job.log", steps)
 
@@ -1555,6 +1570,30 @@ proc sourceTexturesDir*(src: string): string =
 
 proc sourceTexturesReady*(src: string): bool = fileExists(sourceTexturesDir(src) / ".done")
 
+proc collectionDir*(p: Project, id: string): string =
+  ## Where an enabled Texture Collection's textures are ("" for none of the cache's).
+  if id == "game:ui": return uiTexturesDir()
+  if id.startsWith("game:"):
+    try: return levelTexturesDir(parseInt(id["game:".len .. ^1]))
+    except ValueError: return ""
+  if id.startsWith(SourcePrefix): return sourceTexturesDir(id[SourcePrefix.len .. ^1])
+
+proc textureImage*(p: Project, name: string): string =
+  ## A texture's picture: the level's own (env/images: imported, or copied in
+  ## before textures stayed in their collections), else the first collection
+  ## that has it, the enabled ones first; else the level's path, missing.
+  result = p.imagesDir / name & ".tga"
+  if fileExists(result): return
+  var dirs: seq[string]
+  for id in p.textureCollections:
+    let d = p.collectionDir(id)
+    if d.len > 0: dirs.add d
+  for d in walkDirs(catwalkCache() / "textures" / "level*"): dirs.add d
+  dirs.add uiTexturesDir()
+  for src in p.textureSources: dirs.add sourceTexturesDir(src)
+  for d in dirs:
+    if fileExists(d / ".done") and fileExists(d / name & ".tga"): return d / name & ".tga"
+
 proc sourceTextureNames*(files: seq[string]): seq[string] =
   ## The texture names of a source's pictures, in order: CW_<NAME> as imports
   ## get (so that no game texture takes their place), _2, _3... for repeats.
@@ -1702,7 +1741,7 @@ proc animatedTextureSteps(c: Config, p: Project, outDir, work: string): seq[Step
       for d in [xml, made]:
         if dirExists(d): removeDir(d)
       for f in walkFiles(outDir / "TXMP*.oni"):
-        let tga = p.imagesDir / decodeUrl(f.splitFile.name)[4 .. ^1] & ".tga"
+        let tga = p.textureImage(decodeUrl(f.splitFile.name)[4 .. ^1])
         # One from a game level stays out of the package (dropGameTextures): the
         # game lends its own, frames and all (Arklite's [textures] levels).
         let a = readTexAnim(tga)
@@ -2037,6 +2076,7 @@ proc scratchSteps(c: Config, p: Project, work, geo: string): seq[Step] =
     akevName = "AKEV" & p.envName & ".oni"
     onlvName = "ONLV" & p.envName & ".oni"
     level0 = geo / "level0"
+    imageOf = proc(name: string): string = p.textureImage(name)
   var levelXml = ""
   var model: Geometry
   var linkedObjects = false
@@ -2051,7 +2091,7 @@ proc scratchSteps(c: Config, p: Project, work, geo: string): seq[Step] =
       fitClampedTextures(c, p, model, built.oldIndex)
       let full = if p.hasGeometry: loadGeometry(p.geometryPath) else: Geometry()
       let spins = p.projectSpins(full, built, hidden).filterIt(it.faces.len > 0)
-      let spinXml = writeSpinSource(model, spins, geo / "src", p.imagesDir, p.markersDir)
+      let spinXml = writeSpinSource(model, spins, geo / "src", imageOf, p.markersDir)
       if spins.len > 0:
         model = model.withoutSpinning(spins)
         let f = open(p.logPath, fmAppend)
@@ -2068,7 +2108,7 @@ proc scratchSteps(c: Config, p: Project, work, geo: string): seq[Step] =
       doors.wanted.setLen 0
       let doorXml = doorSource(p, geo / "src", doors)
       if doorXml.len > 0: linkedObjects = true
-      levelXml = writeLevelSource(model, geo / "src", p.envName, p.builtSky, p.imagesDir,
+      levelXml = writeLevelSource(model, geo / "src", p.envName, p.builtSky, imageOf,
                                   p.markersDir, @[rooms],
                                   (if doorXml.len > 0: @[doorXml] else: @[]) &
                                   (if spinXml.len > 0: @[spinXml] else: @[]))),
@@ -3012,6 +3052,7 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
   elif p.hasGeometry and (p.geometryEdited or p.hidesGeometry(p.loadHidden)):
     var model: Geometry
     var levelXml = ""
+    let imageOf = proc(name: string): string = p.textureImage(name)
     var linked: tuple[linked, faces: int, ids: seq[int32], built: Geometry]
     steps.add @[
       action("Writing geometry", proc() =
@@ -3029,7 +3070,7 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
           f.writeLine &"AI rooms scaled by {model.origScaleNow:g} (Level Rescale): {scaled}"
           f.close()
           rooms = @[scaled]
-        levelXml = writeLevelSource(model, geo / "src", p.envName, p.builtSky, p.imagesDir,
+        levelXml = writeLevelSource(model, geo / "src", p.envName, p.builtSky, imageOf,
                                     p.markersDir, rooms)),
       command("Building environment", proc(): seq[string] =
         c.splitArgs("-create:level", geo / "out", levelXml))] &
@@ -3116,12 +3157,13 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
       createDir(outDir)
       for f in walkFiles(outDir / "level*_Final.*"): removeFile(f)),
     action("Leaving out the game's textures", proc() =
-      game = gameTextures(c.gameData, p.levelNumber)
+      game = gameTextures(c.gameData, p.levelNumber, p.textureCollections)
       dropGameTextures(work, game)),
     command("Packing level", proc(): seq[string] =
       c.splitArgs("-import:pc", work, dat)),
     action("Writing level info", proc() =
-      var ini = "[level]\nname=" & p.title & "\nsource=" & $p.levelNumber & "\n"
+      var ini = "[level]\nname=" & p.title & (if p.preview: " (preview)" else: "") &
+                "\nsource=" & $p.levelNumber & "\n"
       # Take Photo's picture, for Arklite's Join page (map_preview.c).
       if fileExists(p.photoPath):
         copyFile(p.photoPath, outDir / "preview.png")

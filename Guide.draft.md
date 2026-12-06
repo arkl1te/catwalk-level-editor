@@ -89,6 +89,12 @@ header that names it:
 - **Face** (faces or pieces): the UV view, texture shift, scale and rotation, Face and
   World align, flips and 90° turns, script id, shade, tint, unlit, emissive and surface flags.
 
+Rows that belong together sit under a heading, moved in under it, as in Classes: Fog,
+Surface flags, Light animation, a texture's Filter and its Scan lines and Sweep line, and
+fields kept inside another (a light's Animation: SoundKind, Sound, ...). Clicking a heading
+folds it (Shift+click folds or opens everything under it too), and it stays that way next
+time. While the search has text, every heading is open.
+
 Every value made of several numbers that isn't a color has a lock by its name: Position,
 Rotation and Scale, a door's Center, a sound's Box Min and Max, a trigger volume's Size, a
 decal's DecalScale, a patrol point's Point (or X, Y and Z), a particle emitter's Offset X,
@@ -496,7 +502,9 @@ The welcome screen (File ▸ New project, Ctrl+N) starts a project in two ways:
   textures come later from Texture Collections (a game level, a picture file or a
   folder). Issues lists faces still without a texture, and Build needs one on each.
   Character classes, weapons and skies are linked by name from level 0.
-- **Copy of an Oni level:** an editable copy of one of the game's levels.
+- **Copy of an Oni level:** an editable copy of one of the game's levels. Maps that AE
+  packages installed are listed by name under them, in **Maps from AE packages** (also
+  File > Import map from AE).
 
 File > Open Recent lists the last projects (View > Settings > General sets how many).
 
@@ -770,8 +778,9 @@ Keys:
 
 Starting at a save point uses the map's own saved game for that save point, made
 when you reached it while playing the map, or else your saved game from the original
-level. Without either, the level starts from the beginning; Arklite's log in `AE/logs/`
-says which happened. A map's own saves are kept in `AE/saves/<project>.sav`, apart from
+level. Without either, the level still starts at that save point, set up by the map's
+script alone (Konoko where the script puts her, with what she has at the beginning);
+Arklite's log in `AE/logs/` says which happened. A map's own saves are kept in `AE/saves/<project>.sav`, apart from
 the game's, and Custom Game lists them under the map. For a copy of level 1, the
 beginning is Chapter 01 (the Warehouse, save point 1); Combat Training has its own
 entry, "Start: Combat Training".

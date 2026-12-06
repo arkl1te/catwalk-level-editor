@@ -176,13 +176,24 @@ proc evalField(old, typed: string): string =
 
 const KeyShare = 0.42'f32   ## Properties rows: the name column's share of the width.
 
-proc propName(a: App, name: string, x, y, w: float32, tip = "", indent = 0'f32): Rect =
-  ## A property row's name, in the left column; returns its value's rect. indent
-  ## moves the name in (a row that belongs to the one above), not the value.
+const NestW = 10'f32   ## A heading's rows: how far in they move, a level (as the Classes page's fields).
+
+var
+  propDepth = 0          ## Properties: the headings open around the rows being drawn (propHeading).
+  propSearching = false  ## Properties' search has text: every heading shows open and doesn't fold.
+  propFoldNext: tuple[key: string, fold, all: bool]   ## A heading clicked: folded once the page is drawn.
+  propHeads: HashSet[string]   ## Every heading drawn: Shift+click folds the ones under it too.
+
+proc propIndent(): float32 = propDepth.float32 * NestW
+
+proc propName(a: App, name: string, x, y, w: float32, tip = ""): Rect =
+  ## A property row's name, in the left column (in under the headings it's in);
+  ## returns its value's rect, where it is whatever the headings.
   let ui = a.ui
   let kw = w * KeyShare
-  let lr = rect(x + indent, y, kw - indent, 26)
-  ui.textIn(ui.ellipsize(name, kw - indent - 6, FontSmall), lr, colTextDim, FontSmall)
+  let ind = propIndent()
+  let lr = rect(x + ind, y, kw - ind, 26)
+  ui.textIn(ui.ellipsize(name, kw - ind - 6, FontSmall), lr, colTextDim, FontSmall)
   if tip.len > 0: ui.tip(lr, tip)
   rect(x + kw, y, w - kw, 26)
 
@@ -194,16 +205,53 @@ proc propText(a: App, name, value: string, x: float32, y: var float32, w: float3
   if tip.len > 0: ui.tip(vr, tip)
   y += 30
 
-proc propGroup(a: App, title: string, x: float32, y: var float32, w: float32) =
-  ## A heading over the rows that follow (as the Classes panel groups its fields).
+proc propHeading(a: App, key, title: string, x: float32, y: var float32, w: float32, tip = "",
+                 folded = false, right = 0'f32): bool =
+  ## A heading over the rows that follow, as the Classes page has them: its arrow
+  ## folds them (Shift: the headings under it too). True when they show: the
+  ## caller then draws them a level in (propDepth). key names it in the layout
+  ## (a heading inside another: "outer/inner"); folded is how it starts until
+  ## it's folded or opened by hand. right > 0 ends it there (something of its
+  ## own, right of it), else it's the row's width.
+  let ui = a.ui
+  propHeads.incl key
   y += 4
-  a.ui.textIn(a.ui.ellipsize(title, w, FontSmall), rect(x, y, w, 20), colAccent, FontSmall)
+  let ind = propIndent()
+  let hr = rect(x - 2 + ind, y, (if right > 0: x + right else: x + w + 2) - (x - 2 + ind), 20)
+  let shut = not propSearching and a.propFolds.getOrDefault(key, folded)
+  let id = "pfold." & key
+  let focused = ui.tabStop(id, hr)
+  let hov = ui.hover(hr)
+  if hov: ui.rect(hr, colHover)
+  ui.foldArrow(not shut, vec2(hr.x + 9, y + 10))
+  ui.textIn(ui.ellipsize(title, hr.w - 20, FontSmall), rect(hr.x + 18, y, hr.w - 20, 20), colAccent, FontSmall)
+  ui.tip(hr, (if tip.len > 0: tip & " · " else: "") & "Shift+click: everything under it too")
+  if hov and ui.pressed() and not propSearching:
+    ui.consumeClick()
+    propFoldNext = (key, not shut, ui.window.shiftDown)
+  if focused:
+    ui.cursorRing(hr)
+    if ui.navActivate(id) and not propSearching: propFoldNext = (key, not shut, ui.window.shiftDown)
   y += 22
+  not shut
+
+proc applyPropFold(a: App) =
+  ## The heading clicked this frame folds or opens, after the rows under it were
+  ## drawn (a field being left still commits).
+  let t = propFoldNext
+  if t.key.len == 0: return
+  propFoldNext = (key: "", fold: false, all: false)
+  a.propFolds[t.key] = t.fold
+  if t.all:
+    for k in propHeads:
+      if k.startsWith(t.key & "/"): a.propFolds[k] = t.fold
+  a.saveLayout()   # (as a ratio lock: kept even if Catwalk doesn't close cleanly)
 
 proc propNote(a: App, text: string, x: float32, y: var float32, w: float32) =
-  ## Dim small print under the rows, wrapped.
-  for line in a.ui.wrapText(text, w, 4, FontSmall):
-    a.ui.text(line, vec2(x, y), colTextDim, FontSmall)
+  ## Dim small print under the rows, wrapped (in under the headings it's in).
+  let ind = propIndent()
+  for line in a.ui.wrapText(text, w - ind, 4, FontSmall):
+    a.ui.text(line, vec2(x + ind, y), colTextDim, FontSmall)
     y += 17
   y += 6
 
@@ -1255,8 +1303,9 @@ proc buildWaits(a: App): Load =
 
 proc build*(a: App, play: bool) =
   if a.proj == nil or a.busy: return
-  if a.proj.preview:
-    a.say("A preview can't be built or played: save it as a project first (File > Save As...)", true)
+  if a.proj.preview and (a.cfg.projectsDir / a.proj.folder).isProject:
+    # The project of that name builds to the same CustomLevels folder.
+    a.say(&"A project is named {a.proj.folder}, the folder this preview builds to: rename it to build or play the preview", true)
     return
   let waits = a.buildWaits
   if waits != nil:
@@ -1271,7 +1320,7 @@ proc build*(a: App, play: bool) =
     a.buildAfterLoad = if play: 2 else: 1
     a.say((if play: "Play" else: "Build") & " starts once this is done: " & waits.loadState)
     return
-  a.saveProject()
+  a.saveForBuild()
   var then: seq[Step]
   let spawn = a.playSpawn
   if play: then.add launchStep(a.cfg, a.proj, if spawn != nil: spawn.id else: 0)
@@ -1671,7 +1720,7 @@ proc drawToolbar*(a: App) =
   let buildR = rect(playR.x - 88, y, 82, 28)
   let startR = rect(buildR.x - 184, y, 176, 28)
   let spawnR = rect(startR.x - 192, y, 184, 28)
-  let can = hasProj and not a.busy and not a.proj.preview
+  let can = hasProj and not a.busy
   if hasProj:
     var starts = @[0]
     if a.proj.hasTraining: starts.add TrainingSavePoint
@@ -1682,7 +1731,7 @@ proc drawToolbar*(a: App) =
     let pick = a.dropdown("tb.start", startR, a.proj.startLabel(a.proj.startSavePoint), labels,
                           clickFocus = false)
     if pick >= 0: a.proj.startSavePoint = starts[pick]
-    ui.tip(startR, "Where Play starts the level. A save point uses the map's own saved game, else the original level's.")
+    ui.tip(startR, "Where Play starts the level. A save point uses the map's own saved game, else the original level's, else the map's script alone.")
     # Play's debug spawn point, when there's room left of the start point.
     if spawnR.x >= x:
       let points = a.spawnPoints
@@ -1706,8 +1755,12 @@ proc drawToolbar*(a: App) =
     ui.rect(playR, colAccentDim)
     ui.icon("play20", vec2(playR.x + 22, playR.y + playR.h / 2), colTextDisabled)
     ui.text("Play", vec2(playR.x + 38, playR.y + 5), colTextDisabled)
-  ui.tip(playR, "Save, build into CustomLevels and start Oni in this level (F5)")
-  ui.tip(buildR, "Save and build into CustomLevels (F7)")
+  if hasProj and a.proj.preview:
+    ui.tip(playR, &"Build this preview into CustomLevels/{a.proj.folder} and start Oni in it (F5). Nothing is saved")
+    ui.tip(buildR, &"Build this preview into CustomLevels/{a.proj.folder} (F7). Nothing is saved")
+  else:
+    ui.tip(playR, "Save, build into CustomLevels and start Oni in this level (F5)")
+    ui.tip(buildR, "Save and build into CustomLevels (F7)")
 
 # --- tool options strip -----------------------------------------------------------------
 
@@ -1788,8 +1841,52 @@ proc lockLabel(a: App, id, key, name: string, lr: Rect, tip = "") =
 proc lockName(a: App, id, key, name: string, x, y, w: float32, tip = ""): Rect =
   ## propName with the field's ratio lock.
   let kw = w * KeyShare
-  a.lockLabel(id, key, name, rect(x, y, kw, 26), tip)
+  let ind = propIndent()
+  a.lockLabel(id, key, name, rect(x + ind, y, kw - ind, 26), tip)
   rect(x + kw, y, w - kw, 26)
+
+type FieldTrail = object
+  ## Properties' fields under headings, as the Classes page has them: a field
+  ## at OSD/Animation/Sound shows as Sound under an Animation heading.
+  scope: string        ## Fold keys start with it: the objects' type.
+  parts: seq[string]   ## The headings around the last field, outermost first,
+  open: seq[bool]      ## and whether each shows what's under it.
+  base: int            ## propDepth outside them.
+
+proc fieldTrail(scope: string): FieldTrail = FieldTrail(scope: "f:" & scope, base: propDepth)
+
+proc fieldParts(path: string): seq[string] =
+  ## A field's path as the rows name it (no OSD/, which every object has).
+  (if path.startsWith("OSD/"): path[4 .. ^1] else: path).split('/')
+
+proc fieldLeaf(path, attr: string): string =
+  ## A field's row name under its headings: its own name (and attribute).
+  fieldParts(path)[^1] & (if attr.len > 0: " ." & attr else: "")
+
+proc fieldHeads(a: App, t: var FieldTrail, path: string, x: float32, y: var float32, w: float32): bool =
+  ## The headings over the field at path, drawn where they begin, and propDepth
+  ## for its row. False when one of them is folded: the row isn't drawn.
+  var parts = fieldParts(path)
+  discard parts.pop()
+  var common = 0
+  while common < t.parts.len and common < parts.len and t.parts[common] == parts[common]: inc common
+  t.parts.setLen common
+  t.open.setLen common
+  for d in common ..< parts.len:
+    t.parts.add parts[d]
+    if t.open.len > 0 and not t.open[^1]:
+      t.open.add false   # (in a folded one: not drawn)
+      continue
+    propDepth = t.base + d
+    t.open.add a.propHeading(t.scope & ":" & parts[0 .. d].join("/"), parts[d], x, y, w)
+  propDepth = t.base + t.parts.len
+  result = t.open.allIt(it)
+
+proc close(t: var FieldTrail) =
+  ## After the fields: the rows that follow are outside the headings.
+  propDepth = t.base
+  t.parts.setLen 0
+  t.open.setLen 0
 
 proc rowLockKey(objs: seq[LevelObject], fld: ObjectField): string =
   ## The ratio key of a typed field's row that shows a lock: a pair of
@@ -2736,7 +2833,9 @@ proc fogRows(a: App, x: float32, y: var float32, w: float32) =
     edit(f)
     p.fog = f
     a.editProject(label, before, merge)
-  a.propGroup("Fog", x, y, w)
+  if not a.propHeading("fog", "Fog", x, y, w): return
+  inc propDepth
+  defer: dec propDepth
   const id = "map.fogcolor"
   proc rgbOf(f: Fog): RGB = [int(round(f.color[0] * 255)), int(round(f.color[1] * 255)), int(round(f.color[2] * 255))]
   if ui.focusId != id and not pickerOpen(id): a.fieldText[id] = fmtRgb(shown.rgbOf)
@@ -3054,6 +3153,24 @@ proc deleteCollectionStep(a: App, id: int32) =
   a.say(&"Deleted the collection {name}: what it held is " &
         (if up != 0: "in " & a.collName(up) & " now" else: "in no collection now"))
 
+proc foldSelectItems(a: App, root: MenuNode) =
+  ## On a row that folds: what it holds added to the selection, or taken out.
+  let c = a.ctx
+  if not c.mapFold: return
+  let (objs, pieces, coll, group) = (c.mapObjs, c.mapPieces, c.mapColl, c.mapGroup)
+  let any = objs.len + pieces.len > 0
+  root.sep()
+  root.item("Select All", enabled = any, action = proc() =
+    if a.selFaces.len > 0: a.clearSelection()
+    if coll != 0: a.collsPicked.incl coll
+    for o in objs: a.pickThing(o, -1, true)
+    for pc in pieces: a.pickThing(nil, pc, true))
+  root.item("Deselect All", enabled = any, action = proc() =
+    if coll != 0: a.collsPicked.excl coll
+    if group != 0 and a.groupPicked == group: a.groupPicked = 0
+    for o in objs: a.pickThing(o, -1, false)
+    for pc in pieces: a.pickThing(nil, pc, false))
+
 proc mapContextTree(a: App, coll, home: int32): MenuNode =
   ## Right click on the Map tab's list: on a collection, or on anything else
   ## (home: the collection that row is in).
@@ -3065,6 +3182,7 @@ proc mapContextTree(a: App, coll, home: int32): MenuNode =
     root.item("Select Contents", action = proc() = a.selectCollContents(coll))
     root.sep()
     root.item("Delete Collection", action = proc() = a.deleteCollectionStep(coll))
+    a.foldSelectItems(root)
     return
   let (objs, pieces) = a.mapSelMembers
   let some = objs.len + pieces.len > 0
@@ -3081,6 +3199,7 @@ proc mapContextTree(a: App, coll, home: int32): MenuNode =
   walk(0, 0)
   if a.colls.len > 0: sub.sep()
   collItem(0, "No Collection")
+  a.foldSelectItems(root)
 
 proc drawMapTab(a: App, r: Rect) =
   let ui = a.ui
@@ -3326,6 +3445,13 @@ proc drawMapTab(a: App, r: Rect) =
     addMembers(key, "", 0, looseByLayer.getOrDefault(key), 1)
   let links = a.affectedLinks
   let rowH = 22'f32
+  if a.treeAnchorKey.len > 0:
+    # The Shift+click anchor is the row last clicked, wherever folds moved it to.
+    a.treeAnchor = -1
+    for i, row in rows:
+      if row.rowKey == a.treeAnchorKey:
+        a.treeAnchor = i
+        break
   if filtering and newSearch:
     a.layersScroll = 0
     a.layersCursor = 0
@@ -3503,6 +3629,24 @@ proc drawMapTab(a: App, r: Rect) =
     mapDrag.moving = false
     mapDrag.key = row.rowKey
     mapDrag.at = ui.mouse
+  proc pickRange(i: int) =
+    ## Shift+click: every row from the last one clicked to row i, closed groups
+    ## and collections whole (with Ctrl, added to the selection).
+    if not ui.window.ctrl: a.clearSelection()
+    elif a.selFaces.len > 0: a.selFaces.clear()
+    a.groupPicked = 0
+    for k in min(a.treeAnchor, i) .. max(a.treeAnchor, i):
+      let r = rows[k]
+      if r.coll != 0: a.selectCollContents(r.coll, add = true)
+      elif r.group != 0:
+        let gi = a.groupAt(r.group)
+        if gi >= 0 and not a.groupLocked(a.groups[gi].parent):
+          let (objs, pieces) = a.members(r.group)
+          for o in objs: a.pickThing(o, -1, true)
+          for pc in pieces: a.pickThing(nil, pc, true)
+      elif r.isMember: a.pickThing(r.obj, r.piece, true)
+  proc shiftRange(): bool =
+    ui.window.shiftDown and a.treeAnchor >= 0 and a.treeAnchor < rows.len
   var renameDrawn = false
   proc drawRow(i: int, rr: Rect) =
     let row = rows[i]
@@ -3554,19 +3698,23 @@ proc drawMapTab(a: App, r: Rect) =
       elif a.collRename != c and ui.hover(body) and ui.pressed() and ui.mouse.inside(list):
         ui.consumeClick()
         a.layersCursor = i
-        a.treeAnchor = i
         if ui.countClick("tree.c" & $c) >= 2:
+          a.treeAnchor = i
           a.startCollRename(c)   # a double-click names it, as in Blender
           return
-        if ui.window.ctrl:
+        if shiftRange(): pickRange(i)
+        elif ui.window.ctrl:
+          a.treeAnchor = i
           if picked:
             a.collsPicked.excl c
             let (objs, pieces) = a.collMembers(c)
             for o in objs: a.pickThing(o, -1, false)
             for pc in pieces: a.pickThing(nil, pc, false)
           else: a.selectCollContents(c, add = true)
-        elif picked: mapDrag.reselect = proc() = a.selectCollContents(c)
-        else: a.selectCollContents(c)
+        else:
+          a.treeAnchor = i
+          if picked: mapDrag.reselect = proc() = a.selectCollContents(c)
+          else: a.selectCollContents(c)
         pressRow(row)
       return
     if row.depth == 0:
@@ -3647,7 +3795,6 @@ proc drawMapTab(a: App, r: Rect) =
       elif ui.hover(body) and ui.pressed() and ui.mouse.inside(list):
         ui.consumeClick()
         a.layersCursor = i
-        a.treeAnchor = i
         let dbl = ui.countClick("tree." & gid) >= 2
         let group = row.group
         proc pick(add: bool) =
@@ -3660,8 +3807,13 @@ proc drawMapTab(a: App, r: Rect) =
             let (objs, pieces) = a.members(group)
             for o in objs: a.pickThing(o, -1, on)
             for pc in pieces: a.pickThing(nil, pc, on)
-        if allSel and not ui.window.ctrl and not dbl: mapDrag.reselect = proc() = pick(false)
-        else: pick(ui.window.ctrl)
+        if shiftRange() and not dbl: pickRange(i)
+        elif allSel and not ui.window.ctrl and not dbl:
+          a.treeAnchor = i
+          mapDrag.reselect = proc() = pick(false)
+        else:
+          a.treeAnchor = i
+          pick(ui.window.ctrl)
         if dbl: a.frameSelection()
         pressRow(row)
       return
@@ -3735,13 +3887,9 @@ proc drawMapTab(a: App, r: Rect) =
         a.groupPicked = 0
         a.pickThing(row.obj, row.piece, true)
         a.treeAnchor = i
-      if ui.window.shiftDown and a.treeAnchor >= 0 and a.treeAnchor < rows.len:
-        # Shift+click: everything between the last clicked row and this one.
+      if shiftRange():
         discard a.openRowGroup(row)
-        a.groupPicked = 0
-        if not ui.window.ctrl: a.clearSelection()
-        for k in min(a.treeAnchor, i) .. max(a.treeAnchor, i):
-          if rows[k].isMember: a.pickThing(rows[k].obj, rows[k].piece, true)
+        pickRange(i)
       elif ui.window.ctrl:
         let opened = a.openRowGroup(row)
         a.groupPicked = 0
@@ -3926,6 +4074,23 @@ proc drawMapTab(a: App, r: Rect) =
           a.pickThing(row.obj, row.piece, true)
           a.treeAnchor = i
     a.ctx = CtxMenu(pos: ui.mouse, view: -1, face: -1, mapMenu: true, mapColl: coll, mapHome: home)
+    if i >= 0:
+      # A layer, collection or group: Select All and Deselect All for what it holds.
+      let row = rows[i]
+      if row.coll != 0:
+        a.ctx.mapFold = true
+        (a.ctx.mapObjs, a.ctx.mapPieces) = a.collMembers(row.coll)
+      elif row.depth == 0:
+        a.ctx.mapFold = true
+        for m in allMembers:
+          if m.layer == row.layer and m.found:
+            if m.obj != nil: a.ctx.mapObjs.add m.obj else: a.ctx.mapPieces.add m.piece
+      elif row.group != 0:
+        a.ctx.mapFold = true
+        a.ctx.mapGroup = row.group
+        let gi = a.groupAt(row.group)
+        if gi >= 0 and not a.groupLocked(a.groups[gi].parent):
+          (a.ctx.mapObjs, a.ctx.mapPieces) = a.members(row.group)
     a.menuSys.openContext(ui.mouse)
   var rowRects = newSeq[Rect](rows.len)
   for i in 0 ..< rows.len:
@@ -3985,6 +4150,7 @@ proc drawMapTab(a: App, r: Rect) =
     ui.textIn(dropLabel, rect(p.x + 7, p.y, sz.x - 14, sz.y), if drop.ok: colText else: colError, FontSmall)
     ui.sk.popLayer()
   a.mapSeen = a.currentSel   # What was clicked here isn't a jump next frame.
+  a.treeAnchorKey = if a.treeAnchor in 0 ..< rows.len: rows[a.treeAnchor].rowKey else: ""
 
 proc drawLevelInfo(a: App, r: Rect) =
   ## Properties with nothing selected: the level's own settings.
@@ -4180,12 +4346,15 @@ proc furnitureFlagRows(a: App, objs: seq[LevelObject], id: string, x: float32, y
   for i, (name, bit, desc) in EditableFlags:
     if matchesFilter(a.fieldFilter, name, "") or matchesFilter(a.fieldFilter, "Surface flags", ""): shown.add i
   if shown.len == 0: return
-  a.propGroup("Surface flags", x, y, w)
-  let cellW = (w - 10) / 2
+  if not a.propHeading("surfaceflags", "Surface flags", x, y, w): return
+  inc propDepth
+  defer: dec propDepth
+  let ind = propIndent()
+  let cellW = (w - ind - 10) / 2
   for k, i in shown:
     let (name, bit, desc) = EditableFlags[i]
     var v = (all and bit) != 0
-    let cx = x + (k mod 2).float32 * (cellW + 10)
+    let cx = x + ind + (k mod 2).float32 * (cellW + 10)
     if ui.checkbox(id & "." & name, vec2(cx, y + 1), ui.ellipsize(name, cellW - 24), v,
                    mixed = (any and bit) != 0 and (all and bit) == 0):
       let before = a.geo.clone
@@ -4607,7 +4776,8 @@ proc recordingPitchRow(a: App, id: string, x: float32, y: var float32, kw, w: fl
   let ui = a.ui
   let (rec, pitch) = splitRecording(fld.value)
   let r = rect(x + kw, y, w - kw, 26)
-  ui.textIn(ui.ellipsize("Recording pitch", kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
+  let ind = propIndent()   # (under the field's headings, as it is)
+  ui.textIn(ui.ellipsize("Recording pitch", kw - ind - 6, FontSmall), rect(x + ind, y, kw - ind, 26), colTextDim, FontSmall)
   var v = pitch
   if ui.numberField(id & ".pitch", r, v, 0.05, RecordingPitchMin, RecordingPitchMax, 2):
     let playing = soundPlaying(fld.value)
@@ -4771,6 +4941,7 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
   var values: Table[string, seq[string]]
   for o in sel:
     for fld in o.fields: values.mgetOrPut(fld.path & "@" & fld.attr, @[]).add fld.value
+  var trail = fieldTrail(if sameType: sel[0].tag else: "*")
   for fld in sel[0].fields:
     if allLights and fld.path.isLightAnimField: continue   # drawLightObjAnims
     if sel.allIt(it.offLightSoundField(fld.path)): continue
@@ -4788,6 +4959,9 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
                (if fld.attr.len > 0: " ." & fld.attr else: "")
     if not matchesFilter(a.fieldFilter, name, uniq.join(" ")): continue
     inc shown
+    if not a.fieldHeads(trail, fld.path, x, y, w): continue
+    let leaf = fieldLeaf(fld.path, fld.attr)
+    let ind = propIndent()
     if fld.path == MessageField and fld.attr.len == 0:
       let (ev, h) = a.messageField(id, x, y, w, a.fieldText[key],
                                    if mixed: "(different messages)" else: "")
@@ -4803,7 +4977,7 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
         for i in 0 .. 2:
           if u[i] != v[i]: mix[i] = true
       let kw = w * 0.42
-      a.lockLabel(id, fieldLockKey(sel[0].tag, fld), name, rect(x, y, kw, 26),
+      a.lockLabel(id, fieldLockKey(sel[0].tag, fld), leaf, rect(x + ind, y, kw - ind, 26),
                   if mixed: uniq.join(";") else: "")
       let k = a.vecFields(id, x + kw, y, w - kw, v, mix)
       if k >= 0: a.commitVecAll(sel, fld, k, v[k])
@@ -4811,8 +4985,8 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
       continue
     if fld.isColorField:
       let kw = w * 0.42
-      ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
-      if mixed: ui.tip(rect(x, y, kw, 26), uniq.join(";"))
+      ui.textIn(ui.ellipsize(leaf, kw - ind - 6, FontSmall), rect(x + ind, y, kw - ind, 26), colTextDim, FontSmall)
+      if mixed: ui.tip(rect(x + ind, y, kw - ind, 26), uniq.join(";"))
       let ev = ui.colorField(id, rect(x + kw, y, w - kw, 26), a.fieldText[key], a.colorTarget(sel, fld),
                              if mixed: uniq.join(";") else: "")
       if eeCommitted in ev: a.commitColor(sel, fld, a.fieldText[key])
@@ -4821,10 +4995,10 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
     let kw = w * 0.42
     if a.typedField(id, rect(x + kw, y, w - kw, 26), sel, fld, uniq):
       let lk = rowLockKey(sel, fld)
-      if lk.len > 0: a.lockLabel(id, lk, name, rect(x, y, kw, 26), if mixed: uniq.join(";") else: "")
+      if lk.len > 0: a.lockLabel(id, lk, leaf, rect(x + ind, y, kw - ind, 26), if mixed: uniq.join(";") else: "")
       else:
-        ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
-        if mixed: ui.tip(rect(x, y, kw, 26), uniq.join(";"))
+        ui.textIn(ui.ellipsize(leaf, kw - ind - 6, FontSmall), rect(x + ind, y, kw - ind, 26), colTextDim, FontSmall)
+        if mixed: ui.tip(rect(x + ind, y, kw - ind, 26), uniq.join(";"))
       y += 30
       continue
     let row = rect(x, y, w, 26)
@@ -4833,7 +5007,7 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
     if row.y + row.h <= props.y or row.y >= props.y + props.h:
       discard ui.tabStop(id, fr, edit = true)  # Out of sight: Tab still gets there.
     else:
-      ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
+      ui.textIn(ui.ellipsize(leaf, kw - ind - 6, FontSmall), rect(x + ind, y, kw - ind, 26), colTextDim, FontSmall)
       if scriptField:
         a.scriptFieldButton(id & ".go", rect(fr.x + fr.w + 4, y, 26, 26), if mixed: "" else: uniq[0])
       let joined = uniq.join(";")
@@ -4844,6 +5018,7 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
       if eeCommitted in ev and not (mixed and a.fieldText[key].len == 0):
         a.commitFieldAll(sel, fld, a.fieldText[key])
     y += 30
+  trail.close()
   if allLights:
     let before = y
     a.drawLightObjAnims(sel, x, y, w)
@@ -5108,7 +5283,10 @@ proc drawLightAnim(a: App, idp: string, m0: CornerAnim, mixed: bool, base: array
   let ui = a.ui
   let what = if forLight: "light" else: "corner"
   let baseName = if forLight: "its Color" else: "the baked color"
-  a.propGroup("Light animation" & (if mixed: " (mixed: shows the first)" else: ""), x, y, w)
+  if not a.propHeading("lightanim", "Light animation" & (if mixed: " (mixed: shows the first)" else: ""), x, y, w):
+    return
+  inc propDepth
+  defer: dec propDepth
   const modes = [("Off", amNone), ("Pulse", amPulse), ("Flicker", amFlicker)]
   var modeName = "Off"
   for (name, mode) in modes:
@@ -5352,11 +5530,13 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
   let p = a.proj
   let h = a.filterHeight(name)
   let hf = h.float
-  const
-    Fx = 14'f32    # The effects, indented under the filter's heading,
-    Sub = 28'f32   # and each effect's rows under its on/off row.
   var yy = y
-  a.propGroup("Filter · " & name, x, yy, w)
+  if not a.propHeading("filter", "Filter · " & name, x, yy, w, "Lines drawn over the texture " & name &
+                       ": every face, decal and model that uses it shows them, here and in the game (Arklite)"):
+    y = yy
+    return
+  inc propDepth
+  defer: dec propDepth
   var cur = TexFilter(lines: defaultLines(h), sweep: defaultSweep(h))
   if name in p.texFilters: cur = p.texFilters[name]
   else: (cur.lines.on, cur.sweep.on) = (false, false)
@@ -5378,15 +5558,21 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
                else: "Evenly spaced lines that drift along the texture. ") &
       "On the texture (" & name & "): every face, decal and model that uses it shows it, here and " &
       "in the game (Arklite draws it)."
-    let vr = a.propName(what, x, yy, w, tip, Fx)
+    # Its heading, folded while it's off unless opened by hand; its box (right of it) turns it on.
+    let fk = "filter/" & (if isSweep: "sweep" else: "lines")
+    let top = yy + 4
+    let open = a.propHeading(fk, what, x, yy, w, tip, folded = not e.on, right = w * KeyShare - 4)
     var on = e.on
-    if ui.checkbox(k & ".on", vec2(vr.x, yy + 2), "", on):
+    if ui.checkbox(k & ".on", vec2(x + w * KeyShare, top - 1), "", on):
       let v = on
       edit((if v: "Turn on " else: "Turn off ") & what.toLowerAscii, "", proc(f: var TexFilter) =
         setE(f, proc(e: var FilterEffect) = e.on = v))
-    yy += 30
-    if not e.on: continue
-    let dr = a.propName("Direction", x, yy, w, "Down: from the picture's top to its bottom. Up: the other way.", Sub)
+      a.propFolds.del fk   # (open while it's on, folded while it's off)
+    ui.tip(rect(x + w * KeyShare, top, 22, 20), "Turns the " & what.toLowerAscii & " on or off")
+    if not open: continue
+    inc propDepth
+    defer: dec propDepth
+    let dr = a.propName("Direction", x, yy, w, "Down: from the picture's top to its bottom. Up: the other way.")
     let picked = a.dropdown(k & ".dir", dr, (if e.down: "Down" else: "Up"), @["Down", "Up"])
     if picked >= 0:
       let d = picked == 0
@@ -5395,7 +5581,7 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
     yy += 30
     proc num(label, key, tip: string, value, scale, step, lo, hi: float, decimals: int,
              setv: proc(e: var FilterEffect, v: float)) =
-      let r = a.propName(label, x, yy, w, tip, Sub)
+      let r = a.propName(label, x, yy, w, tip)
       var v = value * scale
       if ui.numberField(key, r, v, step, lo, hi, decimals, live = true):
         let nv = v / scale
@@ -5437,7 +5623,7 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
           else:
             p.texFilters = before.texFilters
             p.save())
-      let cr = a.propName("Color", x, yy, w, "The line's color, mixed in by the layer mode", Sub)
+      let cr = a.propName("Color", x, yy, w, "The line's color, mixed in by the layer mode")
       let ev = ui.colorField(cid, cr, a.fieldText[cid], target)
       if eeCommitted in ev:
         let (ok, c) = parseColor(a.fieldText[cid])
@@ -5450,20 +5636,21 @@ proc filterRows(a: App, name: string, x: float32, y: var float32, w: float32) =
     var modes: seq[string]
     for m in FilterBlend: modes.add FilterBlendNames[m]
     let mr = a.propName("Layer mode", x, yy, w, "How the line's color mixes with the texture: Normal paints it " &
-      "over, Add brightens, Multiply darkens, Screen lightens, Overlay adds contrast, Difference inverts", Sub)
+      "over, Add brightens, Multiply darkens, Screen lightens, Overlay adds contrast, Difference inverts")
     let mp = a.dropdown(k & ".blend", mr, FilterBlendNames[e.blend], modes)
     if mp >= 0:
       let m = FilterBlend(mp)
       edit(what & " layer mode", "", proc(f: var TexFilter) =
         setE(f, proc(e: var FilterEffect) = e.blend = m))
     yy += 30
-  y = yy + 8   # (apart from the rows after it)
+  y = yy
 
 proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
   ## Properties for objects (the selection, or what the lock keeps): the type
   ## as the header, then one row per property (several: the properties they
   ## share, drawMultiFields).
   let ui = a.ui
+  propSearching = a.fieldFilter.strip.len > 0   # (every heading open: what matches shows)
   let sameType = sel.allIt(it.tag == sel[0].tag)
   ui.sectionTitle(rect(r.x, r.y, r.w, 26), if sameType: typeName(sel[0].tag) else: "Objects")
   var props = rect(r.x, r.y + 26, r.w, max(0'f32, r.h - 26))
@@ -5593,6 +5780,7 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
       a.tintRow(@[o], "entity.tint." & $o.id, x, y, w)
     # Key / value table (furniture's Surface flags come after it).
     var shown = 0
+    var trail = fieldTrail(o.tag)
     for fld in o.fields:
       let key = fld.path & "@" & fld.attr
       let name = (if fld.path.startsWith("OSD/"): fld.path[4 .. ^1] else: fld.path) &
@@ -5601,6 +5789,9 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
       if o.offLightSoundField(fld.path): continue
       if not matchesFilter(a.fieldFilter, name, fld.value): continue
       inc shown
+      if not a.fieldHeads(trail, fld.path, x, y, w): continue
+      let leaf = fieldLeaf(fld.path, fld.attr)
+      let ind = propIndent()
       if fld.path == MessageField and fld.attr.len == 0:
         if key notin a.fieldText or ui.focusId != "prop." & key: a.fieldText[key] = fld.value
         let (ev, h) = a.messageField("prop." & key, x, y, w, a.fieldText[key])
@@ -5611,7 +5802,7 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
         var v = parseVec3(fld.value)
         let kw = w * 0.42
         let lk = fieldLockKey(o.tag, fld)
-        a.lockLabel(&"prop.{key}.{o.id}", lk, name, rect(x, y, kw, 26))
+        a.lockLabel(&"prop.{key}.{o.id}", lk, leaf, rect(x + ind, y, kw - ind, 26))
         if a.vecFields(&"prop.{key}.{o.id}", x + kw, y, w - kw, v, lockKey = lk) >= 0:
           a.commitField(o, fld, fmtVec3(v))
         y += 30
@@ -5620,7 +5811,7 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
         let kw = w * 0.42
         let id = &"prop.{key}.{o.id}"
         if key notin a.fieldText or ui.focusId != id: a.fieldText[key] = fld.value
-        ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
+        ui.textIn(ui.ellipsize(leaf, kw - ind - 6, FontSmall), rect(x + ind, y, kw - ind, 26), colTextDim, FontSmall)
         let ev = ui.colorField(id, rect(x + kw, y, w - kw, 26), a.fieldText[key], a.colorTarget(@[o], fld))
         if eeCommitted in ev: a.commitColor(@[o], fld, a.fieldText[key])
         y += 30
@@ -5631,8 +5822,8 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
         continue
       if a.typedField(&"prop.{key}.{o.id}", rect(x + kw, y, w - kw, 26), @[o], fld, @[fld.value]):
         let lk = rowLockKey(@[o], fld)
-        if lk.len > 0: a.lockLabel(&"prop.{key}.{o.id}", lk, name, rect(x, y, kw, 26))
-        else: ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
+        if lk.len > 0: a.lockLabel(&"prop.{key}.{o.id}", lk, leaf, rect(x + ind, y, kw - ind, 26))
+        else: ui.textIn(ui.ellipsize(leaf, kw - ind - 6, FontSmall), rect(x + ind, y, kw - ind, 26), colTextDim, FontSmall)
         y += 30
         continue
       if key notin a.fieldText or ui.focusId != "prop." & key: a.fieldText[key] = fld.value
@@ -5643,7 +5834,7 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
       if row.y + row.h <= props.y or row.y >= props.y + props.h:
         discard ui.tabStop("prop." & key, fr, edit = true)  # Out of sight: Tab still gets there.
       else:
-        ui.textIn(ui.ellipsize(name, kw - 6, FontSmall), rect(x, y, kw, 26), colTextDim, FontSmall)
+        ui.textIn(ui.ellipsize(leaf, kw - ind - 6, FontSmall), rect(x + ind, y, kw - ind, 26), colTextDim, FontSmall)
         if scriptField:
           a.scriptFieldButton("prop.go." & key, rect(fr.x + fr.w + 4, y, 26, 26), a.fieldText[key])
         if soundClass:
@@ -5681,6 +5872,7 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
         a.recordingPitchRow("prop." & key, x, y, kw, w, o, fld, false)
         y -= 30   # The field's own row is added below.
       y += 30
+    trail.close()
     if o.tag in LightTags:
       let before = y
       a.drawLightObjAnims(@[o], x, y, w)
@@ -7142,23 +7334,26 @@ proc drawFaceProps(a: App, x, y0, w: float32): float32 =
       a.faceEdit("Emissive radius", proc(fi: int) = app.geo.faces[fi].light.emitRadius = v)
     y += 30
   # Flags.
-  a.propGroup("Surface flags", x, y, w)
-  let cellW = (w - 10) / 2
-  for i, (name, bit, desc) in EditableFlags:
-    var (any, all) = (false, true)
-    for fi in faces:
-      if (a.geo.faces[fi].flags and bit) != 0: any = true
-      else: all = false
-    var v = all
-    let cx = x + (i mod 2).float32 * (cellW + 10)
-    if ui.checkbox("face.flag." & name, vec2(cx, y + 1), ui.ellipsize(name, cellW - 24), v,
-                   mixed = any and not all):
-      let on = v
-      a.applyToFaces(name, proc(fi: int) =
-        if on: app.geo.faces[fi].flags = app.geo.faces[fi].flags or bit
-        else: app.geo.faces[fi].flags = app.geo.faces[fi].flags and not bit)
-    ui.tip(rect(cx, y, cellW, 26), name & ": " & desc)
-    if i mod 2 == 1 or i == EditableFlags.high: y += 28
+  if a.propHeading("surfaceflags", "Surface flags", x, y, w):
+    inc propDepth
+    defer: dec propDepth
+    let ind = propIndent()
+    let cellW = (w - ind - 10) / 2
+    for i, (name, bit, desc) in EditableFlags:
+      var (any, all) = (false, true)
+      for fi in faces:
+        if (a.geo.faces[fi].flags and bit) != 0: any = true
+        else: all = false
+      var v = all
+      let cx = x + ind + (i mod 2).float32 * (cellW + 10)
+      if ui.checkbox("face.flag." & name, vec2(cx, y + 1), ui.ellipsize(name, cellW - 24), v,
+                     mixed = any and not all):
+        let on = v
+        a.applyToFaces(name, proc(fi: int) =
+          if on: app.geo.faces[fi].flags = app.geo.faces[fi].flags or bit
+          else: app.geo.faces[fi].flags = app.geo.faces[fi].flags and not bit)
+      ui.tip(rect(cx, y, cellW, 26), name & ": " & desc)
+      if i mod 2 == 1 or i == EditableFlags.high: y += 28
   # The texture's filter: on the texture, so every face with it shows it.
   var sameTex = true
   for fi in key:
@@ -7249,6 +7444,9 @@ proc drawProperties(a: App, r0: Rect) =
   ## has the group's name above it.
   let ui = a.ui
   a.drop.live = false
+  propDepth = 0
+  propSearching = false
+  defer: a.applyPropFold()
   var r = r0
   # Locked (the lock on its tab): what it showed then, whatever is selected now.
   let lock = a.propsLock
@@ -7337,6 +7535,27 @@ proc usedTextures(a: App): HashSet[string] =
     usedTexVersion = a.geo.version
   usedTex
 
+proc usedTextureList(a: App, used: HashSet[string]): seq[(string, int)] =
+  ## Used: every texture the level's faces use, each under the collection it
+  ## comes from (the first enabled one that has it, else any that has it),
+  ## enabled collections first, as the browser lists them.
+  var home: Table[string, int]
+  for (t, ci) in a.enabledTextures:
+    if t in used and t notin home: home[t] = ci
+  for ci, c in a.texCollections:
+    if not c.ready: continue
+    for t in c.textures:
+      if t in used and t notin home: home[t] = ci
+  var order: seq[int]
+  for id in a.proj.textureCollections:
+    for ci, c in a.texCollections:
+      if c.id == id and ci notin order: order.add ci
+  for ci in 0 .. a.texCollections.high:
+    if ci notin order: order.add ci
+  for ci in order:
+    for t in a.texCollections[ci].textures:
+      if home.getOrDefault(t, -1) == ci: result.add (t, ci)
+
 proc drawTextureBrowser(a: App, br: Rect) =
   ## The enabled collections' textures: click one to apply it to the selected faces.
   let ui = a.ui
@@ -7400,7 +7619,7 @@ proc drawTextureBrowser(a: App, br: Rect) =
   ui.tip(alphaR, "Only transparent textures: ones with see-through pixels, like glass and grates")
   if ui.textButton("tex.used", usedR, "Used"): a.texUsedOnly = not a.texUsedOnly
   if a.texUsedOnly: ui.border(usedR, colAccent, 2)
-  ui.tip(usedR, "Only textures the level uses")
+  ui.tip(usedR, "The textures the level uses, under the collections they come from (enabled or not)")
   if ui.textButton("tex.group", groupR, "Group"): a.texGroup = not a.texGroup
   if a.texGroup: ui.border(groupR, colAccent, 2)
   ui.tip(groupR, "Group textures by collection")
@@ -7455,9 +7674,8 @@ proc drawTextureBrowser(a: App, br: Rect) =
     a.texGroup and f.len == 0 and a.texCollections[ci].id in a.texClosed
   # The search also matches sizes: "256" or "128x" (an x stands for ×).
   let fs = f.replace("x", "×")
-  for (t, ci) in a.enabledTextures:
-    if (f.len == 0 or f in t.toLowerAscii or (fs.len > 0 and fs in a.texSizeText(t))) and
-       (not a.texUsedOnly or t in used) and (not a.texAlphaOnly or a.texAlpha.getOrDefault(t)) and
+  for (t, ci) in (if a.texUsedOnly: a.usedTextureList(used) else: a.enabledTextures):
+    if (f.len == 0 or f in t.toLowerAscii or (fs.len > 0 and fs in a.texSizeText(t))) and (not a.texAlphaOnly or a.texAlpha.getOrDefault(t)) and
        (not a.texAnimOnly or t in a.texAnimated):
       if groups.len == 0 or groups[^1] != ci: groups.add ci
       groupCount.inc ci
@@ -9101,6 +9319,16 @@ proc drawStatus*(a: App) =
 
 # --- welcome screen and settings ---------------------------------------------------------------
 
+proc aeMapBase(title: string, level: int): string =
+  ## An AE map's project name: its name's words run together
+  ## ("Omega Tournament": OmegaTournament), else Level<n>.
+  for word in strutils.splitWhitespace(title):
+    var w = ""
+    for ch in word:
+      if ch in {'A'..'Z', 'a'..'z', '0'..'9', '_', '-'}: w.add ch
+    if w.len > 0: result.add w[0].toUpperAscii & w[1 .. ^1]
+  if result.len == 0: result = "Level" & $level
+
 proc drawWelcome*(a: App, area: Rect) =
   let ui = a.ui
   ui.rect(area, colBackground)
@@ -9148,6 +9376,8 @@ proc drawWelcome*(a: App, area: Rect) =
       ui.cursorRing(projRows[a.projectCursor])
       if ui.navActivate("welcome.projects") and not a.busy: a.openProjectDir(projects[a.projectCursor])
   let levels = a.cfg.gameLevels
+  # Maps AE packages installed (levels of no original number), listed by name.
+  let aeMaps = a.cfg.aeMaps
   proc uniqueName(base: string): string =
     result = base
     var k = 2
@@ -9156,7 +9386,9 @@ proc drawWelcome*(a: App, area: Rect) =
       inc k
   proc levelName(n: int): string =
     ## A copy of level n: "Level1", then "Level1-Copy2", "Level1-Copy3"...
-    copyName("Level" & $n, proc(name: string): bool = dirExists(a.cfg.projectsDir / name))
+    ## An AE map's goes by its name: "OmegaTournament".
+    let base = if n in aeMaps: aeMapBase(titles.getOrDefault(n), n) else: "Level" & $n
+    copyName(base, proc(name: string): bool = dirExists(a.cfg.projectsDir / name))
   if a.newName.len == 0 and not a.busy and ui.focusId != "welcome.name":
     a.newName = uniqueName("NewLevel")
   let preview = a.newKind == nkPreview
@@ -9199,6 +9431,10 @@ proc drawWelcome*(a: App, area: Rect) =
     if n.len == 0: return true
     if n == "NewLevel": return true
     if n.startsWith("NewLevel-"): return number(n["NewLevel-".len .. ^1])
+    for m in aeMaps:
+      let base = aeMapBase(titles.getOrDefault(m), m)
+      if n == base: return true
+      if n.startsWith(base & "-Copy") and number(n[base.len + "-Copy".len .. ^1]): return true
     if not n.startsWith("Level"): return false
     let rest = n["Level".len .. ^1]
     let dash = rest.find("-Copy")
@@ -9273,16 +9509,36 @@ proc drawWelcome*(a: App, area: Rect) =
       a.levelCursor = i
       pickLevel(n)
     levelCells.add r
-  let rowsH = ((levels.len + cols - 1) div cols).float32 * 34
+  var rowsH = ((levels.len + cols - 1) div cols).float32 * 34
+  # The AE maps under the game's levels, two to a row: their names are longer.
+  if aeMaps.len > 0:
+    ui.text("Maps from AE packages", vec2(ix, ly + rowsH + 2), colTextDim, FontSmall)
+    let my = ly + rowsH + 22
+    let mw = (iw - 6) / 2
+    for i, n in aeMaps:
+      let r = rect(ix + (i mod 2).float32 * (mw + 6), my + (i div 2).float32 * 34, mw, 30)
+      let sel = onLevel and a.newLevel == n
+      let hov = ui.hover(r)
+      ui.rect(r, if sel: colAccentDim elif hov: colHover else: colPanelRaised)
+      let title = titles.getOrDefault(n, "Level " & $n)
+      ui.textIn(ui.ellipsize(title, mw - 16), r, if onLevel or hov: colText else: colTextDim, h = CenterAlign)
+      ui.tip(r, &"{title} (level {n})")
+      if hov and ui.pressed():
+        ui.consumeClick()
+        a.levelCursor = levels.len + i
+        pickLevel(n)
+      levelCells.add r
+    rowsH += 22 + ((aeMaps.len + 1) div 2).float32 * 34
   # One Tab stop: the arrow keys move through the levels, Space/Enter pick one.
-  if levels.len > 0:
+  let picks = levels & aeMaps
+  if picks.len > 0:
     let lr = rect(ix, ly, iw, rowsH - 4)
     let focused = ui.tabStop("welcome.levels", lr)
     discard ui.listNav("welcome.levels", lr, levelCells, a.levelCursor)
-    if focused and a.levelCursor in 0 ..< levels.len:
+    if focused and a.levelCursor in 0 ..< picks.len:
       let c = levelCells[a.levelCursor]
       ui.cursorRing(c)
-      if ui.navActivate("welcome.levels"): pickLevel(levels[a.levelCursor])
+      if ui.navActivate("welcome.levels"): pickLevel(picks[a.levelCursor])
   ly += rowsH + 10
 
   # Create (Open for a preview): makes whichever option is picked.
@@ -10742,15 +10998,8 @@ proc aeMapTitle(a: App, level: int): string =
   a.aeMapTitles.getOrDefault(level, "Level " & $level)
 
 proc aeMapFolder(a: App, level: int): string =
-  ## A free project name for an AE map: its name's words run together
-  ## ("Omega Tournament": OmegaTournament), then -Copy2, -Copy3...
-  var base = ""
-  for word in strutils.splitWhitespace(a.aeMapTitles.getOrDefault(level)):
-    var w = ""
-    for ch in word:
-      if ch in {'A'..'Z', 'a'..'z', '0'..'9', '_', '-'}: w.add ch
-    if w.len > 0: base.add w[0].toUpperAscii & w[1 .. ^1]
-  if base.len == 0: base = "Level" & $level
+  ## A free project name for an AE map (aeMapBase), then -Copy2, -Copy3...
+  let base = aeMapBase(a.aeMapTitles.getOrDefault(level), level)
   let dir = a.cfg.projectsDir
   copyName(base, proc(name: string): bool = dirExists(dir / name) or fileExists(dir / name))
 

@@ -756,6 +756,7 @@ Keys:
 | Ctrl+Alt+M | Move objects by a typed offset |
 | + −, 1–9, 0, Alt+0 | Grid size, show grid, snap |
 | Ctrl+I, Ctrl+Alt+I, Ctrl+Shift+I | Isolate, hide, show all |
+| H, Alt+H | Hide the selection, show all |
 | Alt+I | Save a screenshot of each shown viewport (File > Save screenshot...), one PNG per view |
 | ., Shift+. | Focus on selection (the camera glides to a clear view), reset cameras |
 | Space, Ctrl+Space | Switch the view under the mouse, maximize it |

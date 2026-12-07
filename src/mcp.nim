@@ -90,9 +90,11 @@ proc mcpTools*(): JsonNode =
       "NoOcclusion flags). Runs as a job: status is busy until it ends, then the new FURN objects or " &
       "pieces are selected. pos defaults to where the active view looks; several files go side by side " &
       "along X. credit: the models' credit, listed in the project's Third-party licenses.txt while they " &
-      "are in the level.",
+      "are in the level. inward: Inward Faces on each model's faces once placed (faces hidden in its own " &
+      "closed parts get the Invisible flag, or are removed).",
       %*{"paths": {"type": "array", "items": {"type": "string"}}, "pos": vec, "credit": {"type": "string"},
-         "as": {"type": "string", "enum": ["furniture", "geometry"]}},
+         "as": {"type": "string", "enum": ["furniture", "geometry"]},
+         "inward": {"type": "string", "enum": ["invisible", "remove"]}},
       @["paths"]),
     tool("import_decals", "Makes decals from pictures (PNG, JPG, BMP, GIF, QOI, PPM, TGA, DDS, TIFF) as File > " &
       "Import > Decal images does: each becomes a decal class of the project (d_CW_<NAME>, texture " &
@@ -105,8 +107,11 @@ proc mcpTools*(): JsonNode =
       "textures (CW_<name>, found under the map's game in TrenchBroom's preferences, then next to the map) " &
       "and their alignment; groups and linked groups become Catwalk's; brushes on hidden layers start hidden. " &
       "scale: Oni units per TrenchBroom unit (default 0.25). textures: a folder to look for the textures in " &
-      "first. Runs as a job: status is busy until it ends, then the map's brushes are selected.",
-      %*{"path": {"type": "string"}, "scale": {"type": "number"}, "textures": {"type": "string"}},
+      "first. Runs as a job: status is busy until it ends, then the map's brushes are selected. inward: " &
+      "Inward Faces on the map's faces in the same undo step (faces with a solid right in front of them " &
+      "get the Invisible flag, or are removed).",
+      %*{"path": {"type": "string"}, "scale": {"type": "number"}, "textures": {"type": "string"},
+         "inward": {"type": "string", "enum": ["invisible", "remove"]}},
       @["path"]),
     tool("set_object", "Changes an object's position, rotation (degrees), scale (furniture only: " &
       "along its own axes, scaling the geometry it owns), tint (furniture only: [r, g, b] 0-255 " &
@@ -138,6 +143,15 @@ proc mcpTools*(): JsonNode =
          "faces": {"type": "array", "items": {"type": "integer"}},
          "add": {"type": "boolean", "description": "Keep the current selection"}}),
     tool("move_selection", "Moves the selection by an offset.", %*{"offset": vec}, @["offset"]),
+    tool("inward_faces", "Runs Run > Add-Ons > Inward Faces, as one undo step: faces with a solid right in " &
+      "front of all of them (a brush, or other faces closing a space; not Invisible, transparent, scripted " &
+      "or objects' faces), so nobody can see them, get the Invisible flag (action invisible, default) or " &
+      "are removed (remove). target: level (default) or selection. Linked group copies change alike: a " &
+      "face is changed in every copy when it's inward in every copy, else in none (linked_left counts those). " &
+      "Returns the faces it found (their indices before the change) and how many changed.",
+      %*{"target": {"type": "string", "enum": ["level", "selection"]},
+         "action": {"type": "string", "enum": ["invisible", "remove"]},
+         "dry_run": {"type": "boolean", "description": "Only list the faces it would change"}}),
     tool("rescale_level", "Scales the whole level as Run > Add-Ons > Level Rescale does, as one undo " &
       "step: geometry and furniture scale, other objects keep their size and move; trigger volumes, sound " &
       "boxes, light radii, decal sizes and patrol points scale; groups, AI rooms and recorded TrenchBroom map " &

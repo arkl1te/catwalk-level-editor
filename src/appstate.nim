@@ -8,7 +8,7 @@ import ui, dialogs, menutree, pictures, skyconvert, skyfit
 import crashlog
 import collada, levelobjects, project, jobs, camera, render, geometry, geomops, objtemplates, tga,
   presets, library, fieldchoices, lighting, files, scriptedit, particlesim, modelimport,
-  importedmodels, tbmap, texanim, texfilter
+  importedmodels, tbmap, texanim, texfilter, inwardfaces
 from music import setMusicVolume, setProjectAmbients
 from std/osproc import Process
 import ambients, credits
@@ -206,6 +206,9 @@ type
     faceBefore*: (int, FaceAttr)    ## Paint select: lastFace and faceTemplate, to cancel.
     handlesBefore*: HashSet[string]
     dup*: bool                         ## Ctrl+drag: the move follows a duplicate.
+    alignArmed*: bool                  ## Move: Ctrl wasn't held since the drag began (else it duplicated).
+    alignOk*: bool                     ## Move: alignBox holds the moved selection's bounds.
+    alignBox*: (Vec3, Vec3)            ## Move: the bounds at the start; Ctrl pressed mid-drag puts them on the grid.
     carry*: bool                       ## Look drag with both buttons: the selection rides
                                        ## along with the camera (a move, startWorld = its center).
     carryLocal*: Vec3                  ## Carry: the center in the camera's frame (right, up, forward).
@@ -845,6 +848,15 @@ type
                                     ## box, 2: the one selected object.
     rescaleCorner*: array[3, bool]  ## The corner: the high side of X, Y and Z.
     rescaleError*: string
+    inwardOpen*: bool               ## Run > Add-Ons > Inward Faces is up.
+    inwardTarget*: int              ## 0: the whole level, 1: the selection.
+    inwardAction*: int              ## 0: the Invisible flag, 1: remove (InwardAction; shared with
+                                    ## the imports' Inward Faces).
+    inwardError*: string
+    tbMapInward*: bool              ## File > Import > TrenchBroom map runs Inward Faces on the map.
+    modelInwardOn*: bool            ## Import Models' Inward Faces add-on.
+    inwardDone*: int                ## How many faces the last import's Inward Faces changed...
+    inwardLeft*: int                ## ...and left alone for their linked copies.
     roomsKey*: string               ## The AI rooms' transform the views show (refreshRooms).
     pendingModelSteps*: seq[proc()]  ## Import Models' next add-on or the import, once the current job ends.
     creditsSeen*: (int, string)     ## objEpoch and project dir syncCredits last looked at.
@@ -968,7 +980,7 @@ proc defaultFov*(a: App): float32 =
 
 proc setupOpen*(a: App): bool = a.setupWin != nil and a.setupWin.visible
 
-proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen or a.modelImportOpen or a.tbMapOpen or a.rescaleOpen
+proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen or a.modelImportOpen or a.tbMapOpen or a.rescaleOpen or a.inwardOpen
 
 proc toggleRealtime*(a: App) =
   ## Realtime preview: Sound objects play (panels.updateRealtime) and the
@@ -1129,11 +1141,21 @@ proc particleSources*(a: App, only: seq[LevelObject] = @[]): seq[ParticleSource]
 
 # --- groups: membership and locking ----------------------------------------------------------
 
+var groupAtIndex: Table[int32, int]   ## Group id -> index in a.groups, as last seen.
+
 proc groupAt*(a: App, id: int32): int =
-  ## Index of group id in a.groups, or -1.
+  ## Index of group id in a.groups, or -1. Asked per row and per piece every
+  ## frame (the Map tab, group boxes): a search through a map's hundreds of
+  ## groups each time took milliseconds a frame. The index is checked on every
+  ## hit and made again when a group isn't where it says.
   if id == 0: return -1
-  for i, g in a.groups:
-    if g.id == id: return i
+  let i = groupAtIndex.getOrDefault(id, -1)
+  if i >= 0 and i < a.groups.len and a.groups[i].id == id: return i
+  for k, g in a.groups:
+    if g.id == id:
+      groupAtIndex.clear()
+      for j, h in a.groups: discard groupAtIndex.hasKeyOrPut(h.id, j)   # the first, as the search found
+      return k
   -1
 
 proc objGroup*(a: App, o: LevelObject): int32 =
@@ -3161,6 +3183,8 @@ proc frameAll*(a: App) =
       hi = max(hi, o.pos)
     a.frameBox(lo, hi)
 
+proc facesOfPiece*(a: App, piece: int32): seq[int]
+
 proc selectionBounds*(a: App): (bool, Vec3, Vec3) =
   var lo = vec3(Inf.float32)
   var hi = vec3(-Inf.float32)
@@ -3168,12 +3192,17 @@ proc selectionBounds*(a: App): (bool, Vec3, Vec3) =
     let (l, h) = o.pickBox
     lo = min(lo, l)
     hi = max(hi, h)
-  if a.geo != nil and (a.selPieces.len > 0 or a.selFaces.len > 0):
-    for i, f in a.geo.faces:
-      if f.piece in a.selPieces or i in a.selFaces:
-        for v in f.verts:
-          lo = min(lo, a.geo.points[v])
-          hi = max(hi, a.geo.points[v])
+  # Only the selection's own faces: asked several times a frame, and a walk
+  # over every face of a big level (52,000) took 2 ms each time.
+  template grow(fi: int) =
+    for v in a.geo.faces[fi].verts:
+      lo = min(lo, a.geo.points[v])
+      hi = max(hi, a.geo.points[v])
+  if a.geo != nil:
+    for p in a.selPieces:
+      for fi in a.facesOfPiece(p): grow(fi)
+    for fi in a.selFaces:
+      if fi in 0 ..< a.geo.faces.len: grow(fi)
   (lo.x <= hi.x, lo, hi)
 
 proc selectionCenter*(a: App): (bool, Vec3) =
@@ -4141,7 +4170,155 @@ proc findIssues*(a: App, extra: seq[(Severity, string)] = @[]) =
 include groups
 include mapcolls
 
-proc addTbMap*(a: App, r: TbImport): seq[int32] =
+proc inwardNote*(n: int, action: InwardAction): string =
+  ## What Inward Faces did, for the status line.
+  if n == 0: return "no inward faces"
+  let what = if n == 1: "1 inward face" else: $n & " inward faces"
+  case action
+  of iaInvisible: what & " made Invisible"
+  of iaRemove: what & " removed"
+
+proc linkedInward(a: App, check: InwardCheck, found: seq[int]): tuple[faces: seq[int], left, unaligned: int] =
+  ## Linked copies have to stay alike (an edit inside one is copied into the
+  ## rest, syncLinkedGroups): a face of a link set changes in every copy when
+  ## it's inward in every copy, else in none. Copies that don't line up face
+  ## for face (as replaceContents pairs them, through their xforms) are left
+  ## alone. left: faces of found left alone so; unaligned: those of them in
+  ## copies that don't line up.
+  result.faces = found
+  if a.geo == nil: return
+  let linked = a.linkedGroups
+  if linked.len == 0: return
+  let tree = a.groupTree
+  let byPiece = a.geo.pieceFaces
+  var bySet: Table[string, seq[int32]]
+  for id in linked: bySet.mgetOrPut(a.groups[a.groupAt(id)].link, @[]).add id
+  let foundSet = toHashSet(found)
+  var banned, added: HashSet[int]
+  for _, all in bySet:
+    # The copies not inside another copy of the same set.
+    var members: seq[int32]
+    for m in all:
+      if not all.anyIt(it != m and a.inside(m, it)): members.add m
+    if members.len < 2: continue
+    var lists: seq[seq[int]]
+    for m in members:
+      let set = tree.subtree(m)
+      var fl: seq[int]
+      for pc in 0 ..< a.geo.pieces.len:
+        if a.geo.pieces[pc].group in set:
+          for fi in byPiece[pc]:
+            if a.geo.faces[fi].objectId == -1: fl.add fi
+      lists.add fl
+    # Line the copies up with the first: each of its faces, carried through
+    # the copies' xforms, is a face of each copy with the same corners (in
+    # any order: a copy's faces and corners needn't come in the same order).
+    var aligned = lists.allIt(it.len == lists[0].len)
+    if aligned:
+      let back = a.groups[a.groupAt(members[0])].xform.inverse
+      for k in 1 ..< members.len:
+        let x = a.groups[a.groupAt(members[k])].xform * back
+        proc key(p: Vec3): (int, int, int) =
+          (int(floor(p.x * 4)), int(floor(p.y * 4)), int(floor(p.z * 4)))
+        proc centerOf(fi: int): Vec3 =
+          for v in a.geo.faces[fi].verts: result += a.geo.points[v]
+          result /= max(1, a.geo.faces[fi].verts.len).float32
+        var cells: Table[(int, int, int), seq[int]]
+        for fi in lists[k]: cells.mgetOrPut(key(centerOf(fi)), @[]).add fi
+        var order = newSeq[int](lists[0].len)
+        var taken: HashSet[int]
+        for i, f0 in lists[0]:
+          let c = x.apply(centerOf(f0))
+          let pts = a.geo.faces[f0].verts.mapIt(x.apply(a.geo.points[it]))
+          let (kx, ky, kz) = key(c)
+          var match = -1
+          block search:
+            for dx in -1 .. 1:
+              for dy in -1 .. 1:
+                for dz in -1 .. 1:
+                  for fk in cells.getOrDefault((kx + dx, ky + dy, kz + dz)):
+                    if fk in taken or a.geo.faces[fk].verts.len != pts.len: continue
+                    var same = true
+                    for v in a.geo.faces[fk].verts:
+                      if not pts.anyIt((it - a.geo.points[v]).length <= 0.05):
+                        same = false
+                        break
+                    if same:
+                      match = fk
+                      break search
+          if match < 0:
+            aligned = false
+            break
+          taken.incl match
+          order[i] = match
+        if not aligned: break
+        lists[k] = order
+    if not aligned:
+      for l in lists:
+        for fi in l:
+          banned.incl fi
+          if fi in foundSet: inc result.unaligned
+      continue
+    for i in 0 ..< lists[0].len:
+      if not lists.anyIt(it[i] in foundSet): continue
+      if lists.allIt(check.isInward(it[i])):
+        for l in lists: added.incl l[i]
+      else:
+        for l in lists: banned.incl l[i]
+  result.faces = @[]
+  for fi in found:
+    if fi in banned: inc result.left
+    else: result.faces.add fi
+  for fi in added:
+    if fi notin banned and fi notin foundSet: result.faces.add fi
+
+proc inwardFind*(a: App, faces: seq[int]): tuple[faces: seq[int], left, unaligned: int] =
+  ## Of faces, the inward ones to change: every copy of a linked group alike
+  ## (linkedInward). left: inward faces left alone for their linked copies.
+  if a.geo == nil: return
+  let check = inwardCheck(a.geo)
+  var found: seq[int]
+  for fi in faces:
+    if check.isInward(fi): found.add fi
+  a.linkedInward(check, found)
+
+proc inwardFaces*(a: App, faces: seq[int], action: InwardAction, label = "Inward Faces"): int =
+  ## Run > Add-Ons > Inward Faces (and MCP inward_faces): of faces, the ones
+  ## nobody can see (inwardfaces.nim) get the Invisible flag or are removed,
+  ## as one undo step. Returns how many changed (-1: no geometry).
+  if a.geo == nil: return -1
+  let (found, left, _) = a.inwardFind(faces)
+  let before = a.geo.clone
+  # Removing renumbers faces: the selected ones that stay keep their selection.
+  var newIndex: seq[int]
+  if action == iaRemove:
+    let gone = toHashSet(found)
+    var k = 0
+    for i in 0 ..< a.geo.faces.len:
+      newIndex.add(if i in gone: -1 else: k)
+      if i notin gone: inc k
+  result = a.geo.applyInward(found, action)
+  let leftNote = if left > 0: &"; {left} left alone: not inward in every linked copy of their group" else: ""
+  if result == 0:
+    a.say(label & ": " & inwardNote(0, action) &
+          (if left > 0: leftNote else: " (no face has a solid just in front of all of it)"))
+    return
+  if action == iaRemove:
+    var sel: HashSet[int]
+    for fi in a.selFaces:
+      if fi < newIndex.len and newIndex[fi] >= 0: sel.incl newIndex[fi]
+    a.selFaces = sel
+    if a.lastFace >= 0 and a.lastFace < newIndex.len: a.lastFace = newIndex[a.lastFace]
+  # Every linked copy changed alike: nothing for the sync to copy (it would
+  # rebuild the copies, and their hidden pieces would show).
+  a.storeLinkSigs()
+  a.push geoCmd(label, before, a.geo)
+  var note = label & ": " & inwardNote(result, action) & leftNote
+  if action == iaInvisible and not a.showInvisible:
+    note.add " (the Editor-only button's Invisible faces shows them)"
+  a.say note
+
+proc addTbMap*(a: App, r: TbImport, inward = -1): seq[int32] =
   ## A TrenchBroom map from File > Import > TrenchBroom map (tbmap.nim): its
   ## brushes become pieces where the map has them, its groups Catwalk groups
   ## (linked copies stay linked to each other, not to an earlier import of the
@@ -4185,6 +4362,18 @@ proc addTbMap*(a: App, r: TbImport): seq[int32] =
   a.geo.mapScales.keepItIf(it.file != name)
   a.geo.mapScales.add MapScale(file: name, scale: parseFloat($r.scale))
   a.geo.bump()
+  # Inward Faces on the map's faces (hidden by anything in the level), in the same undo step.
+  a.inwardDone = 0
+  a.inwardLeft = 0
+  if inward >= 0:
+    var mine: seq[int]
+    for fi, f in a.geo.faces:
+      if f.piece >= basePiece: mine.add fi
+    let action = InwardAction(inward)
+    let (found, left, _) = a.inwardFind(mine)
+    a.inwardDone = a.geo.applyInward(found, action)
+    a.inwardLeft = left
+    a.storeLinkSigs()
   a.addProjectTextures(r.textures)
   a.push geoCmd("Import " & r.file.extractFilename, geoBefore, a.geo)
 

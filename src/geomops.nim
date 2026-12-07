@@ -1256,6 +1256,7 @@ proc clipPieces*(g: Geometry, pieces: HashSet[int32], pl: Plane, side: Side,
   ## brushes are closed again with a cap. A piece the plane misses stays whole
   ## on its side and is left out of the other.
   let byPiece = g.pieceFaces
+  let firstNew = g.points.len
   var faces: seq[Face]
   for f in g.faces:
     if f.piece notin pieces: faces.add f
@@ -1313,7 +1314,7 @@ proc clipPieces*(g: Geometry, pieces: HashSet[int32], pl: Plane, side: Side,
           kept.add f
       faces.add kept
   g.faces = faces
-  g.weld(0.01)
+  g.weldFrom(firstNew, 0.01)
 
 # --- CSG ---------------------------------------------------------------------------------
 
@@ -2106,6 +2107,7 @@ proc replacePiece*(g: Geometry, pc: int32, planes: seq[Plane], maps: seq[UVMap],
   ## no volume.
   let polys = solidFromPlanes(planes)
   if polys.len < 4: return false
+  let firstNew = g.points.len
   var keep: seq[Face]
   for f in g.faces:
     if f.piece != pc: keep.add f
@@ -2127,7 +2129,7 @@ proc replacePiece*(g: Geometry, pc: int32, planes: seq[Plane], maps: seq[UVMap],
     else:
       g.mapNewFace(f, m.attr, densityOf(m.attr.texture))
     g.faces.add f
-  g.weld(0.01)
+  g.weldFrom(firstNew, 0.01)
   true
 
 proc rehullPiece*(g: Geometry, pc: int32, points: seq[Vec3], maps: seq[UVMap],
@@ -2186,6 +2188,7 @@ proc hullLike*(g: Geometry, points: seq[Vec3], src: seq[int], densityOf: proc(te
     attr.frame = g.texFrame(f, densityOf(f.texture))
     looks.add attr
   if remove.len > 0: g.removePieces(remove)
+  let firstNew = g.points.len
   let pc = g.pieces.len.int32
   g.pieces.add Piece(brush: true, group: group)
   for (i, poly) in polys:
@@ -2228,7 +2231,7 @@ proc hullLike*(g: Geometry, points: seq[Vec3], src: seq[int], densityOf: proc(te
     else:
       g.mapNewFace(f, attr, densityOf(attr.texture))
     g.faces.add f
-  g.weld(0.01)
+  g.weldFrom(firstNew, 0.01)
   pc
 
 proc csgMerge*(g: Geometry, pieces: seq[int32], densityOf: proc(tex: string): float32): bool =

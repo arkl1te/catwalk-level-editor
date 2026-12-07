@@ -4,7 +4,7 @@
 import std/[algorithm, base64, json, math, os, sequtils, sets, strformat, strutils, tables]
 import vmath, bumpy, pixie
 import appstate, camera, geometry, geomops, jobs, levelobjects, mcp, objtemplates, panels,
-       project, screenshot, viewtools, tbmap
+       project, screenshot, viewtools, tbmap, inwardfaces
 
 const
   DefaultLimit = 200
@@ -30,6 +30,13 @@ proc strArg(j: JsonNode, name: string): string =
 
 proc needProject(a: App) =
   if a.proj == nil: fail "No project is open"
+
+proc inwardArg(j: JsonNode): int =
+  ## An import's inward: an InwardAction, -1 = none.
+  let v = j{"inward"}.getStr
+  if v.len == 0: return -1
+  if v notin ["invisible", "remove"]: fail "inward is invisible or remove"
+  parseEnum[InwardAction](v).int
 
 proc needGeometry(a: App) =
   a.needProject()
@@ -535,7 +542,7 @@ proc callTool(a: App, name: string, j: JsonNode): JsonNode =
     let kind = j{"as"}.getStr("furniture")
     if kind notin ["furniture", "geometry"]: fail "as is furniture or geometry"
     a.importModels(paths, if j.hasKey("pos"): j.vecArg("pos") else: vec3(0, 0, 0), j.hasKey("pos"),
-                   credit = j{"credit"}.getStr, asGeometry = kind == "geometry")
+                   credit = j{"credit"}.getStr, asGeometry = kind == "geometry", inward = j.inwardArg)
     a.status
   of "import_decals":
     if a.proj == nil: fail "No project is open"
@@ -559,7 +566,7 @@ proc callTool(a: App, name: string, j: JsonNode): JsonNode =
     if not (scale >= MinTbScale and scale <= MaxTbScale): fail &"scale goes from {MinTbScale} to {MaxTbScale}"
     let tex = j{"textures"}.getStr.expandTilde
     if tex.len > 0 and not dirExists(tex): fail "No such folder: " & tex
-    a.importTbMap(f.absolutePath, scale.float32, if tex.len > 0: tex.absolutePath else: "")
+    a.importTbMap(f.absolutePath, scale.float32, if tex.len > 0: tex.absolutePath else: "", j.inwardArg)
     a.status
   of "set_object": a.setObject(j)
   of "list_pieces": a.listPieces(j)
@@ -574,6 +581,25 @@ proc callTool(a: App, name: string, j: JsonNode): JsonNode =
     a.moveSelection(j.vecArg("offset"))
     a.status{"selection"}
   of "set_camera": a.setCamera(j)
+  of "inward_faces":
+    a.needGeometry()
+    if a.busy: fail "Busy: " & a.job.title
+    let actionName = j{"action"}.getStr("invisible")
+    if actionName notin ["invisible", "remove"]: fail "action is invisible or remove"
+    let action = parseEnum[InwardAction](actionName)
+    var faces: seq[int]
+    case j{"target"}.getStr("level")
+    of "level": faces = toSeq(0 ..< a.geo.faces.len)
+    of "selection":
+      faces = toSeq(a.selectedFaceSet.items)
+      if faces.len == 0: fail "Nothing is selected: select brushes or faces"
+    else: fail "target is level or selection"
+    faces.sort()
+    let (found, left, unaligned) = a.inwardFind(faces)
+    if j{"dry_run"}.getBool:
+      return %*{"faces": found, "linked_left": left, "linked_unaligned": unaligned, "changed": 0}
+    let n = a.inwardFaces(faces, action)
+    %*{"faces": found, "linked_left": left, "changed": n, "result": inwardNote(n, action)}
   of "rescale_level":
     a.needGeometry()
     if a.busy: fail "Busy: " & a.job.title

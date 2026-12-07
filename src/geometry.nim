@@ -362,6 +362,98 @@ proc weld*(g: Geometry, eps = 0.01'f32) =
       else: inc i
   g.compact(keepPieces = true)
 
+proc weldFrom*(g: Geometry, first: int, eps = 0.01'f32) =
+  ## weld for an edit that made the points from first on: only those merge,
+  ## into an earlier point closer than eps or into each other. Earlier points
+  ## stay where they are: weld moved points anywhere in the level by up to
+  ## eps, and a linked copy whose corners moved read as an edit inside it, so
+  ## every cut synced copies it never touched. Faces that use none of the new
+  ## points stay as they are; points no face uses go.
+  let n = g.points.len
+  var remap = newSeq[int32](n)
+  for i in 0 ..< n: remap[i] = i.int32
+  proc cell(p: Vec3): (int, int, int) =
+    (int(floor(p.x / eps)), int(floor(p.y / eps)), int(floor(p.z / eps)))
+  if first < n:
+    var grid: Table[(int, int, int), seq[int32]]
+    var lo = g.points[first]
+    var hi = lo
+    for i in first ..< n:
+      let p = g.points[i]
+      grid.mgetOrPut(cell(p), @[]).add i.int32
+      lo = min(lo, p)
+      hi = max(hi, p)
+    lo -= vec3(eps, eps, eps)
+    hi += vec3(eps, eps, eps)
+    # A new point goes to the first earlier point within eps.
+    for j in 0 ..< min(first, n):
+      let p = g.points[j]
+      if p.x < lo.x or p.y < lo.y or p.z < lo.z or p.x > hi.x or p.y > hi.y or p.z > hi.z: continue
+      let k = cell(p)
+      for dx in -1 .. 1:
+        for dy in -1 .. 1:
+          for dz in -1 .. 1:
+            let c = (k[0] + dx, k[1] + dy, k[2] + dz)
+            if c notin grid: continue
+            for i in grid[c]:
+              if remap[i] == i and (g.points[i] - p).length <= eps: remap[i] = j.int32
+    # The rest merge into each other, the first of them staying.
+    var reps: Table[(int, int, int), seq[int32]]
+    for i in first ..< n:
+      if remap[i] != i: continue
+      let p = g.points[i]
+      let k = cell(p)
+      var found = -1'i32
+      for dx in -1 .. 1:
+        for dy in -1 .. 1:
+          for dz in -1 .. 1:
+            let c = (k[0] + dx, k[1] + dy, k[2] + dz)
+            if found < 0 and c in reps:
+              for r in reps[c]:
+                if (g.points[r] - p).length <= eps:
+                  found = r
+                  break
+      if found >= 0: remap[i] = found
+      else: reps.mgetOrPut(k, @[]).add i.int32
+  # Only faces with new points change: their corners merged, and corners
+  # that collapsed onto their neighbour dropped (as weld does).
+  var keep: seq[Face]
+  for f in g.faces.mitems:
+    var touched = false
+    for v in f.verts:
+      if v >= first:
+        touched = true
+        break
+    if touched:
+      for v in f.verts.mitems: v = remap[v]
+      var i = 0
+      while i < f.verts.len and f.verts.len > 0:
+        let j = (i + 1) mod f.verts.len
+        if f.verts.len > 1 and f.verts[i] == f.verts[j]:
+          f.verts.delete(j)
+          f.uvs.delete(j)
+          f.colors.delete(j)
+          if j < f.anims.len: f.anims.delete(j)
+          f.lightAnims.setLen 0   # until the next bake
+        else: inc i
+      if f.verts.len < 3: continue
+    keep.add f
+  g.faces = keep
+  # Points no face uses go (positions stay; only their numbers change).
+  var used = newSeq[bool](n)
+  for f in g.faces:
+    for v in f.verts: used[v] = true
+  var newIndex = newSeq[int32](n)
+  var pts: seq[Vec3]
+  for i, p in g.points:
+    if used[i]:
+      newIndex[i] = pts.len.int32
+      pts.add p
+  g.points = pts
+  for f in g.faces.mitems:
+    for v in f.verts.mitems: v = newIndex[v]
+  g.bump()
+
 # --- import from OniSplit's AKEV XML ---------------------------------------------------------------
 
 proc importAkevXml*(path: string): Geometry =

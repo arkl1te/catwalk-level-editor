@@ -254,9 +254,12 @@ const ArkliteCommands* = [
   ("ark_chr_give", "character:int item:string amount:int", btVoid,
    "Arklite: gives a character a power-up: ammo, cell, hypo, shield (points, 100 is a full force " &
    "field), invis (ticks, 60 a second) or lsi."),
-  ("ark_chr_speed", "character:int part:string{\"move\" | \"attack\" | \"reload\" | \"holster\"} percent:int seconds:float", btVoid,
-   "Arklite: makes a character's moves, attacks, reloads or holstering faster by that percent " &
-   "(0-100) for that many seconds. Firing stays as fast as before."),
+  ("ark_chr_speed", "character:int part:string{\"move\" | \"attack\" | \"reload\" | \"holster\" | \"slide\" | " &
+   "\"getup\" | \"jump\" | \"pickup\"} percent:int seconds:float", btVoid,
+   "Arklite: makes a character's moves, attacks, reloads, holstering, getting up or pickups faster " &
+   "by that percent (0-100) for that many seconds, or slides go that much further and faster in " &
+   "the same time and jumps that much higher and further under the same gravity. Firing stays as " &
+   "fast as before."),
 ]
 
 const ParticleSpec* = "tag:string [command:string | do:string{\"do\"} event:string]"

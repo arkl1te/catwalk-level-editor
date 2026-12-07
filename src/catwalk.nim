@@ -161,6 +161,7 @@ proc frame(a: App) =
   a.drawModelImport()
   a.drawTbMapImport()
   a.drawRescaleLevel()
+  a.drawInwardFaces()
   a.drawSkyImport()
   a.drawAeMapImport()
   a.drawAmbientEditor()

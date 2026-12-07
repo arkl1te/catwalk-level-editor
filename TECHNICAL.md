@@ -660,6 +660,77 @@ volumes and decals halved, door Centers kept 16.5 above their doors; Build: OniS
 the 240 scaled rooms (within 1e-6 of the original times 0.5 plus the offset), all 29
 doors matched their frames. Dialog with libei clicks and typing. Not run in the game.
 
+## Inward Faces
+
+Faces nobody can see, because the space just in front of them is inside a solid (the
+sides where two brushes touch, a brush buried in another, a model's parts sunk into
+each other), get the Invisible flag or are removed. inwardfaces.nim finds them; three
+places use it:
+
+- Run > Add-Ons > Inward Faces (panels.drawInwardFaces, appstate.inwardFaces; MCP
+  `inward_faces`, with dry_run): Target Level or Selection (the selected faces, or every
+  face of the selected pieces), Action "Apply invisible flag" or "Remove face". One undo
+  step.
+- File > Import > TrenchBroom map's Inward Faces checkbox (appstate.addTbMap; MCP
+  `import_map` inward): runs on the new pieces' faces against the level they land in,
+  in the import's own undo step.
+- File > Import > Models' Inward Faces add-on (MCP `import_model` inward): as furniture
+  or level geometry, on the model's own faces once placed (only its own closed parts
+  hide them); Files only removes them (an OBJ has no Invisible flag) and writes
+  `<name>_noinward.obj` (inwardFilesJob, withoutInwardPolys: a polygon goes when all of
+  its triangles are inward).
+
+Candidates: the level's own faces (objectId -1), not Ghost, door frames, markers or
+hidden pieces' faces. Solids, the things that hide a face:
+
+- Brushes (Piece.brush: closed and convex), exact. The face is clipped by every brush
+  near it (planes grown by Tol 0.002); a part inside one, at least MinDepth 0.01 deep at
+  Probe 0.05 in front of the face, is hidden. The face is inward when nothing wider than
+  MinWidth 0.005 (2 * area / perimeter) is left: cutting along a grown side leaves
+  Tol-wide strips where two solids meet, and a 0.02 strip showed in the views as a dashed
+  line. A face cut into more than MaxFrags 4000 bits is kept (a ground under ~1500
+  brushes took 11 s). A cheap pass first: the face's center and corners (5% in) must be
+  covered at depth -Probe, so faces whose center lies on a seam between two solids still
+  pass it.
+- Closed meshes: any other faces joined at their edges into a closed surface (union-find
+  over edges; where more than two faces share an edge they pair by angle around it, so
+  two touching boxes stay two meshes). What the brushes leave is sampled every 1 unit and
+  along its edges; a sample is hidden when its front is inside the mesh (vertical ray
+  parity, the majority of three rays; triangles in an X/Z grid).
+- Not solids: Invisible, Transparent, Ghost, door frame and scripted faces, objects'
+  faces (doors move), hidden pieces. A face is never hidden by its own piece or mesh.
+- settle: a brush with Invisible sides (from an earlier run) stays a solid while each of
+  those sides is itself hidden by the other solids, a greatest fixed point (all on, a
+  brush turned off when one of its Invisible sides isn't hidden, until nothing changes).
+  Without it a second run left alone what the first had made possible.
+
+Remove keeps the pieces' numbers and makes a piece that lost a face stop being a brush
+(it's open now); Invisible pieces stay brushes. Lab Island with LevelTwo.map: ~1.1 s to
+find, ~1.4 s with settle.
+
+Linked groups: syncLinkedGroups copies an edited copy over the others, so per-copy
+results would spread. appstate.linkedInward matches each face to the same face of every
+other copy (through the group xforms, corners within 0.05) and changes it in all of them
+when it's inward in all of them, else in none ("N left alone: not inward in every linked
+copy"). Faces it can't match are left alone. storeLinkSigs runs before the push, so the
+sync sees no edit.
+
+Seams: Oni and the editor draw faces as triangles, and where a face's corner lies on
+another face's side (a T-junction) the rasterizer leaves pixel cracks a hidden face
+behind used to fill. With the faces gone or Invisible, those cracks show the sky or
+what's behind; in the editor they show as the cyan Invisible tint when Editor-only >
+Invisible faces is on.
+
+Verified: tmp/inward/t.nim (25 headless cases: touching, overlapping, half covered,
+buried, stacked on a floor, meshes, Invisible and clip brushes, second runs, removal,
+model polygons) and tmp/inward/f.nim (Files only: sunk.obj 18 polygons, 11 written back,
+a missing file's error). Rig tmp/inwardrig (nested KWin cw-inward, MCP 47497) on Lab
+Island + LevelTwo.map: 15249 faces made Invisible, six views compared before and after
+(0.2-0.8% of pixels differ, all at T-junction cracks), and tmp/inwardlab/r2.nim casts a
+ray through every changed pixel: none of the flagged faces is the first thing it hits.
+TrenchBroom import with the add-on is one undo step; sunk.obj as furniture and as level
+geometry, both actions; both dialogs with libei clicks and typing. Not run in the game.
+
 ## Logs and crash reports
 
 Catwalk keeps a log of each run, and a report of each crash, in

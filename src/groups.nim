@@ -119,76 +119,137 @@ proc depth(a: App, gid: int32): int =
     g = if i >= 0: a.groups[i].parent else: 0
     inc result
 
-proc subtree(a: App, gid: int32): HashSet[int32] =
+type GroupTree = object
+  ## The group table's links, made once for many lookups: groupAt and a walk
+  ## over every group per question are linear, which with hundreds of groups
+  ## selected (a whole imported map) took most of each frame.
+  at: Table[int32, int]                ## Group id -> its index in a.groups.
+  kids: Table[int32, seq[int32]]       ## Group id -> the groups directly inside it.
+
+proc groupTree(a: App): GroupTree =
+  for i, g in a.groups:
+    if not result.at.hasKey(g.id): result.at[g.id] = i   # groupAt finds the first
+    if g.parent != 0: result.kids.mgetOrPut(g.parent, @[]).add g.id
+
+proc subtree(t: GroupTree, gid: int32): HashSet[int32] =
   ## gid and every group inside it (none when gid isn't a group). Walks down
   ## from gid: asking inside() of every group walked up through groupAt, a
   ## linear search, which with an imported map's 367 groups made each edit
   ## check of its linked groups slow.
-  var kids: Table[int32, seq[int32]]
-  var known = false
-  for g in a.groups:
-    if g.id == gid: known = true
-    if g.parent != 0: kids.mgetOrPut(g.parent, @[]).add g.id
-  if not known: return
+  if not t.at.hasKey(gid): return
   var todo = @[gid]
   while todo.len > 0:
     let id = todo.pop
     if result.containsOrIncl(id): continue
-    for k in kids.getOrDefault(id): todo.add k
+    for k in t.kids.getOrDefault(id): todo.add k
+
+proc subtree(a: App, gid: int32): HashSet[int32] = a.groupTree.subtree(gid)
+
+var worldSetCache: tuple[geo: Geometry, version: int, world: seq[bool]]
 
 proc worldPieceSet(a: App): seq[bool] =
-  ## Which pieces have level geometry (faces no object owns).
+  ## Which pieces have level geometry (faces no object owns). Kept until the
+  ## geometry changes: asked every frame while a group is selected or open,
+  ## and a walk over every face of a big level is most of a frame's budget.
   if a.geo == nil: return
-  result = newSeq[bool](a.geo.pieces.len)
-  for f in a.geo.faces:
-    if f.objectId == -1 and f.piece >= 0 and f.piece < result.len: result[f.piece] = true
+  if worldSetCache.geo != a.geo or worldSetCache.version != a.geo.version:
+    var world = newSeq[bool](a.geo.pieces.len)
+    for f in a.geo.faces:
+      if f.objectId == -1 and f.piece >= 0 and f.piece < world.len: world[f.piece] = true
+    worldSetCache = (a.geo, a.geo.version, world)
+  worldSetCache.world
 
-proc members*(a: App, gid: int32): (seq[LevelObject], seq[int32]) =
-  ## The objects and pieces in group gid, groups inside it included.
-  let set = a.subtree(gid)
-  var live: HashSet[LevelObject]
-  for o in a.objects: live.incl o
+type GroupScan* = object
+  ## What members and groupBounds need, made in one pass over the level, so a
+  ## frame with many groups selected asks it per group instead of walking
+  ## every face per group (Select all in a map of 367 groups: 400 ms a frame).
+  tree: GroupTree
+  live: HashSet[LevelObject]
+  piecesOf: Table[int32, seq[int32]]   ## Group id -> its own pieces with level geometry, in order.
+
+proc groupScan*(a: App): GroupScan =
+  result.tree = a.groupTree
+  for o in a.objects: result.live.incl o
+  if a.geo == nil: return
+  let world = a.worldPieceSet
+  for pc in 0 ..< world.len:
+    let pg = a.geo.pieces[pc].group
+    if world[pc] and pg != 0: result.piecesOf.mgetOrPut(pg, @[]).add pc.int32
+
+proc members*(a: App, s: GroupScan, gid: int32): (seq[LevelObject], seq[int32]) =
+  ## members, from a scan made once for many groups.
+  let set = s.tree.subtree(gid)
+  if set.len == 0: return
   for g in a.groups:
     if g.id in set:
       for o in g.objs:
-        if o in live: result[0].add o
-  let world = a.worldPieceSet
-  for pc in 0 ..< world.len:
-    if world[pc] and a.geo.pieces[pc].group in set: result[1].add pc.int32
+        if o in s.live: result[0].add o
+  for id in set: result[1].add s.piecesOf.getOrDefault(id)
+  result[1].sort
 
-proc groupBounds*(a: App, gid: int32): (bool, Vec3, Vec3) =
-  ## The box around a group's contents (TrenchBroom draws it around groups).
+proc members*(a: App, gid: int32): (seq[LevelObject], seq[int32]) =
+  ## The objects and pieces in group gid, groups inside it included.
+  a.members(a.groupScan, gid)
+
+proc groupBounds(a: App, s: GroupScan, gid: int32): (bool, Vec3, Vec3) =
+  ## Only the group's own pieces' faces are looked at (the level's other
+  ## faces cost a frame's budget, every frame a group is selected or open).
   var lo = vec3(Inf.float32)
   var hi = vec3(-Inf.float32)
-  let (objs, pieces) = a.members(gid)
+  let (objs, pieces) = a.members(s, gid)
   for o in objs:
     let (l, h) = o.pickBox
     lo = min(lo, l)
     hi = max(hi, h)
-  if pieces.len > 0:
-    let set = toHashSet(pieces)
-    for f in a.geo.faces:
-      if f.objectId == -1 and f.piece in set:
-        for v in f.verts:
-          lo = min(lo, a.geo.points[v])
-          hi = max(hi, a.geo.points[v])
+  for pc in pieces:
+    for fi in a.facesOfPiece(pc):
+      let f = a.geo.faces[fi]
+      if f.objectId != -1: continue
+      for v in f.verts:
+        lo = min(lo, a.geo.points[v])
+        hi = max(hi, a.geo.points[v])
   (lo.x <= hi.x, lo, hi)
 
-proc selectGroup*(a: App, gid: int32, on = true) =
-  let (objs, pieces) = a.members(gid)
+proc groupBounds*(a: App, gid: int32): (bool, Vec3, Vec3) =
+  ## The box around a group's contents (TrenchBroom draws it around groups).
+  a.groupBounds(a.groupScan, gid)
+
+proc groupBoxes*(a: App, gids: seq[int32]): seq[(bool, Vec3, Vec3)] =
+  ## groupBounds of each group, from one scan of the level.
+  if gids.len == 0: return
+  let s = a.groupScan
+  for g in gids: result.add a.groupBounds(s, g)
+
+proc selectGroup(a: App, s: GroupScan, gid: int32, on = true) =
+  let (objs, pieces) = a.members(s, gid)
   for o in objs: o.selected = on
   for pc in pieces:
     if on: a.selPieces.incl pc else: a.selPieces.excl pc
 
+proc selectGroup*(a: App, gid: int32, on = true) = a.selectGroup(a.groupScan, gid, on)
+
 proc selectedUnits*(a: App): (seq[int32], bool) =
   ## Closed groups the selection holds, outermost (what a click selects), and
-  ## whether it also holds objects or pieces outside them.
+  ## whether it also holds objects or pieces outside them. unitOf is asked once
+  ## per group, not per selected piece (a select all holds thousands).
   var seen: HashSet[int32]
+  var unit: Table[int32, int32]
   proc note(gid: int32, res: var (seq[int32], bool)) =
-    let u = a.unitOf(gid)
+    var u: int32
+    if gid == 0: u = 0
+    elif unit.hasKey(gid): u = unit[gid]
+    else:
+      u = a.unitOf(gid)
+      unit[gid] = u
     if u == 0: res[1] = true
     elif not seen.containsOrIncl(u): res[0].add u
-  for o in a.selection: note(a.objGroup(o), result)
+  let sel = a.selection
+  if sel.len > 0:
+    var objGroup: Table[LevelObject, int32]   # as objGroup: the first group holding it
+    for g in a.groups:
+      for o in g.objs:
+        if not objGroup.hasKey(o): objGroup[o] = g.id
+    for o in sel: note(objGroup.getOrDefault(o, 0), result)
   for pc in a.selPieces: note(a.pieceGroup(pc), result)
 
 proc expandGroupSelection*(a: App) =
@@ -196,7 +257,10 @@ proc expandGroupSelection*(a: App) =
   ## (TrenchBroom selects group nodes; select all and the rest select members.
   ## The Map tab opens the group first to select one member: openTo).
   if a.groups.len == 0: return
-  for u in a.selectedUnits[0]: a.selectGroup(u)
+  let units = a.selectedUnits[0]
+  if units.len == 0: return
+  let s = a.groupScan
+  for u in units: a.selectGroup(s, u)
 
 proc closedGroupSelected*(a: App): bool = a.selectedUnits[0].len > 0
 
@@ -207,6 +271,7 @@ proc onlyGroupsSelected*(a: App): bool =
 proc memberCounts(a: App): Table[int32, (int, int)] =
   ## Per group: how many objects and pieces it holds, groups inside it
   ## included, and how many of them are selected.
+  let t = a.groupTree
   proc count(a: App, gid: int32, sel: bool, res: var Table[int32, (int, int)]) =
     var g = gid
     var guard = 0
@@ -215,7 +280,7 @@ proc memberCounts(a: App): Table[int32, (int, int)] =
       inc c[0]
       if sel: inc c[1]
       res[g] = c
-      let i = a.groupAt(g)
+      let i = t.at.getOrDefault(g, -1)
       g = if i >= 0: a.groups[i].parent else: 0
       inc guard
   var live: HashSet[LevelObject]
@@ -249,12 +314,13 @@ proc pruneGroups(a: App) =
   for pc in 0 ..< world.len:
     if world[pc]: used.incl a.geo.pieces[pc].group
   var full: HashSet[int32]
+  let t = a.groupTree
   for g in a.groups:
     if g.objs.len > 0 or g.id in used:
       var p = g.id
       var guard = 0
       while p != 0 and not full.containsOrIncl(p) and guard < 1000:
-        let i = a.groupAt(p)
+        let i = t.at.getOrDefault(p, -1)
         p = if i >= 0: a.groups[i].parent else: 0
         inc guard
   a.groups.keepIf(proc(g: Group): bool = g.id in full)
@@ -263,6 +329,7 @@ proc pruneGroups(a: App) =
 
 type GroupIndex = object
   ## Lookups for comparing and copying group contents, made once per sync.
+  tree: GroupTree
   objGroup: Table[LevelObject, int32]
   byPiece: seq[seq[int]]
   owned: Table[int32, seq[int]]
@@ -270,6 +337,7 @@ type GroupIndex = object
   groupPieces: Table[int32, seq[int]]   ## Per group: its own pieces with level geometry, in order.
 
 proc groupIndex(a: App): GroupIndex =
+  result.tree = a.groupTree
   var live: HashSet[LevelObject]
   for o in a.objects: live.incl o
   for g in a.groups:
@@ -307,9 +375,11 @@ proc linkedSig(a: App, gid: int32, ix: GroupIndex): LinkSig =
   ## The group's objects and geometry exactly as they are, and its xform. A
   ## different sig with the same xform is an edit inside it; a new xform is the
   ## group moved whole (transformSelectedGroups), which changes nothing inside.
-  let set = a.subtree(gid)
-  proc linkOf(id: int32): string =
-    if id == gid: "" else: a.groups[a.groupAt(id)].link
+  let set = ix.tree.subtree(gid)
+  # A template, not a closure: a closure's environment held a copy of ix (a
+  # face list per piece), made and freed per linked group on every edit.
+  template linkOf(id: int32): string =
+    (if id == gid: "" else: a.groups[ix.tree.at[id]].link)
   var objs = ""
   for o in a.objects:
     let og = ix.objGroup.getOrDefault(o, 0)
@@ -333,7 +403,7 @@ proc linkedSig(a: App, gid: int32, ix: GroupIndex): LinkSig =
     geo = geo !& hash(a.geo.pieces[pc].brush) !& hash(linkOf(pg)) !& hash(ix.byPiece[pc].len)
     for fi in ix.byPiece[pc]:
       if a.geo.faces[fi].objectId == -1: geo = geo !& faceSig(a.geo.faces[fi], a.geo)
-  (hash(objs), !$geo, a.groups[a.groupAt(gid)].xform)
+  (hash(objs), !$geo, a.groups[ix.tree.at[gid]].xform)
 
 proc linkedGroups(a: App): seq[int32] =
   ## Groups whose link set has more than one member.
@@ -517,20 +587,30 @@ proc syncLinkedGroups(a: App, c: var Cmd) =
   var geoTouched = a.adoptNew(c)
   a.pruneGroups()
   let linked = a.linkedGroups
+  # The sigs of the last check, when nothing changed after it: what
+  # storeLinkSigs would work out again (a second pass over every linked group).
+  var fresh: Table[int32, LinkSig]
+  var freshNow = false
   if linked.len > 0:
-    let geoStart = if a.geo != nil: a.geo.clone else: nil
+    # The geometry as it was, copied only once a sync is going to change it
+    # (a copy of the whole level per edit otherwise).
+    var geoStart: Geometry = nil
     let objCount = c.extra.len
     var guard = 0
     while guard < 32:
       inc guard
       let ix = a.groupIndex
       var changed: seq[(int32, bool, bool)]
+      fresh.clear()
       for id in a.linkedGroups:
         let now = a.linkedSig(id, ix)
+        fresh[id] = now
         let was = a.linkSigs.getOrDefault(id, now)
         if now[2] == was[2] and (now[0] != was[0] or now[1] != was[1]):
           changed.add (id, now[0] != was[0], now[1] != was[1])
-      if changed.len == 0: break
+      if changed.len == 0:
+        freshNow = true
+        break
       # The edited copy: the outermost changed group, preferring the open one.
       var best = 0
       proc rank(k: int): (int, int) =
@@ -544,6 +624,7 @@ proc syncLinkedGroups(a: App, c: var Cmd) =
       for g in a.groups:
         if g.link == link and g.id != sid and not a.inside(g.id, sid) and not a.inside(sid, g.id):
           targets.add g.id
+      if geoStart == nil and a.geo != nil and targets.len > 0: geoStart = a.geo.clone
       for t in targets: a.replaceContents(t, sid, doObjs, doGeo, c)
       a.pruneGroups()
       # The copies are in line now; what changed inside the source still has
@@ -560,7 +641,8 @@ proc syncLinkedGroups(a: App, c: var Cmd) =
         c.extra.insert(geoCmd(c.label, geoStart, a.geo), objCount)
   if geoTouched and c.geoBefore != nil and a.geo != nil: c.geoAfter = a.geo.clone
   a.refreshOpenSet()
-  a.storeLinkSigs()
+  if freshNow: a.linkSigs = fresh
+  else: a.storeLinkSigs()
 
 proc amendLast*(a: App) =
   ## A live edit merged into the last undo step (Face tab typing): its linked
@@ -764,25 +846,31 @@ proc selectionIsLinked*(a: App): bool =
   let (units, _) = a.selectedUnits
   a.linkedCount(units[0]) > 1
 
+proc affectedLinks(a: App, units: seq[int32], t: GroupTree): HashSet[string] =
+  if units.len == 0: return
+  var n: CountTable[string]
+  for g in a.groups: n.inc g.link
+  for u in units:
+    for id in t.subtree(u):
+      let link = a.groups[t.at[id]].link
+      if n[link] > 1: result.incl link
+
 proc affectedLinks*(a: App): HashSet[string] =
   ## Link sets an edit of the selection reaches: those of the selected groups
   ## and of the groups inside them, when they have other members.
-  for u in a.selectedUnits[0]:
-    for id in a.subtree(u):
-      if a.linkedCount(id) > 1: result.incl a.groups[a.groupAt(id)].link
+  a.affectedLinks(a.selectedUnits[0], a.groupTree)
 
 proc linkedOutlines*(a: App): seq[int32] =
   ## Groups the selection's links reach, minus the selected groups and the
   ## groups inside them (the views dash their boxes).
-  let links = a.affectedLinks
+  let units = a.selectedUnits[0]
+  let t = a.groupTree
+  let links = a.affectedLinks(units, t)
   if links.len == 0: return
-  let sel = toHashSet(a.selectedUnits[0])
+  var inSel: HashSet[int32]
+  for u in units: inSel.incl t.subtree(u)
   for g in a.groups:
-    if g.link notin links: continue
-    var inSel = false
-    for u in sel:
-      if a.inside(g.id, u): inSel = true
-    if not inSel: result.add g.id
+    if g.link in links and g.id notin inSel: result.add g.id
 
 proc openGroup*(a: App, gid: int32) =
   ## Double-click: edit inside the group; the rest is locked until it closes.

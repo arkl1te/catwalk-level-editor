@@ -6,7 +6,7 @@
 import std/[os, osproc, strutils, strformat, math, tables, sets, algorithm, times, sequtils, xmltree, xmlparser]
 import silky, vmath, bumpy, pixie
 import theme, ui, dialogs, icons, music, sky, menutree, colorpick, mcp, pictures, skyconvert, skyfit, tga
-import crashlog, shellopen, credits, lowpoly, splitmodel, resizemodel
+import crashlog, shellopen, credits, lowpoly, splitmodel, resizemodel, inwardfaces
 import particleevents, levelobjects, project, jobs, camera, render, geometry, geomops, objtemplates, appstate, viewtools,
   presets, library, thumbs, fieldchoices, fieldtypes, classes, files, soundscene, particlesim, ambients,
   modelimport, importedmodels, tbmap, texanim, texfilter
@@ -609,6 +609,13 @@ proc openSkyConvert(a: App) =
   a.ui.navId = ""
   a.ui.focusId = ""
 
+proc openInwardFaces(a: App) =
+  ## Run > Add-Ons > Inward Faces. Its last choices stay.
+  a.inwardOpen = true
+  a.inwardError = ""
+  a.ui.navId = ""
+  a.ui.focusId = ""
+
 proc mcpItems(a: App): seq[MenuItem] =
   ## Run > MCP server: for this run only; the setting stays as it is.
   let on = mcpRunning()
@@ -849,8 +856,8 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
           if a.views[i].cam.kind == vk3D: a.views[i].cam.fovY = a.defaultFov)]),
     sep(),
     item("Isolate selection", "Ctrl+I", hasSel, action = proc() = a.isolateSelection()),
-    item("Hide selection", "Ctrl+Alt+I", hasSel, action = proc() = a.hideSelection()),
-    item("Show all", "Ctrl+Shift+I", hasProj, action = proc() = a.showAll()),
+    item("Hide selection", "H", hasSel, action = proc() = a.hideSelection()),
+    item("Show all", "Alt+H", hasProj, action = proc() = a.showAll()),
     sep(),
     item("Map", "Ctrl+1", true, a.panelShown(pkMap), action = proc() = a.showPanel(pkMap)),
     item("Properties", "Ctrl+2", true, a.panelShown(pkProperties), action = proc() = a.showPanel(pkProperties)),
@@ -870,7 +877,9 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
     subMenu("Add-Ons", @[item("Skybox Converter...", "", hasProj and not a.busy, action = proc() =
       a.openSkyConvert()),
       item("Level Rescale...", "", hasProj and a.geo != nil and not a.busy, action = proc() =
-        a.openRescaleLevel())]),
+        a.openRescaleLevel()),
+      item("Inward Faces...", "", hasProj and a.geo != nil and not a.busy, action = proc() =
+        a.openInwardFaces())]),
     subMenu("MCP server", a.mcpItems)])
   result.add ("Help", @[
     item("Catwalk README", "F1", true, action = proc() =
@@ -1830,18 +1839,27 @@ type FieldTrail = object
 
 proc fieldTrail(scope: string): FieldTrail = FieldTrail(scope: "f:" & scope, base: propDepth)
 
-proc fieldParts(path: string): seq[string] =
+proc fieldParts(path: string, tag = ""): seq[string] =
   ## A field's path as the rows name it (no OSD/, which every object has).
+  ## Header/Flags (Locked, PlacedInGame...) and the type's own OSD/Flags
+  ## (IsPlayer...) are told apart: Object flags, and Character flags (with
+  ## the objects' type; plain Flags when they are of more than one type).
+  if path == "Header/Flags": return @["Object flags"]
+  if path == "OSD/Flags" and tag.len > 0 and tag != "*": return @[typeName(tag) & " flags"]
   (if path.startsWith("OSD/"): path[4 .. ^1] else: path).split('/')
 
-proc fieldLeaf(path, attr: string): string =
+proc fieldLeaf(path, attr: string, tag = ""): string =
   ## A field's row name under its headings: its own name (and attribute).
-  fieldParts(path)[^1] & (if attr.len > 0: " ." & attr else: "")
+  fieldParts(path, tag)[^1] & (if attr.len > 0: " ." & attr else: "")
+
+proc fieldName(path, attr: string, tag = ""): string =
+  ## What the Properties search matches: the field's path as the rows name it.
+  fieldParts(path, tag).join("/") & (if attr.len > 0: " ." & attr else: "")
 
 proc fieldHeads(a: App, t: var FieldTrail, path: string, x: float32, y: var float32, w: float32): bool =
   ## The headings over the field at path, drawn where they begin, and propDepth
   ## for its row. False when one of them is folded: the row isn't drawn.
-  var parts = fieldParts(path)
+  var parts = fieldParts(path, t.scope[2 .. ^1])
   discard parts.pop()
   var common = 0
   while common < t.parts.len and common < parts.len and t.parts[common] == parts[common]: inc common
@@ -3294,8 +3312,11 @@ proc drawMapTab(a: App, r: Rect) =
   for g in a.groups:
     for o in g.objs: objGid[o] = g.id
     kids.mgetOrPut(g.parent, @[]).add g.id
+  # Each name lowered once, not per comparison (hundreds of groups, every frame).
+  var lowName: Table[int32, string]
+  for g in a.groups: discard lowName.hasKeyOrPut(g.id, g.name.toLowerAscii)
   for k in kids.mvalues:
-    k.sort(proc(x, y: int32): int = cmp(a.groupName(x).toLowerAscii, a.groupName(y).toLowerAscii))
+    k.sort(proc(x, y: int32): int = cmp(lowName.getOrDefault(x), lowName.getOrDefault(y)))
   if a.mapReveal != nil:
     # The folds around the object shown from elsewhere open.
     let home = homeOf(a.mapReveal.coll)
@@ -3314,13 +3335,22 @@ proc drawMapTab(a: App, r: Rect) =
   let jump = not sameSel(selNow, a.mapSeen)
   if jump:
     var whole: Table[int32, bool]
+    # One pass over the level for every group asked about (a select all asks
+    # about hundreds), and each place revealed once, not once per piece.
+    var scan: GroupScan
+    var scanned = false
+    var revealed: HashSet[(string, int32, int32)]
     proc wholeGroup(g: int32): bool =
       if g notin whole:
-        let (objs, pieces) = a.members(g)
+        if not scanned:
+          scan = a.groupScan
+          scanned = true
+        let (objs, pieces) = a.members(scan, g)
         whole[g] = (objs.len + pieces.len > 0) and objs.allIt(it.selected) and
                    pieces.allIt(it in a.selPieces)
       whole[g]
     proc reveal(layer: string, home, gid: int32) =
+      if revealed.containsOrIncl((layer, home, gid)): return
       if home == 0: a.expanded.incl layer else: openHome(home)
       let scope = scopeOf(home)
       var chain: seq[int32]   # innermost first
@@ -4930,12 +4960,11 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
     let mixed = uniq.len > 1
     let id = "mprop." & key
     if key notin a.fieldText or ui.focusId != id: a.fieldText[key] = if mixed: "" else: fld.value
-    let name = (if fld.path.startsWith("OSD/"): fld.path[4 .. ^1] else: fld.path) &
-               (if fld.attr.len > 0: " ." & fld.attr else: "")
+    let name = fieldName(fld.path, fld.attr, trail.scope[2 .. ^1])
     if not matchesFilter(a.fieldFilter, name, uniq.join(" ")): continue
     inc shown
     if not a.fieldHeads(trail, fld.path, x, y, w): continue
-    let leaf = fieldLeaf(fld.path, fld.attr)
+    let leaf = fieldLeaf(fld.path, fld.attr, trail.scope[2 .. ^1])
     let ind = propIndent()
     if fld.path == MessageField and fld.attr.len == 0:
       let (ev, h) = a.messageField(id, x, y, w, a.fieldText[key],
@@ -5023,12 +5052,13 @@ proc placeAtView(a: App): Vec3 =
   a.snapV(cam.pos + cam.forward * 200)
 
 proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = false, credit = "",
-                   asGeometry = false) =
+                   asGeometry = false, inward = -1) =
   ## Model files (File > Import > Models, MCP import_model) become furniture
   ## (or, asGeometry, pieces of the level's own geometry) placed where the
   ## active view looks (or at at), side by side along X when there are
   ## several, and selected. credit: theirs, for Third-party licenses.txt
-  ## (credits.nim); "" = none.
+  ## (credits.nim); "" = none. inward: an InwardAction for faces hidden in
+  ## the model's own closed parts (Inward Faces), -1 = none.
   if a.busy or a.proj == nil:
     a.say("Busy: import the models once the current job ends", true)
     return
@@ -5055,6 +5085,14 @@ proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = fal
     for i, r0 in rs:
       var r = r0
       r.credit = credit
+      var inwardMsg = ""
+      if inward >= 0:
+        let action = InwardAction(inward)
+        let n = r.geo.applyInward(r.geo.inwardModelFaces, action)
+        if action == iaRemove:
+          r.geo.compact()
+          r.faces -= n
+        inwardMsg = inwardNote(n, action)
       if credit.len > 0:
         app.proj.credits[r.name] = Credit(text: credit, file: r.file.extractFilename)
         try: app.proj.save()
@@ -5073,6 +5111,7 @@ proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = fal
       except CatchableError as e: r.warnings.add "not in the Entity Browser (" & e.msg & ")"
       var note = &"{r.name} ({r.faces} faces, {r.size.x.round.int} x {r.size.y.round.int} x {r.size.z.round.int} units)"
       if r.dropped > 0: note.add &", {r.dropped} faces with no area left out"
+      if inwardMsg.len > 0: note.add ", " & inwardMsg
       for w in r.warnings: note.add ", " & w
       if r.warnings.len > 0: warn = true
       notes.add note
@@ -5092,10 +5131,11 @@ proc drawCornerAnims(a: App, corners: seq[(int, int)], baked: array[4, uint8], x
                      y: var float32, w: float32)
 proc editCornerAnims(a: App, corners: seq[(int, int)], label: string, change: proc(m: var CornerAnim))
 
-proc importTbMap*(a: App, file: string, scale: float32, textureDir = "") =
+proc importTbMap*(a: App, file: string, scale: float32, textureDir = "", inward = -1) =
   ## A TrenchBroom map (File > Import > TrenchBroom map, MCP import_map)
   ## becomes brushes and groups where the map has them (tbmap.nim), selected,
-  ## and the views go to them.
+  ## and the views go to them. inward: an InwardAction for its inward faces
+  ## (Inward Faces), -1 = none.
   if a.busy or a.proj == nil:
     a.say("Busy: import the map once the current job ends", true)
     return
@@ -5104,7 +5144,7 @@ proc importTbMap*(a: App, file: string, scale: float32, textureDir = "") =
     return
   let app = a
   a.startJob(importTbMapJob(a.proj, file, scale, textureDir, onDone = proc(r: TbImport) =
-    let pieces = app.addTbMap(r)
+    let pieces = app.addTbMap(r, inward)
     if pieces.len == 0: return
     app.refreshCollections()
     if "custom" notin app.proj.textureCollections:
@@ -5122,6 +5162,10 @@ proc importTbMap*(a: App, file: string, scale: float32, textureDir = "") =
     if r.empty > 0: note.add &"; {r.empty} brushes that enclose nothing left out"
     if r.missing.len > 0:
       note.add "; no picture found for " & r.missing.join(", ") & " (checkered stand-ins under their names)"
+    if inward >= 0:
+      note.add "; " & inwardNote(app.inwardDone, InwardAction(inward))
+      if app.inwardLeft > 0:
+        note.add &" ({app.inwardLeft} more left alone: not inward in every linked copy of their group)"
     for w in r.warnings: note.add "; " & w
     app.say(note, warning = r.missing.len > 0 or r.warnings.len > 0 or r.empty > 0)))
 
@@ -5758,14 +5802,13 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
     var trail = fieldTrail(o.tag)
     for fld in o.fields:
       let key = fld.path & "@" & fld.attr
-      let name = (if fld.path.startsWith("OSD/"): fld.path[4 .. ^1] else: fld.path) &
-                 (if fld.attr.len > 0: " ." & fld.attr else: "")
+      let name = fieldName(fld.path, fld.attr, o.tag)
       if o.tag in LightTags and fld.path.isLightAnimField: continue   # drawLightObjAnims
       if o.offLightSoundField(fld.path): continue
       if not matchesFilter(a.fieldFilter, name, fld.value): continue
       inc shown
       if not a.fieldHeads(trail, fld.path, x, y, w): continue
-      let leaf = fieldLeaf(fld.path, fld.attr)
+      let leaf = fieldLeaf(fld.path, fld.attr, o.tag)
       let ind = propIndent()
       if fld.path == MessageField and fld.attr.len == 0:
         if key notin a.fieldText or ui.focusId != "prop." & key: a.fieldText[key] = fld.value
@@ -9929,10 +9972,12 @@ proc modelFilesProblem(files: seq[string], what: string): string =
       return "Not a model Catwalk reads (" & ModelFormats.join(", ") & "): " & f.extractFilename
 
 proc drawTbMapImport*(a: App) =
-  ## File > Import > TrenchBroom map: the .map file, its scale and,
-  ## optionally, a folder to look for its textures in first.
+  ## File > Import > TrenchBroom map: the .map file, its scale,
+  ## optionally a folder to look for its textures in first, and whether
+  ## Inward Faces runs on it.
   if not a.tbMapOpen: return
-  const (BoxW, BoxH, Pad) = (640'f32, 350'f32, 16'f32)
+  const (BoxW, Pad) = (640'f32, 16'f32)
+  let BoxH = 388'f32 + (if a.tbMapInward: 52 else: 0)
   let ui = a.ui
   let firstStop = ui.tabStops.len
   let innerW = BoxW - Pad * 2
@@ -9974,6 +10019,21 @@ proc drawTbMapImport*(a: App) =
   y += 32
   ui.text("Looked up by their names in the map: colors/grayscale_5 is <folder>/colors/grayscale_5.png",
           vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  discard ui.checkbox("tbmap.inward", vec2(x, y), "Inward Faces", a.tbMapInward)
+  ui.text("Faces with a brush right in front of them, hidden from everywhere", vec2(x + 150, y + 3),
+          colTextDim, FontSmall)
+  y += 30
+  if a.tbMapInward:
+    let ix = x + 24
+    if ui.radioButton("tbmap.inward.invisible", vec2(ix, y), "Apply invisible flag", a.inwardAction == 0):
+      a.inwardAction = 0
+    if ui.radioButton("tbmap.inward.remove", vec2(ix + 190, y), "Remove face", a.inwardAction == 1):
+      a.inwardAction = 1
+    y += 26
+    ui.text(if a.inwardAction == 0: "Not drawn, still collide: the brushes stay brushes"
+            else: "Gone: their brushes stop being brushes (a brush missing a side is open)",
+            vec2(ix, y), colTextDim, FontSmall)
   let by = box.y + box.h - 46
   if a.tbMapError.len > 0:
     ui.text(ui.ellipsize(a.tbMapError, innerW, FontSmall), vec2(x, by - 22), colError, FontSmall)
@@ -9996,7 +10056,7 @@ proc drawTbMapImport*(a: App) =
       a.tbMapOpen = false
       ui.focusId = ""
       a.cfg.noteImportDir("maps", file.parentDir)
-      a.importTbMap(file, a.tbMapScale.float32, tex)
+      a.importTbMap(file, a.tbMapScale.float32, tex, if a.tbMapInward: clamp(a.inwardAction, 0, 1) else: -1)
   elif choice == "cancel":
     a.tbMapOpen = false
     ui.focusId = ""
@@ -10088,11 +10148,22 @@ proc resizeSide(by: ResizeBy, size: Vec3): float =
 proc resizeValue(a: App): float =
   if ResizeBy(a.resizeBy) == rbPercent: a.resizePercent else: a.resizeSize
 
-proc anyAddOn(a: App): bool = a.splitOn or a.lowPolyOn or a.resizeOn
+proc anyAddOn(a: App): bool = a.splitOn or a.lowPolyOn or a.resizeOn or a.modelInwardOn
+
+proc inwardInFiles(a: App): bool =
+  ## Inward Faces works on the files (Files only: removing them, an OBJ has no
+  ## Invisible flag) rather than on the imported faces.
+  a.modelInwardOn and a.modelImportAs == 2
+
+proc writesFiles(a: App, importAs: int): bool =
+  ## Whether the add-ons on write model files (Inward Faces alone, importing,
+  ## works on the faces placed).
+  a.splitOn or a.lowPolyOn or a.resizeOn or (a.modelInwardOn and importAs == 2)
 
 proc modelOutSuffix(a: App): string =
-  ## What the add-ons add to a model's name: _low, _resized or both.
-  (if a.lowPolyOn: "_low" else: "") & (if a.resizeOn: "_resized" else: "")
+  ## What the add-ons add to a model's name: _low, _resized, _noinward or several.
+  (if a.lowPolyOn: "_low" else: "") & (if a.resizeOn: "_resized" else: "") &
+    (if a.inwardInFiles: "_noinward" else: "")
 
 proc modelOutKind*(a: App): int =
   ## What Import Models' output names: 0 an OBJ (one model), 1 a folder of
@@ -10149,16 +10220,19 @@ proc runModelAddOns(a: App, srcs: seq[string], output: string, importAs: int, cr
   var stages: seq[int]          # After the Splitter: 1 High-to-Low Poly, 2 the Resizer.
   if a.lowPolyOn: stages.add 1
   if a.resizeOn: stages.add 2
+  if a.modelInwardOn and importAs == 2: stages.add 3
   let keep = a.lowPolyKeep / 100
   let by = ResizeBy(clamp(a.resizeBy, 0, ResizeBy.high.int))
   let value = a.resizeValue
   let logPath = a.proj.logPath
   let jobWork = a.proj.buildDir / "import"
 
+  let inward = if a.modelInwardOn and importAs < 2: clamp(a.inwardAction, 0, 1) else: -1
+
   proc finish(made: seq[string]) =
     if importAs < 2 and made.len > 0:
       app.pendingModelSteps.add proc() =
-        app.importModels(made, credit = credit, asGeometry = importAs == 1)
+        app.importModels(made, credit = credit, asGeometry = importAs == 1, inward = inward)
 
   # items: (file the stage reads, where its result ends up at the end).
   proc runStage(k: int, items: seq[(string, string)]) =
@@ -10170,7 +10244,20 @@ proc runModelAddOns(a: App, srcs: seq[string], output: string, importAs: int, cr
       pairs.add (cur, if k == stages.high: final else: work / "step" & $k / $j / final.extractFilename)
     proc onward(i: int, file: string, next: var seq[(string, string)]) =
       next.add (file, items[i][1])
-    if stages[k] == 1:
+    if stages[k] == 3:
+      app.startJob(inwardFilesJob(pairs, logPath, jobWork / "inward", proc(rs: seq[InwardFileResult]) =
+        var next: seq[(string, string)]
+        for i, r in rs:
+          if r.error.len > 0:
+            app.say("Inward Faces: " & r.error, true)
+            continue
+          var msg = &"Inward Faces: {r.file.extractFilename} has {r.polygons - r.removed} faces of {r.polygons}" &
+                    (if r.removed == 0: " (none is inward)" else: "")
+          for w in r.warnings: msg.add "; " & w
+          app.say(msg, warning = r.warnings.len > 0)
+          onward(i, r.file, next)
+        app.pendingModelSteps.add proc() = runStage(k + 1, next)))
+    elif stages[k] == 1:
       app.startJob(lowPolyJob(pairs, keep, logPath, jobWork / "lowpoly", proc(rs: seq[LowPolyResult]) =
         var next: seq[(string, string)]
         for i, r in rs:
@@ -10234,7 +10321,7 @@ proc drawModelImport*(a: App) =
   const (BoxW, Pad, Gap, Indent) = (960'f32, 16'f32, 24'f32, 24'f32)
   const (RowH, Rows) = (22'f32, 8)
   # The add-ons' settings while they're on.
-  const (SplitH, LowPolyH, ResizeH) = (148'f32, 96'f32, 134'f32)
+  const (SplitH, LowPolyH, ResizeH, InwardH) = (148'f32, 96'f32, 134'f32, 62'f32)
   let ui = a.ui
   let firstStop = ui.tabStops.len
   let colW = floor((BoxW - Pad * 2 - Gap) / 2)
@@ -10244,6 +10331,7 @@ proc drawModelImport*(a: App) =
   # Files only is there while an add-on is on; without one it's furniture.
   let importAs = if addOns: clamp(a.modelImportAs, 0, 2) elif a.modelImportAs == 1: 1 else: 0
   let importing = importAs < 2
+  let writes = a.writesFiles(importAs)
   let by = ResizeBy(clamp(a.resizeBy, 0, ResizeBy.high.int))
   let kind = a.modelOutKind
   # A typed output was for one kind of output (a file, a folder of files or of pieces).
@@ -10259,8 +10347,9 @@ proc drawModelImport*(a: App) =
   let listH = min(srcs.len, Rows).float32 * RowH
   let leftH = 18 + 34 + listH + 6 + 26 + 20 + 24 + 18 + (if importing: 18 else: 0) + 14 +
               (if importing: a.creditsHeight(a.modelImportCreditOn, a.modelImportCredit, colW) else: 0)
-  let rightH = 24 + 3 * 30 + (if a.splitOn: SplitH else: 0) + (if a.lowPolyOn: LowPolyH else: 0) +
-               (if a.resizeOn: ResizeH else: 0) + (if addOns: 6 + 18 + 34 else: 0)
+  let rightH = 24 + 4 * 30 + (if a.splitOn: SplitH else: 0) + (if a.lowPolyOn: LowPolyH else: 0) +
+               (if a.resizeOn: ResizeH else: 0) + (if a.modelInwardOn: InwardH else: 0) +
+               (if writes: 6 + 18 + 34 else: 0)
   let boxH = 46 + max(leftH, rightH) + 70
   ui.sk.pushLayer(PopupsLayer)
   ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
@@ -10418,8 +10507,27 @@ proc drawModelImport*(a: App) =
     y += 18
     ui.text("Konoko is 17.15 Oni units tall", vec2(ix, y), colTextDim, FontSmall)
     y = top + ResizeH
+  if ui.checkbox("modelimport.inward", vec2(rx, y), "Inward Faces", a.modelInwardOn): changed()
+  ui.text("Faces sunk inside the model's own closed parts", vec2(rx + 150, y + 3), colTextDim, FontSmall)
+  y += 30
+  if a.modelInwardOn:
+    let top = y
+    # An OBJ has no Invisible flag: Files only removes them.
+    let action = if importAs == 2: 1 else: clamp(a.inwardAction, 0, 1)
+    if ui.radioButton("modelimport.inward.invisible", vec2(ix, y), "Apply invisible flag", action == 0,
+                      enabled = importAs < 2):
+      a.inwardAction = 0
+    if ui.radioButton("modelimport.inward.remove", vec2(ix + 190, y), "Remove face", action == 1,
+                      enabled = importAs < 2):
+      a.inwardAction = 1
+    y += 26
+    ui.text(if importAs == 2: "Files only removes them: an OBJ has no Invisible flag"
+            elif action == 0: "Not drawn, still collide: done on the faces once they're placed"
+            else: "Gone: done on the faces once they're placed",
+            vec2(ix, y), colTextDim, FontSmall)
+    y = top + InwardH
   # Where the add-ons write their results.
-  if addOns:
+  if writes:
     y += 6
     let suffix = a.modelOutSuffix
     ui.text(case kind
@@ -10466,7 +10574,7 @@ proc drawModelImport*(a: App) =
     # that hold files already (2 and 3, the Splitter's).
     var again = ""
     var outProblem = ""
-    if addOns and problem.len == 0:
+    if writes and problem.len == 0:
       if output.len == 0: outProblem = if kind == 0: "Name the output file" else: "Name the output folder"
       elif kind == 0:
         let dst = outputPairs(srcs, output, a.modelOutSuffix)[0][1]
@@ -10578,11 +10686,11 @@ proc drawRescaleLevel*(a: App) =
     ui.text("Every length in the level is multiplied by this", vec2(x, y), colTextDim, FontSmall)
     y += 18
   else:
-    ui.text("Now", vec2(x, y + 4), colText)
+    ui.text("From", vec2(x, y + 4), colText)
     if ui.numberField("rescale.from", rect(x + 40, y, 100, 26), a.rescaleFrom, 0.005, MinTbScale,
                       MaxTbScale, -1, live = true):
       a.rescaleFromMap = ""
-    ui.text("New", vec2(x + 160, y + 4), colText)
+    ui.text("To", vec2(x + 160, y + 4), colText)
     discard ui.numberField("rescale.to", rect(x + 196, y, 100, 26), a.rescaleTo, 0.005, MinTbScale,
                            MaxTbScale, -1, live = true)
     ui.text("Oni units per TrenchBroom unit", vec2(x + 306, y + 4), colTextDim, FontSmall)
@@ -10593,11 +10701,11 @@ proc drawRescaleLevel*(a: App) =
       y += 18
     elif maps.len == 1:
       let note = if a.rescaleFromMap == maps[0].file: &"{maps[0].file} is at {maps[0].scale:g} now"
-                 else: &"{maps[0].file} is at {maps[0].scale:g} now (Now was typed)"
+                 else: &"{maps[0].file} is at {maps[0].scale:g} now (From was typed)"
       ui.text(ui.ellipsize(note, innerW, FontSmall), vec2(x, y), colTextDim, FontSmall)
       y += 18
     else:
-      ui.text("Maps in the level, at the scale each is at now: Now comes from the one picked",
+      ui.text("Maps in the level, at the scale each is at now: From comes from the one picked",
               vec2(x, y), colTextDim, FontSmall)
       y += 20
       for i, m in maps:
@@ -10677,6 +10785,83 @@ proc drawRescaleLevel*(a: App) =
     a.rescaleOpen = false
     ui.focusId = ""
   if a.rescaleOpen: discard ui.tabNavigate(firstStop)
+
+proc drawInwardFaces*(a: App) =
+  ## Run > Add-Ons > Inward Faces (appstate.inwardFaces): faces that have a
+  ## solid right in front of all of them (inwardfaces.nim), in the whole
+  ## level or the selection, get the Invisible flag or are removed.
+  if not a.inwardOpen: return
+  if a.proj == nil or a.geo == nil:
+    a.inwardOpen = false
+    return
+  const (BoxW, BoxH, Pad) = (600'f32, 386'f32, 16'f32)
+  let ui = a.ui
+  let firstStop = ui.tabStops.len
+  let innerW = BoxW - Pad * 2
+  ui.sk.pushLayer(PopupsLayer)
+  ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
+  let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - BoxH) / 2)), BoxW, BoxH)
+  ui.rect(box, colPopup)
+  ui.border(box, colBorder)
+  ui.text("Inward Faces", vec2(box.x + Pad, box.y + 12), colText, FontTitle)
+  let x = box.x + Pad
+  var y = box.y + 46
+  ui.text("Faces with a solid right in front of them, hidden from everywhere", vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  ui.text("Target", vec2(x, y), colTextDim, FontSmall)
+  y += 20
+  let selFaces = a.selectedFaceSet
+  for k, label in ["Level", "Selection"]:
+    if ui.radioButton("inward.target." & $k, vec2(x + k.float32 * 190, y), label, a.inwardTarget == k):
+      a.inwardTarget = k
+      a.inwardError = ""
+  y += 26
+  let targetOk = a.inwardTarget == 0 or selFaces.len > 0
+  ui.text(if a.inwardTarget == 0: "Every face of the level's geometry"
+          elif selFaces.len == 0: "Nothing is selected: select brushes or faces"
+          elif selFaces.len == 1: "The 1 selected face"
+          else: &"The {selFaces.len} faces of the selection",
+          vec2(x, y), if targetOk: colTextDim else: colWarning, FontSmall)
+  y += 30
+  ui.text("Action", vec2(x, y), colTextDim, FontSmall)
+  y += 20
+  for k, label in ["Apply invisible flag", "Remove face"]:
+    if ui.radioButton("inward.action." & $k, vec2(x + k.float32 * 190, y), label, a.inwardAction == k):
+      a.inwardAction = k
+      a.inwardError = ""
+  y += 26
+  ui.text(if a.inwardAction == 0: "Not drawn, still collide: the brushes stay brushes"
+          else: "Gone: their brushes stop being brushes (a brush missing a side is open)",
+          vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  for line in ["Solids are brushes, and other faces that close a space. Invisible, transparent and",
+               "scripted faces hide nothing; objects' faces and hidden pieces are left alone.",
+               "Linked groups' copies change alike: a face changes in every copy when it's inward",
+               "in every copy, else in none."]:
+    ui.text(line, vec2(x, y), colTextDim, FontSmall)
+    y += 17
+  let bty = box.y + box.h - 46
+  if a.inwardError.len > 0:
+    ui.text(ui.ellipsize(a.inwardError, innerW, FontSmall), vec2(x, bty - 22), colError, FontSmall)
+  var choice = ""
+  if ui.textButton("inward.ok", rect(box.x + box.w - 200, bty, 88, 30), "Apply", primary = true) and
+     not a.busy: choice = "ok"
+  if ui.textButton("inward.cancel", rect(box.x + box.w - 104, bty, 88, 30), "Cancel") or
+     (ui.window.buttonPressed[KeyEscape] and ui.focusId.len == 0 and choice.len == 0): choice = "cancel"
+  ui.sk.popLayer()
+  ui.captured = true
+  if choice == "ok":
+    if not targetOk: a.inwardError = "Select brushes or faces first, or pick Level"
+    else:
+      a.inwardOpen = false
+      a.inwardError = ""
+      ui.focusId = ""
+      let faces = if a.inwardTarget == 0: toSeq(0 ..< a.geo.faces.len) else: toSeq(selFaces.items)
+      discard a.inwardFaces(faces, InwardAction(clamp(a.inwardAction, 0, 1)))
+  elif choice == "cancel":
+    a.inwardOpen = false
+    ui.focusId = ""
+  if a.inwardOpen: discard ui.tabNavigate(firstStop)
 
 proc drawSkyImport*(a: App) =
   ## After Import custom sky...: a row per picture with the side it goes on.

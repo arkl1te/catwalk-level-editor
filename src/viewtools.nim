@@ -5,7 +5,8 @@
 ## Input follows TrenchBroom's tool chain: a left press is a click until the
 ## mouse moves 2 pixels, then a drag; drags shorter than 0.1 s are dropped.
 ## With no modal tool active, a click selects, a drag on the selection moves
-## it (Ctrl duplicates), Shift+drag on a selected brush's face extrudes it (and the selection's faces on its plane),
+## it (Ctrl held at the press duplicates; pressed mid-drag, it puts the
+## grabbed piece, object or handle on the grid, the rest moving as much), Shift+drag on a selected brush's face extrudes it (and the selection's faces on its plane),
 ## Ctrl+drag paints a selection, Ctrl+Shift+drag with faces selected cuts them from the nearest edge,
 ## and a drag anywhere else with nothing selected
 ## draws a new brush. Modal tools (brush, vertex/edge/face, clip, rotate,
@@ -1955,16 +1956,25 @@ proc drawViewOverlays*(a: App) =
   # Group boxes: the selected groups' and the open ones', named.
   var boxes, dashed: seq[(Vec3, Vec3, string, ColorRGBX)]
   if a.proj != nil and a.groups.len > 0:
-    for u in a.selectedUnits[0]:
-      let (ok, lo, hi) = a.groupBounds(u)
+    let units = a.selectedUnits[0]
+    let outlines = a.linkedOutlines
+    # Every box from one pass over the level (per group, it took most of a
+    # frame with a whole map's groups selected).
+    let bs = a.groupBoxes(units & a.openGroups & outlines)
+    var k = 0
+    for u in units:
+      let (ok, lo, hi) = bs[k]
+      inc k
       let n = a.linkedCount(u)
       if ok: boxes.add (lo, hi, a.groupName(u) & (if n > 1: &" (linked ×{n})" else: ""), pm(255, 170, 60))
     for g in a.openGroups:
-      let (ok, lo, hi) = a.groupBounds(g)
+      let (ok, lo, hi) = bs[k]
+      inc k
       if ok: boxes.add (lo, hi, a.groupName(g) & " (open)", pm(120, 200, 255))
     # The linked copies an edit of the selection reaches: dashed.
-    for g in a.linkedOutlines:
-      let (ok, lo, hi) = a.groupBounds(g)
+    for g in outlines:
+      let (ok, lo, hi) = bs[k]
+      inc k
       if ok: dashed.add (lo, hi, a.groupName(g) & " (linked)", pm(255, 170, 60))
   for i in 0 .. 3:
     let v = a.views[i]
@@ -2443,7 +2453,34 @@ proc beginObjScale(a: App, vi: int, mouse: Vec2, handle: string) =
   let (ok, s0) = a.viewRay(vi, mouse).alongAxis(c, a.drag.axis)
   a.drag.along = if ok: s0 else: 0
 
-proc beginMove(a: App, vi: int, mouse: Vec2, world: Vec3) =
+proc armAlign(a: App, grab = noCand(), corners: seq[Vec3] = @[]) =
+  ## What Ctrl pressed mid-drag puts on the grid in a move: what the drag
+  ## grabbed (a piece's or a handle's corners, an object's origin, where the
+  ## game places it); the rest moves as much. Without a grab (the gizmo), the
+  ## moved corners, else the objects' origins. Never objects' pick boxes: they
+  ## stick out past the object (a light's by its radius), off the grid.
+  a.drag.alignArmed = not a.window.ctrl
+  var lo = vec3(Inf.float32)
+  var hi = vec3(-Inf.float32)
+  template add(p: Vec3) =
+    lo = min(lo, p)
+    hi = max(hi, p)
+  if corners.len > 0:
+    for p in corners: add p
+  elif grab.obj != nil: add grab.obj.pos
+  elif grab.piece >= 0 and a.geo != nil:
+    for f in a.geo.faces:
+      if f.piece == grab.piece:
+        for v in f.verts:
+          if v in a.drag.startPoints: add a.drag.startPoints[v]
+  if lo.x > hi.x:
+    for _, p in a.drag.startPoints: add p
+  if lo.x > hi.x:
+    for o in a.drag.objs: add o.pos
+  a.drag.alignOk = lo.x <= hi.x
+  a.drag.alignBox = (lo, hi)
+
+proc beginMove(a: App, vi: int, mouse: Vec2, world: Vec3, grab = noCand()) =
   var points: HashSet[int32]
   let geoBefore = if a.geo != nil: a.geo.clone else: nil
   if a.geo != nil and (a.selPieces.len > 0 or a.selFaces.len > 0):
@@ -2452,6 +2489,36 @@ proc beginMove(a: App, vi: int, mouse: Vec2, world: Vec3) =
     points = a.geo.pointsOf(faces)
   a.startGeometryDrag(dkMove, vi, mouse, world, points)
   if geoBefore != nil: a.drag.geoBefore = geoBefore
+  a.armAlign(grab)
+
+proc alignMoveDelta(a: App, delta: Vec3, shift: bool): Vec3 =
+  ## A move's delta (unsnapped) changed so the moved bounds' nearer side lands
+  ## on a grid line on each axis the drag moves along.
+  result = delta
+  let d = a.drag
+  let cam = a.views[d.view].cam
+  var free: seq[int]
+  if d.kind == dkGizmo:
+    # Only on world axes: a turned object's own axes cross the grid.
+    for k in 0 .. 2:
+      if abs(d.frame[k][k]) < 0.999: return
+    free = if d.onPlane: @[(d.axisIdx + 1) mod 3, (d.axisIdx + 2) mod 3] else: @[d.axisIdx]
+  elif cam.kind == vk3D: free = if a.window.alt: @[1] else: @[0, 2]
+  else:
+    let ax = cam.kind.axes
+    for i in 0 .. 2:
+      if abs(ax.right[i]) > 0.5 or abs(ax.up[i]) > 0.5: free.add i
+  if shift and free.len > 1 and d.kind != dkGizmo:
+    var k = free[0]
+    for i in free:
+      if abs(delta[i]) > abs(delta[k]): k = i
+    free = @[k]
+  let g = a.grid
+  for i in free:
+    let lo = d.alignBox[0][i] + delta[i]
+    let hi = d.alignBox[1][i] + delta[i]
+    let (cl, ch) = (snapTo(lo, g) - lo, snapTo(hi, g) - hi)
+    result[i] += (if abs(cl) <= abs(ch): cl else: ch)
 
 proc restoreGeometry(a: App, g: Geometry) =
   let v = a.geo.version
@@ -3729,7 +3796,7 @@ proc startLeftDrag(a: App, vi: int, pressPos: Vec2) =
     if md.c:
       a.duplicateSelection(vec3(0, 0, 0), linked = a.selectionIsLinked)
       dup = true
-    a.beginMove(vi, pressPos, held.point)
+    a.beginMove(vi, pressPos, held.point, held)
     a.drag.dup = dup
     return
   case a.tool
@@ -3859,6 +3926,7 @@ proc startLeftDrag(a: App, vi: int, pressPos: Vec2) =
       a.drag.geoBefore = before
       a.drag.objs.setLen 0
       a.drag.objBefore.setLen 0
+      a.armAlign(corners = a.handleById(h).corners)
       return
     if not md.s and not md.al:
       a.drag = Drag(kind: dkBox, view: vi, startMouse: pressPos, startTime: epochTime(),
@@ -4299,7 +4367,12 @@ proc updateDrag(a: App, m: Vec2) =
       delta = a.drag.axis * (s - a.drag.along)
     else:
       delta = a.dragDelta(m, md.s)
-    if a.snap:
+    # Ctrl pressed after the drag began (held from the start it duplicated):
+    # the selection's bounds onto the grid instead of grid steps from the start.
+    if not w.ctrl: a.drag.alignArmed = true
+    if a.drag.alignOk and a.drag.alignArmed and w.ctrl:
+      delta = a.alignMoveDelta(delta, md.s)
+    elif a.snap:
       if a.drag.kind == dkGizmo:
         # Grid steps along the gizmo's own axes, so local ones stay on their line.
         let f = a.drag.frame
@@ -5279,6 +5352,8 @@ proc handleKeys*(a: App, menuAction: proc(label: string): bool) =
   elif not c and not al and not sh and pressed(KeyR): a.setTool(toolRotate)
   elif not c and not al and pressed(KeyT): a.setTool(toolScale)
   elif not c and not al and pressed(KeyU): a.toggleUvLock()
+  elif not c and al and not sh and pressed(KeyH): run "Show all"
+  elif not c and not al and not sh and pressed(KeyH): run "Hide selection"
   elif not c and not al and not sh and pressed(KeyL): a.toggleGizmoLocal()
   elif not c and pressed(KeySpace): a.cycleView()
   elif a.gridKeys(c, al): discard

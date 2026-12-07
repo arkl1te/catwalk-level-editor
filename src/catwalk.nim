@@ -69,7 +69,7 @@ proc frame(a: App) =
         case purpose
         of "textures", "texfile", "texfolder", "sky", "sounds", "models", "skysource", "decals":
           a.cfg.noteImportDir(purpose, dir.parentDir)
-        of "modelfile", "lowpolysrc", "lowpolyout", "lowpolyoutdir", "splitsrc", "splitout", "resizesrc", "resizeout", "resizeoutdir": a.cfg.noteImportDir("models", dir.parentDir)
+        of "modelfile", "modelout", "modeloutdir": a.cfg.noteImportDir("models", dir.parentDir)
         of "fieldsound": a.cfg.noteImportDir("sounds", dir.parentDir)
         of "tbmapfile": a.cfg.noteImportDir("maps", dir.parentDir)
         else: discard
@@ -87,49 +87,21 @@ proc frame(a: App) =
         of "skysource": a.skyConvertFile = dir
         of "modelfile":
           a.modelImportFile = fileListText(res)
+          a.modelImportListScroll = 0
           a.modelImportError = ""
+          a.modelImportAsk = false
+        of "modelout", "modeloutdir":
+          a.modelImportOut = if purpose == "modelout" and dir.splitFile.ext.len == 0: dir & ".obj" else: dir
+          a.modelImportOutTyped = true
+          a.modelImportOutKind = a.modelOutKind
+          a.modelImportError = ""
+          a.modelImportAsk = false
         of "tbmapfile":
           a.tbMapFile = dir
           a.tbMapError = ""
         of "tbmaptextures":
           a.tbMapTextures = dir
           a.tbMapError = ""
-        of "lowpolysrc":
-          a.lowPolyFile = fileListText(res)
-          a.lowPolyListScroll = 0
-          a.lowPolyError = ""
-        of "lowpolyout":
-          a.lowPolyOut = if dir.splitFile.ext.len == 0: dir & ".obj" else: dir
-          a.lowPolyOutTyped = true
-          a.lowPolyOutMany = false
-          a.lowPolyError = ""
-        of "lowpolyoutdir":
-          a.lowPolyOut = dir
-          a.lowPolyOutTyped = true
-          a.lowPolyOutMany = true
-          a.lowPolyError = ""
-        of "splitsrc":
-          a.splitFile = fileListText(res)
-          a.splitError = ""
-        of "splitout":
-          a.splitOut = dir
-          a.splitOutTyped = true
-          a.splitOutMany = parseFileList(a.splitFile).len > 1
-          a.splitError = ""
-        of "resizesrc":
-          a.resizeFile = fileListText(res)
-          a.resizeListScroll = 0
-          a.resizeError = ""
-        of "resizeout":
-          a.resizeOut = if dir.splitFile.ext.len == 0: dir & ".obj" else: dir
-          a.resizeOutTyped = true
-          a.resizeOutMany = false
-          a.resizeError = ""
-        of "resizeoutdir":
-          a.resizeOut = dir
-          a.resizeOutTyped = true
-          a.resizeOutMany = true
-          a.resizeError = ""
         of "setupae", "setupgame": a.setupPicked(purpose, dir)
         of "screenshot":
           # Read from this frame, once it's drawn.
@@ -141,14 +113,14 @@ proc frame(a: App) =
           a.pendingSave = (purpose, dir)
           if a.busy: a.say("Saving after " & a.job.title & " finishes")
         else: a.whenSaved(proc() = a.openProjectDir(dir))
-  # Models to import (the High-to-Low Poly Converter's, Model Splitter's and Model Resizer's Import), once their job is done.
-  if a.pendingModelImports.len > 0 and not a.busy and a.proj != nil:
-    let (files, credit) = a.pendingModelImports[0]
-    a.pendingModelImports.delete(0)
-    a.importModels(files, credit = credit)
+  # Import Models' next add-on, or the import of their results, once the job before is done.
+  if a.pendingModelSteps.len > 0 and not a.busy and a.proj != nil:
+    let step = a.pendingModelSteps[0]
+    a.pendingModelSteps.delete(0)
+    step()
   a.syncCredits()
-  # Triangle counts still running after the converter or resizer closed: collect them.
-  if a.triangleCounting != nil and not a.lowPolyOpen and not a.resizeOpen: a.pollTriangleCounts(@[])
+  # Triangle counts still running after Import Models closed: collect them.
+  if a.triangleCounting != nil and not a.modelImportOpen: a.pollTriangleCounts(@[])
   if a.pendingSave[0].len > 0 and not a.busy:
     let (purpose, dir) = a.pendingSave
     a.pendingSave = ("", "")
@@ -188,9 +160,6 @@ proc frame(a: App) =
   a.drawSkyConvert()
   a.drawModelImport()
   a.drawTbMapImport()
-  a.drawLowPoly()
-  a.drawSplitModel()
-  a.drawResizeModel()
   a.drawRescaleLevel()
   a.drawSkyImport()
   a.drawAeMapImport()
@@ -346,13 +315,13 @@ proc main() =
   if "--mcp" in args:
     runBridge(loadConfig().mcpPort, AppVersion)
     return
-  if args.len > 0 and args[0] == "--lowpoly":   # The High-to-Low Poly Converter's work (lowpoly.nim).
+  if args.len > 0 and args[0] == "--lowpoly":   # The High-to-Low Poly add-on's work (lowpoly.nim).
     quit lowPolyCli(args[1 .. ^1])
-  if args.len > 0 and args[0] == "--count-triangles":   # The converter's triangle counts (lowpoly.nim).
+  if args.len > 0 and args[0] == "--count-triangles":   # Import Models' triangle counts and sizes (lowpoly.nim).
     quit countTrianglesCli(args[1 .. ^1])
-  if args.len > 0 and args[0] == "--split":    # The Model Splitter's work (splitmodel.nim).
+  if args.len > 0 and args[0] == "--split":    # The Splitter add-on's work (splitmodel.nim).
     quit splitCli(args[1 .. ^1])
-  if args.len > 0 and args[0] == "--resize":   # The Model Resizer's work (resizemodel.nim).
+  if args.len > 0 and args[0] == "--resize":   # The Resizer add-on's work (resizemodel.nim).
     quit resizeCli(args[1 .. ^1])
   if args.len > 0 and args[0] == "--render-previews":   # The library build's helpers.
     renderPreviewsCli(args[1 .. ^1])

@@ -263,36 +263,38 @@ under its own name. Tool textures work as in Quake: skip, nodraw, caulk and clip
 invisible but solid; hint, origin and trigger faces are invisible and let everything
 through.
 
-**Run > Add-Ons > High-to-Low Poly Converter...** makes models with fewer faces: pick
-the models, how many of their triangles to keep, and the OBJ to write (its textures are
-copied next to it); several models go into one folder, each as `<name>_low.obj`. The
-models are listed under the field, each with the triangles it keeps of all it has, and a
-cross takes one out of the list. Every corner it keeps is one of the model's own, so the textures stay
-where they were; UV seams, open edges and material borders keep their shape, and pairs of
-triangles that lie flat become quads again. Round shapes (cylinders, pipes, tires,
-cones) lose whole sides and rings at a time, so they stay round with fewer sides. Some models can't go as low as asked without
-tearing those apart: the Console says how many it kept. Tick **Import** to place the
-results as furniture right away, with their credit if you give one.
+The right half of the **File > Import > Models...** window holds three **add-ons** that
+change the models before they come in. Tick one to show its settings under it. They run
+top to bottom, each on what the one before made, and write the results as OBJs with their
+textures copied next to them, to the output under them: one model gives a file, several
+go into one folder as `<name>_low.obj`, `<name>_resized.obj` or `<name>_low_resized.obj`,
+and with the Splitter each model's pieces go into a folder (`<name> pieces` when there
+are several models). Writing over files asks once more. The results are then imported as
+the window says; pick **Files only** under **Import as** to only save them. The models
+are listed under the field, each with its triangles and size, and with what the add-ons
+make of them; a cross takes one out of the list.
 
-**Run > Add-Ons > Model Splitter...** takes a model with many things in it (an asset
-pack of cans, crates or chairs) and saves each one as its own OBJ in a folder, named after
-it, with its textures copied next to them. Several models each get a `<name> pieces`
-folder in the folder you pick. **Pieces** picks what counts as one: the
-file's **Objects**, or **Loose parts** (faces that don't touch, within each object).
-Each piece is centered; **Origin** puts it at the **Lowest point**, so the piece stands
-where it's placed, or in its **Center**. Splitting into a folder that already has files
-asks once more; pieces from an earlier split are replaced, and any other file stays (a
-piece whose name is taken gets `_2`). Tick **Import** to place all the pieces as
-furniture right away, side by side, with their credit if you give one.
+**Splitter** takes a model with many things in it (an asset pack of cans, crates or
+chairs) and makes each one its own model, named after it. **Pieces** picks what counts as
+one: the file's **Objects**, or **Loose parts** (faces that don't touch, within each
+object). Each piece is centered; **Origin** puts it at the **Lowest point**, so the piece
+stands where it's placed, or in its **Center**. It runs first, while the file still has
+its objects. On its own it replaces pieces from an earlier split and leaves any other file
+(a piece whose name is taken gets `_2`); with another add-on after it, that one writes the
+pieces and replaces files of the same names.
 
-**Run > Add-Ons > Model Resizer...** saves models at another size, as OBJs with their
-textures copied next to them; several models go into one folder, each as
-`<name>_resized.obj`. **Resize by** a **Percent**, or to a **Height**, **Width** (X) or
-**Depth** (Z) in Oni units: the other sides follow, so the model keeps its shape. Konoko
-is 17.15 units tall. The models are listed under the field with their size now and after.
-Picking Height, Width or Depth starts at the first model's own. Writing over a file asks
-once more. Tick **Import** to place the results as furniture right away, with their credit
-if you give one. Furniture already in the level resizes with its **Scale** in Properties.
+**High-to-Low Poly** makes models with fewer faces: pick how many of their triangles to
+keep. Every corner it keeps is one of the model's own, so the textures stay where they
+were; UV seams, open edges and material borders keep their shape, and pairs of triangles
+that lie flat become quads again. Round shapes (cylinders, pipes, tires, cones) lose whole
+sides and rings at a time, so they stay round with fewer sides. Some models can't go as
+low as asked without tearing those apart: the Console says how many it kept.
+
+**Resizer** brings models to another size: by a **Percent**, or to a **Height**, **Width**
+(X) or **Depth** (Z) in Oni units, the other sides following so the model keeps its
+shape. Konoko is 17.15 units tall. After the Splitter, each piece gets that height, width
+or depth. Picking Height, Width or Depth starts at the first model's own. Furniture
+already in the level resizes with its **Scale** in Properties.
 
 **Run > Add-Ons > Level Rescale...** makes the whole level bigger or smaller, hidden and
 locked parts too, in one step you can undo. **Scale by** a **Factor** (0.5 halves the level),

@@ -371,8 +371,7 @@ type
     merge*: string              ## Widget whose further changes amend this step (see editProject).
 
   TriangleCount* = object
-    ## A source model's triangles for the High-to-Low Poly Converter's list,
-    ## and its size for the Model Resizer's.
+    ## A model's triangles and size for Import Models' list of files.
     stamp*: string              ## Its size and time when counted: a change counts it again.
     count*: int
     size*: Vec3                 ## Its bounds in Oni units.
@@ -806,58 +805,35 @@ type
     skyConvertOpen*: bool           ## Run > Add-Ons > Skybox Converter is up.
     aeMapOpen*: bool                ## File > Import map from AE is up.
     modelImportOpen*: bool          ## File > Import > Models is up.
-    modelImportGeometry*: bool      ## Its Import as: level geometry (else furniture).
+    modelImportAs*: int             ## Its Import as: 0 furniture, 1 level geometry, 2 files only
+                                    ## (the add-ons' results only saved).
     modelImportFile*: string        ## Its model files (panels.fileListText).
     modelImportCreditOn*: bool      ## Its Credits toggle...
     modelImportCredit*: string      ## ...and text.
     modelImportError*: string
+    modelImportAsk*: bool           ## modelImportError is the "again to replace" note (yellow).
+    modelImportListScroll*: float32 ## Its list of model files.
+    modelImportOut*: string         ## Where the add-ons write their results (panels.modelOutKind).
+    modelImportOutTyped*: bool      ## The output was typed or picked: it no longer follows the files...
+    modelImportOutKind*: int        ## ...for this panels.modelOutKind.
+    splitOn*: bool                  ## Its Splitter add-on...
+    splitLoose*: bool               ## ...pieces are loose parts, not the file's objects...
+    splitCenter*: bool              ## ...origin at the middle, not the bottom center.
+    lowPolyOn*: bool                ## Its High-to-Low Poly add-on...
+    lowPolyKeep*: float             ## ...percent of the triangles kept.
+    resizeOn*: bool                 ## Its Resizer add-on...
+    resizeBy*: int                  ## ...resizemodel.ResizeBy: percent, height, width or depth...
+    resizePercent*: float           ## ...percent of its size...
+    resizeSize*: float              ## ...or height, width or depth in Oni units.
     tbMapOpen*: bool                ## File > Import > TrenchBroom map is up.
     tbMapFile*: string              ## Its .map file...
     tbMapScale*: float              ## ...Oni units per TrenchBroom unit (0 = not set yet)...
     tbMapTextures*: string          ## ...and a folder to look for its textures in first ("" = none).
     tbMapError*: string
-    lowPolyOpen*: bool              ## Run > Add-Ons > High-to-Low Poly Converter is up.
-    lowPolyFile*: string            ## Its source models (panels.fileListText).
-    lowPolyOut*: string             ## The OBJ it writes (several sources: the folder).
-    lowPolyOutTyped*: bool          ## The output was typed or picked: it no longer follows the sources.
-    lowPolyOutMany*: bool           ## ...for several sources (a folder), not one (a file).
-    lowPolyKeep*: float             ## Percent of the triangles kept.
-    lowPolyImport*: bool            ## Import the result as furniture.
-    lowPolyCreditOn*: bool
-    lowPolyCredit*: string
-    lowPolyError*: string
-    lowPolyAsk*: bool               ## lowPolyError is the "Convert again to replace" note (yellow).
-    lowPolyListScroll*: float32     ## Its list of source models.
     triangleCounts*: Table[string, TriangleCount]  ## Source models' triangles, by path.
     triangleCounting*: Process      ## The catwalk --count-triangles counting them, nil = none.
     triangleCountFiles*: seq[(string, string)]     ## ...its (file, stamp) pairs...
     triangleCountResult*: string    ## ...and the file it writes them to.
-    splitOpen*: bool                ## Run > Add-Ons > Model Splitter is up.
-    splitFile*: string              ## Its source models (panels.fileListText).
-    splitOut*: string               ## The folder it writes the pieces into.
-    splitOutTyped*: bool            ## The folder was typed or picked: it no longer follows the sources.
-    splitOutMany*: bool             ## ...for several sources (their folders' folder), not one.
-    splitLoose*: bool               ## Pieces are loose parts, not the file's objects.
-    splitCenter*: bool              ## Origin at the middle, not the bottom center.
-    splitImport*: bool              ## Import the pieces as furniture.
-    splitCreditOn*: bool
-    splitCredit*: string
-    splitError*: string
-    splitAsk*: bool                 ## splitError is the "Split again to write into" note (yellow).
-    resizeOpen*: bool               ## Run > Add-Ons > Model Resizer is up.
-    resizeFile*: string             ## Its source models (panels.fileListText).
-    resizeOut*: string              ## The OBJ it writes (several sources: the folder).
-    resizeOutTyped*: bool           ## The output was typed or picked: it no longer follows the sources.
-    resizeOutMany*: bool            ## ...for several sources (a folder), not one (a file).
-    resizeBy*: int                  ## resizemodel.ResizeBy: percent, height, width or depth.
-    resizePercent*: float           ## Percent of its size.
-    resizeSize*: float              ## Height, width or depth in Oni units.
-    resizeImport*: bool             ## Import the result as furniture.
-    resizeCreditOn*: bool
-    resizeCredit*: string
-    resizeError*: string
-    resizeAsk*: bool                ## resizeError is the "Resize again to replace" note (yellow).
-    resizeListScroll*: float32      ## Its list of source models.
     rescaleOpen*: bool              ## Run > Add-Ons > Level Rescale is up.
     rescaleBy*: int                 ## 0: a factor (rescaleFactor), 1: a TrenchBroom map scale
                                     ## (rescaleFrom to rescaleTo).
@@ -870,7 +846,7 @@ type
     rescaleCorner*: array[3, bool]  ## The corner: the high side of X, Y and Z.
     rescaleError*: string
     roomsKey*: string               ## The AI rooms' transform the views show (refreshRooms).
-    pendingModelImports*: seq[(seq[string], string)]  ## (model files, credit) to import once the current job ends.
+    pendingModelSteps*: seq[proc()]  ## Import Models' next add-on or the import, once the current job ends.
     creditsSeen*: (int, string)     ## objEpoch and project dir syncCredits last looked at.
     aeMapLevels*: seq[int]          ## Its AE maps (level numbers), looked up when it opened.
     aeMapTitles*: Table[int, string] ## Their names, from level 0.
@@ -992,7 +968,7 @@ proc defaultFov*(a: App): float32 =
 
 proc setupOpen*(a: App): bool = a.setupWin != nil and a.setupWin.visible
 
-proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen or a.modelImportOpen or a.tbMapOpen or a.lowPolyOpen or a.splitOpen or a.resizeOpen or a.rescaleOpen
+proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen or a.modelImportOpen or a.tbMapOpen or a.rescaleOpen
 
 proc toggleRealtime*(a: App) =
   ## Realtime preview: Sound objects play (panels.updateRealtime) and the

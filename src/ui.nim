@@ -1158,7 +1158,10 @@ proc textArea*(ui: Ui, id: string, r: Rect, text: var string,
   ui.border(r, if focused: colAccent elif hov: colTextDim else: colBorder)
   ui.pushClip(rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2))
   if text.len == 0 and not focused:
-    ui.textIn(placeholder, rect(inner.x, inner.y, inner.w + 4000, lineH), colTextDisabled)
+    # Wrapped as the text is, so a long hint isn't cut off at the right edge.
+    for k, (a, b) in ui.areaLines(placeholder, inner.w):
+      ui.textIn(placeholder[a ..< b], rect(inner.x, inner.y + k.float32 * lineH, inner.w + 4000, lineH),
+                colTextDisabled)
   let (s0, s1) = (min(ui.selAnchor, ui.caret), max(ui.selAnchor, ui.caret))
   for k, (a, b) in lines:
     let y = inner.y + k.float32 * lineH - scroll

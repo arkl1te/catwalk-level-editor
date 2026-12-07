@@ -1,6 +1,6 @@
-## Run > Add-Ons > High-to-Low Poly Converter: a model with fewer faces, written
-## as a Wavefront OBJ (+ MTL, its textures copied next to it), which File >
-## Import > Models (or the converter's Import toggle) takes.
+## File > Import > Models' High-to-Low Poly add-on: a model with fewer faces,
+## written as a Wavefront OBJ (+ MTL, its textures copied next to it), which the
+## import then takes (unless Import as is Files only).
 ##
 ## Simplification is quadric error edge collapse (Garland & Heckbert 1997) in
 ## its half-edge form: a corner moves onto a neighbor, so every corner left is
@@ -882,9 +882,9 @@ proc lowPolyCli*(args: seq[string]): int =
 
 proc countTrianglesCli*(args: seq[string]): int =
   ## catwalk --count-triangles RESULT WORK FILE...: each model's triangles (a
-  ## quad is two, as the converter counts them), for the converter's list of
-  ## sources; in its own process so a big model doesn't stop the editor.
-  ## Also each model's size in Oni units, for the Model Resizer's list.
+  ## quad is two, as High-to-Low Poly counts them) and size in Oni units, for
+  ## Import Models' list of files; in its own process so a big model doesn't
+  ## stop the editor.
   ## RESULT gets {"counts": {file: n}, "sizes": {file: [x, y, z]}, "errors": {file: why}}.
   if args.len < 3:
     stderr.writeLine "usage: catwalk --count-triangles RESULT.json WORK FILE..."

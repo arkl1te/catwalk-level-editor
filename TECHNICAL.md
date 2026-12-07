@@ -511,16 +511,33 @@ tmp/tbmap/rig (nested KWin cw-tbmap, MCP 47491): dialog with libei typing, impor
 (OniSplit, 60697 quads). Its look matches a Blender render of map2glb's GLB from the same
 camera. Not run in the game.
 
-## High-to-Low Poly Converter
+## Import Models' add-ons
 
-Run > Add-Ons > High-to-Low Poly Converter (src/lowpoly.nim) writes a model with fewer
+File > Import > Models (panels.drawModelImport) has two columns: the files, Import as and
+Credits on the left; the Splitter, High-to-Low Poly and Resizer add-ons on the right, each
+a checkbox that shows its settings while it's on, then their output. panels.runModelAddOns
+runs the ones that are on top to bottom, each as its own job on what the one before
+wrote: App.pendingModelSteps holds the next step (a closure), which catwalk.nim starts
+once the job before is no longer busy (a job's onDone runs inside it). The Splitter goes
+first because the OBJs the others write keep no objects. Every step but the last writes
+into <build>/import/addons (emptied at the start); the last writes the output: `<name>` +
+`_low`/`_resized` (panels.outputPairs) without the Splitter, otherwise the pieces' own
+names in each model's pieces folder (panels.splitPairs). The output field follows the
+files until typed or picked, and forgets a typed one when its kind (file, folder of
+files, pieces folder, folder of pieces folders: panels.modelOutKind) changes. Then
+importModels takes the last step's files as furniture or level geometry, or Import as:
+Files only leaves them on disk. Existing outputs (or non-empty pieces folders) ask once
+more in yellow.
+
+## High-to-Low Poly
+
+The High-to-Low Poly add-on (src/lowpoly.nim) writes a model with fewer
 faces as OBJ + MTL (meters, Y up, points/UVs/normals written once each so the mesh stays
 joined; textures copied next to it, an existing different file of that name kept). The
 job runs `catwalk --lowpoly KEEP RESULT.json WORK SRC DST [SRC DST ...]` so the editor
 keeps drawing; the result file carries each model's counts or error (the process fails
 only when every model does). Several sources go into one folder as `<name>_low.obj`
-(`_low_2` for a repeated name). Import (optional) then goes through
-importModels with the dialog's credit. The dialog's list of sources gets each model's
+(`_low_2` for a repeated name). Import Models' list of files gets each model's
 triangles (as triangleCount: a quad is two) from `catwalk --count-triangles RESULT.json
 WORK FILE...`, one batch at a time (panels.pollTriangleCounts), cached by path and
 recounted when a file's size or time changes; kept = round(total x Triangles kept), the
@@ -536,9 +553,9 @@ more and the target isn't reached, the grids are released to single collapses.
 Flat-shaded corners in a grid part (same UV/color/material, under 60 degrees apart in the
 rings, any on the axis) are merged first and get their face's flat normal on output.
 
-## Model Splitter
+## Splitter
 
-Run > Add-Ons > Model Splitter (src/splitmodel.nim) writes each piece of a model as its
+The Splitter add-on (src/splitmodel.nim) writes each piece of a model as its
 own OBJ + MTL (lowpoly.writeObj) in one folder, as `catwalk --split objects|loose
 bottom|center RESULT.json WORK SRC DIR [SRC DIR ...]`; several sources each get a
 `<name> pieces` folder (`<name> pieces 2` for a repeated name) in the output folder. The readers tag each polygon with its object
@@ -555,13 +572,13 @@ replaces a file it didn't write: a name is free when its .obj and .mtl don't exi
 the .obj's first line has "by Catwalk's Model Splitter" (and the .mtl is writeObj's for
 it), and it isn't the source. Textures are copied once per source picture, blanks as `_`
 (MTL readers split there), under a free name unless the same bytes are there already.
-Import passes all the pieces (of every model) to one importModels call, so they stand side
-by side. The three windows' file fields hold one path, or several each in quotes
+The import passes all the pieces (of every model) to one importModels call, so they stand
+side by side. The window's file field holds one path, or several each in quotes
 (panels.fileListText / parseFileList).
 
-## Model Resizer
+## Resizer
 
-Run > Add-Ons > Model Resizer (src/resizemodel.nim) writes each model scaled about the
+The Resizer add-on (src/resizemodel.nim) writes each model scaled about the
 file's origin as an OBJ + MTL (lowpoly.writeObj, first line "... by Catwalk's Model
 Resizer"), as `catwalk --resize percent|height|width|depth VALUE RESULT.json WORK SRC DST
 [SRC DST ...]`. Sizes are Oni units as the import measures them: modelimport.modelSize,
@@ -570,9 +587,10 @@ depth set Y, X and Z; the factor is VALUE over that side, the same on all three 
 so normals and UVs stay. A flat model (that side under 1e-6) fails with its error.
 `catwalk --count-triangles` also writes each model's size ("sizes"), so the dialog's
 list shows each model's size now and after, and picking a side starts it at the first
-model's. Several models go into the output folder as `<name>_resized.obj`
-(panels.outputPairs, shared with the converter's `_low`); an existing output asks once
-more, a source is never replaced.
+model's (after the Splitter, with a height, width or depth, the list leaves the "after"
+out: each piece gets its own). Several models go into the output folder as
+`<name>_resized.obj` (panels.outputPairs; `_low_resized` after High-to-Low Poly); an
+existing output asks once more, a source is never replaced.
 
 - Quadric error half-edge collapse (Garland & Heckbert 1997): a point moves onto a
   neighbor, so every kept corner keeps its own UV, normal and color. Corners are wedges

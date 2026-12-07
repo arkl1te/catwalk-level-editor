@@ -1,6 +1,6 @@
-## Run > Add-Ons > Model Resizer: a model file at another size, written as a
-## Wavefront OBJ (+ MTL, its textures copied next to it), which File > Import >
-## Models (or the resizer's Import toggle) takes.
+## File > Import > Models' Resizer add-on: a model file at another size, written
+## as a Wavefront OBJ (+ MTL, its textures copied next to it), which the import
+## then takes (unless Import as is Files only).
 ##
 ## Sizes are in Oni units, as the import measures them (the file's meters
 ## times OniUnitsPerMeter; Konoko is 17.15 units tall). A model is resized by

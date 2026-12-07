@@ -1,6 +1,6 @@
-## Run > Add-Ons > Model Splitter: each piece of a model file as its own
-## Wavefront OBJ (+ MTL) in one folder, which File > Import > Models as
-## furniture (or the splitter's Import toggle) takes.
+## File > Import > Models' Splitter add-on: each piece of a model file as its
+## own Wavefront OBJ (+ MTL) in one folder, which the next add-on or the import
+## then takes (unless Import as is Files only).
 ##
 ## Pieces are the file's objects (OBJ o, or g when it has no o; glTF nodes;
 ## Collada nodes; FBX Models), or its loose parts: faces joined by shared

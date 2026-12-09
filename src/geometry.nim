@@ -7,7 +7,7 @@
 ## per-quad flag), and written back as .dae files plus a level XML that tells
 ## OniSplit each group's flags and script id.
 
-import std/[parsexml, streams, strutils, tables, os, algorithm, sets, json, math, strformat, sequtils]
+import std/[parsexml, streams, strutils, tables, os, algorithm, sets, json, math, strformat, sequtils, hashes]
 import vmath
 import tga
 
@@ -247,6 +247,81 @@ proc pieceFaces*(g: Geometry): seq[seq[int]] =
   result = newSeq[seq[int]](g.pieces.len)
   for i, f in g.faces:
     if f.piece >= 0 and f.piece < g.pieces.len: result[f.piece].add i
+
+type SolidKey = (int32, int32, int32)
+
+# Worked out for every piece after each change: without the crash traces'
+# bookkeeping (config.nims) it runs about twice as fast.
+{.push stackTrace: off, lineTrace: off.}
+
+proc isSolid(g: Geometry, faces: seq[int], edges: var seq[(SolidKey, SolidKey)]): bool =
+  ## Whether faces bound a closed convex solid, as a TrenchBroom brush does:
+  ## 4 to 256 faces, every corner on or behind every face, and every edge
+  ## met once each way by another face (no gaps, all facing out).
+  if faces.len < 4 or faces.len > 256: return false
+  proc key(p: Vec3): SolidKey =
+    (int32(round(p.x * 10)), int32(round(p.y * 10)), int32(round(p.z * 10)))
+  edges.setLen 0
+  for fi in faces:
+    template f: untyped = g.faces[fi]
+    if f.verts.len < 3: return false
+    let n = g.normal(f)
+    let c = g.center(f)
+    for gi in faces:
+      for v in g.faces[gi].verts:
+        if n.dot(g.points[v] - c) > 0.5: return false
+    for i in 0 ..< f.verts.len:
+      let a = key(g.points[f.verts[i]])
+      let b = key(g.points[f.verts[(i + 1) mod f.verts.len]])
+      if a != b: edges.add (a, b)
+  # Each edge's way back pairs with it once (a brush has a few dozen edges).
+  var used = newSeq[bool](edges.len)
+  for i, (a, b) in edges:
+    if used[i]: continue
+    var found = false
+    for j in i + 1 ..< edges.len:
+      if not used[j] and edges[j] == (b, a):
+        used[j] = true
+        found = true
+        break
+    if not found: return false
+  true
+
+proc cornersHash(g: Geometry, faces: seq[int]): Hash =
+  ## The piece's corners, exactly, face by face: what isSolid depends on.
+  var h: Hash = faces.len
+  for fi in faces:
+    h = h !& g.faces[fi].verts.len
+    for v in g.faces[fi].verts:
+      let p = g.points[v]
+      h = h !& cast[int32](p.x).int !& cast[int32](p.y).int !& cast[int32](p.z).int
+  !$h
+
+var solidMemo: tuple[g: Geometry, version: int, solid: seq[bool], hashes: seq[Hash]]
+
+proc solidPieces*(g: Geometry): seq[bool] =
+  ## Per piece, whether it's a closed convex solid (isSolid). Its faces are
+  ## one-sided like TrenchBroom's brush faces, even Invisible and marker ones:
+  ## a camera inside it sees and clicks out through all of them. Kept until
+  ## the geometry changes, and then only pieces whose corners changed are
+  ## looked at again (a drag changes a few of thousands every frame; an undo
+  ## puts back another copy of the level, mostly the same).
+  if solidMemo.g != g or solidMemo.version != g.version or solidMemo.solid.len != g.pieces.len:
+    let byPiece = g.pieceFaces
+    let old = solidMemo.hashes.len
+    solidMemo.solid.setLen g.pieces.len
+    solidMemo.hashes.setLen g.pieces.len
+    var edges: seq[(SolidKey, SolidKey)]
+    for pc, faces in byPiece:
+      let h = g.cornersHash(faces)
+      if pc >= old or h != solidMemo.hashes[pc]:
+        solidMemo.hashes[pc] = h
+        solidMemo.solid[pc] = g.isSolid(faces, edges)
+    solidMemo.g = g
+    solidMemo.version = g.version
+  solidMemo.solid
+
+{.pop.}
 
 proc textureNames*(g: Geometry): seq[string] =
   var seen: HashSet[string]

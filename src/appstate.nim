@@ -1208,7 +1208,7 @@ const DecalColor = [180'u8, 150, 255, 255]   ## Decals' gizmos and layer (rgba(1
 
 proc look*(o: LevelObject): tuple[half: Vec3, lift: float32, col: array[4, uint8]]
 
-var objEpoch = 0   ## Bumped by every edit, undo, redo and project load.
+var objEpoch* = 0   ## Bumped by every edit, undo, redo and project load.
 
 type ObjInfo = object
   ## What an object's box comes from in its data, kept until it changes (see
@@ -1274,14 +1274,16 @@ proc objectCode*(o: LevelObject): int32 =
   let t = GunkTypes.getOrDefault(o.tag, 0)
   if t == 0: -1'i32 else: int32((t shl 24) or (o.id and 0xffffff))
 
-proc facePickable*(a: App): proc(fi: int): bool =
+proc facePickable*(a: App, locked = false): proc(fi: int): bool =
   ## Faces a click can hit: the visible ones, plus selected faces that are only
   ## hidden as marker or invisible faces (they're still drawn highlighted).
+  ## locked: also the faces the open group locks (TrenchBroom's clip tool
+  ## takes its points and face from any visible brush).
   var codes: HashSet[int32]
   for o in a.objects:
     if o.selected and o.objectCode != -1: codes.incl o.objectCode
   let app = a
-  let locking = a.openGroups.len > 0
+  let locking = a.openGroups.len > 0 and not locked
   result = proc(fi: int): bool =
     if locking and app.geo.faces[fi].objectId == -1 and app.pieceLocked(app.geo.faces[fi].piece):
       return false
@@ -1315,22 +1317,26 @@ proc piecesHit*(a: App, r: Ray): seq[bool] =
   for i, (lo, hi) in pieceBox:
     result[i] = lo.x <= hi.x and r.rayBox(lo - pad, hi + pad) >= 0
 
-proc facePickable*(a: App, vi: int, r: Ray): proc(fi: int): bool =
+proc facePickable*(a: App, vi: int, r: Ray, locked = false): proc(fi: int): bool =
   ## The same for ray r in view vi, which also passes through back faces where
   ## the view culls them (render.drawView), so a camera inside a wall picks
   ## what it sees past the wall. Only faces of pieces the ray goes through.
-  let pickable = a.facePickable
+  ## As in TrenchBroom, a solid's faces are one-sided even when Invisible or
+  ## markers (geometry.solidPieces): from inside one, clicks go out through it.
+  let pickable = a.facePickable(locked)
   let hit = a.piecesHit(r)
   let app = a
   if a.views[vi].cam.kind != vk3D or a.opts.mode.wireframe:
     return proc(fi: int): bool =
       let p = app.geo.faces[fi].piece
       p in 0 ..< hit.len.int32 and hit[p] and pickable(fi)
+  let solid = a.geo.solidPieces
   result = proc(fi: int): bool =
     let p = app.geo.faces[fi].piece
     if p notin 0 ..< hit.len.int32 or not hit[p] or not pickable(fi): return false
     let f = app.geo.faces[fi]
-    (f.flags and gfTwoSided) != 0 or f.isMarkerFace or f.isInvisibleFace or
+    (f.flags and gfTwoSided) != 0 or
+      ((f.isMarkerFace or f.isInvisibleFace) and not (p < solid.len.int32 and solid[p])) or
       app.geo.normal(f).dot(r.dir) < 0
 
 proc ownerOf*(a: App, objectId: int32): LevelObject =

@@ -216,12 +216,14 @@ proc pick*(a: App, vi: int, mouse: Vec2): Cand =
   ## smallest area on the view plane, so occluded objects stay clickable.
   a.pickOf(vi, a.candidates(vi, mouse))
 
-proc faceUnder*(a: App, vi: int, mouse: Vec2): (int, Vec3) =
+proc faceUnder*(a: App, vi: int, mouse: Vec2, locked = false): (int, Vec3) =
   ## Frontmost editable geometry face under the mouse (faces, not objects).
+  ## locked: any visible face, locked ones too (outside the open group, or on
+  ## a locked Geometry layer), for the clip tool, as in TrenchBroom.
   result = (-1, vec3(0, 0, 0))
-  if not a.geometryEditable: return
+  if not (if locked: a.geometryVisible else: a.geometryEditable): return
   let r = a.viewRay(vi, mouse)
-  let (fi, t) = a.geo.pickFace(r, a.facePickable(vi, r))
+  let (fi, t) = a.geo.pickFace(r, a.facePickable(vi, r, locked))
   if fi >= 0: result = (fi, r.origin + r.dir * t)
 
 proc isSelected(a: App, c: Cand): bool =
@@ -3300,7 +3302,7 @@ proc clipPointAt(a: App, vi: int, m: Vec2, help: bool): (bool, ClipPoint) =
   ## the face under the mouse, snapped on its plane; in 2D on the view plane
   ## through the selection's center, snapped.
   if a.is3D(vi):
-    let (fi, p) = a.faceUnder(vi, m)
+    let (fi, p) = a.faceUnder(vi, m, locked = true)
     if fi < 0: return
     let q = a.snapOnFace(p, fi)
     return (true, ClipPoint(pos: q, help: (if help: a.faceHelpVectors(fi, q) else: @[])))
@@ -3459,8 +3461,9 @@ proc doubleClick(a: App, vi: int, m: Vec2) =
   case a.tool
   of toolClip:
     if md.none:
-      # TrenchBroom's FaceClipStrategy: the double-clicked face's plane.
-      let (fi, _) = a.faceUnder(vi, m)
+      # TrenchBroom's FaceClipStrategy: the double-clicked face's plane, any
+      # visible face (outside the open group too).
+      let (fi, _) = a.faceUnder(vi, m, locked = true)
       if fi >= 0:
         a.clipPoints.setLen 0
         a.clipFace = a.geo.faces[fi].verts.mapIt(a.geo.points[it])

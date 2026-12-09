@@ -159,22 +159,44 @@ proc worldPieceSet(a: App): seq[bool] =
     worldSetCache = (a.geo, a.geo.version, world)
   worldSetCache.world
 
-type GroupScan* = object
+type GroupScan* = ref object
   ## What members and groupBounds need, made in one pass over the level, so a
   ## frame with many groups selected asks it per group instead of walking
   ## every face per group (Select all in a map of 367 groups: 400 ms a frame).
+  ## Shared between callers: never changed once made.
   tree: GroupTree
   live: HashSet[LevelObject]
   piecesOf: Table[int32, seq[int32]]   ## Group id -> its own pieces with level geometry, in order.
 
+var groupScanCache: tuple[key: Hash, scan: GroupScan]
+
+proc groupScanKey(a: App): Hash =
+  ## Everything a scan is made from, as one number: the groups' tree and
+  ## members, the objects, and which group each piece is in.
+  var h = hash(a.groups.len)
+  for g in a.groups:
+    h = h !& g.id.int !& g.parent.int !& g.objs.len
+    for o in g.objs: h = h !& cast[int](o)
+  h = h !& a.objects.len
+  for o in a.objects: h = h !& cast[int](o)
+  if a.geo != nil:
+    h = h !& cast[int](a.geo) !& a.geo.version !& a.geo.pieces.len
+    for p in a.geo.pieces: h = h !& p.group.int
+  !$h
+
 proc groupScan*(a: App): GroupScan =
-  result.tree = a.groupTree
+  ## Kept until what it's made from changes: a selected or open group asks for
+  ## one several times a frame.
+  let key = a.groupScanKey
+  if groupScanCache.scan != nil and groupScanCache.key == key: return groupScanCache.scan
+  result = GroupScan(tree: a.groupTree)
   for o in a.objects: result.live.incl o
-  if a.geo == nil: return
-  let world = a.worldPieceSet
-  for pc in 0 ..< world.len:
-    let pg = a.geo.pieces[pc].group
-    if world[pc] and pg != 0: result.piecesOf.mgetOrPut(pg, @[]).add pc.int32
+  if a.geo != nil:
+    let world = a.worldPieceSet
+    for pc in 0 ..< world.len:
+      let pg = a.geo.pieces[pc].group
+      if world[pc] and pg != 0: result.piecesOf.mgetOrPut(pg, @[]).add pc.int32
+  groupScanCache = (key, result)
 
 proc members*(a: App, s: GroupScan, gid: int32): (seq[LevelObject], seq[int32]) =
   ## members, from a scan made once for many groups.

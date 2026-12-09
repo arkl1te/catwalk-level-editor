@@ -4,7 +4,7 @@
 ## triangle lists for objects, selection, grids and tool feedback, and the axis
 ## compass in each view's corner.
 
-import std/[tables, sets, os, math, strutils, algorithm]
+import std/[tables, sets, os, math, strutils, algorithm, sequtils]
 import opengl, vmath
 import collada, tga, camera, geometry, thumbs, project, texanim, texfilter
 
@@ -948,6 +948,43 @@ proc isInvisibleFace*(f: Face): bool =
   ## An Invisible face that isn't also a marker (those keep the marker color).
   (f.flags and gfInvisible) != 0 and not f.isMarkerFace
 
+proc sharedSides(g: Geometry, faces: seq[int], hidden: proc(fi: int): bool): HashSet[int] =
+  ## Those of faces lying on another piece's face that points the other way:
+  ## the sides where two brushes touch, buried between them. A see-through
+  ## brush (glass) doesn't hide them, so they aren't drawn at all.
+  const (cell, tol) = (0.25'f32, 0.01'f32)
+  proc center(f: Face): Vec3 =
+    for v in f.verts: result += g.points[v]
+    result /= f.verts.len.float32
+  proc key(p: Vec3): (int32, int32, int32) =
+    (int32(floor(p.x / cell)), int32(floor(p.y / cell)), int32(floor(p.z / cell)))
+  if faces.len == 0: return
+  var byCell: Table[(int32, int32, int32), seq[int32]]
+  for i, f in g.faces:
+    if f.verts.len >= 3 and not hidden(i): byCell.mgetOrPut(key(f.center), @[]).add i.int32
+  for fi in faces:
+    let f = g.faces[fi]
+    let c = f.center
+    let n = g.normal(f).normalize
+    let k = key(c)
+    block search:
+      for dx in -1'i32 .. 1:
+        for dy in -1'i32 .. 1:
+          for dz in -1'i32 .. 1:
+            for j in byCell.getOrDefault((k[0] + dx, k[1] + dy, k[2] + dz)):
+              let o = g.faces[j]
+              if j == fi or o.piece == f.piece or o.verts.len != f.verts.len: continue
+              if dist(o.center, c) > tol or dot(g.normal(o).normalize, n) > -0.99: continue
+              var all = true
+              for v in f.verts:
+                var found = false
+                for w in o.verts:
+                  if dist(g.points[v], g.points[w]) <= tol: found = true; break
+                if not found: all = false; break
+              if all:
+                result.incl fi
+                break search
+
 proc setGeometry*(r: Renderer, g: Geometry, texturePath: proc(name: string): string,
                   hidden: proc(fi: int): bool) =
   ## Uploads the editable geometry: visible faces batched per texture, and
@@ -960,6 +997,8 @@ proc setGeometry*(r: Renderer, g: Geometry, texturePath: proc(name: string): str
     if f.isMarkerFace: marks.add i
     elif f.isInvisibleFace: invis.add i
     else: byTex.mgetOrPut((f.texture, (f.flags and gfTwoSided) != 0), @[]).add i
+  let buried = g.sharedSides(invis, hidden)
+  if buried.len > 0: invis.keepItIf(it notin buried)
   r.liveVerts.setLen 0
   r.liveShown = false
   proc live(r: Renderer, layer: Layer, index, fi, c: int) =
@@ -1012,11 +1051,22 @@ proc setGeometry*(r: Renderer, g: Geometry, texturePath: proc(name: string): str
   draws.add blended
   r.upload(lGeometry, data, draws)
   r.liveData[lGeometry] = data
-  var idata, mdata: seq[LevelVert]
-  for fi in invis: idata.emit(fi, lInvisible)
-  r.upload(lInvisible, idata, @[DrawRange(first: 0, count: idata.len.int32)])
-  for fi in marks: mdata.emit(fi, lMarkers)
-  r.upload(lMarkers, mdata, @[DrawRange(first: 0, count: mdata.len.int32)])
+  # Invisible and marker faces: one-sided on solids (geometry.solidPieces),
+  # like every other face; a lone face shows from both sides.
+  let solid = g.solidPieces
+  proc sided(layer: Layer, faces: seq[int]) =
+    var data: seq[LevelVert]
+    var draws: seq[DrawRange]
+    for oneSided in [true, false]:
+      let first = data.len
+      for fi in faces:
+        let pc = g.faces[fi].piece
+        if (pc in 0 ..< solid.len.int32 and solid[pc]) == oneSided: data.emit(fi, layer)
+      if data.len > first:
+        draws.add DrawRange(first: first.int32, count: int32(data.len - first), twoSided: not oneSided)
+    r.upload(layer, data, draws)
+  sided(lInvisible, invis)
+  sided(lMarkers, marks)
   edges(visible, lGeometryEdges)
   edges(invis, lInvisibleEdges)
   edges(marks, lMarkerEdges)
@@ -1784,15 +1834,31 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
     r.drawLayer(lPreview, mvp, PreviewTint, textured, grid = true)
 
   glDepthMask(GL_FALSE)
+  # Solids' Invisible and marker faces are culled from behind (setGeometry),
+  # as solid faces are (wireframes show every side).
+  r.cullBack = is3D and not wire
+  # The level was drawn pushed back (glPolygonOffset above, by its depth slope:
+  # far on a floor or wall seen at a slant), so an Invisible face buried in a
+  # wall, with an edge on the wall's or floor's surface (touching brushes'
+  # shared sides), poked out along that edge as cyan lines and slivers. These
+  # faces go back as far, along the view rays (they stay where they were on
+  # screen): what touches a visible surface stays behind it, down to a ~5
+  # degree slant.
+  var overlayMvp = mvp
+  if is3D and not wire:
+    let k = 1'f32 + 12'f32 * cam.fovY / max(h, 1).float32
+    let c = cam.pos * (1'f32 - k)
+    overlayMvp = mul(mvp, [k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, c.x, c.y, c.z, 1])
   if not wire:
-    r.drawLayer(lInvisible, mvp, InvisibleTint, false, lit = false, grid = true)
+    r.drawLayer(lInvisible, overlayMvp, InvisibleTint, false, lit = false, grid = true)
   else:
     wireLayer(lInvisible, lInvisibleEdges, vec4(InvisibleTint.xyz, 0.7), false)
   if opts.markers:
     if not wire:
-      r.drawLayer(lMarkers, mvp, vec4(1.0, 0.55, 0.15, 0.30), false, lit = false, grid = true)
+      r.drawLayer(lMarkers, overlayMvp, vec4(1.0, 0.55, 0.15, 0.30), false, lit = false, grid = true)
     else:
       wireLayer(lMarkers, lMarkerEdges, vec4(1.0, 0.55, 0.15, 0.6), false)
+  r.cullBack = false
   if opts.rooms:
     r.drawLayer(lRooms, mvp, vec4(0.3, 0.8, 1.0, 0.16), false, lit = false)
   if not is3D: glDisable(GL_DEPTH_TEST)

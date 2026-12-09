@@ -3,7 +3,7 @@
 ## entity and texture browsers), the Console / Issues panel, the status bar, the
 ## welcome screen and the settings dialog.
 
-import std/[os, osproc, strutils, strformat, math, tables, sets, algorithm, times, sequtils, xmltree, xmlparser]
+import std/[os, osproc, strutils, strformat, math, tables, sets, algorithm, times, sequtils, xmltree, xmlparser, hashes]
 import silky, vmath, bumpy, pixie
 import theme, ui, dialogs, icons, music, sky, menutree, colorpick, mcp, pictures, skyconvert, skyfit, tga
 import crashlog, shellopen, credits, lowpoly, splitmodel, resizemodel, inwardfaces
@@ -3194,47 +3194,52 @@ proc mapContextTree(a: App, coll, home: int32): MenuNode =
   collItem(0, "No Collection")
   a.foldSelectItems(root)
 
-proc drawMapTab(a: App, r: Rect) =
-  let ui = a.ui
-  a.pruneMapSelection()
-  ui.sectionTitle(rect(r.x, r.y, r.w, 26), "Layers")
-  # New collection: inside the one collection selected, else at the top.
-  let plusR = rect(r.x + 8 + ui.textSize("Layers", FontSmall).x + 6, r.y + 3, 20, 20)
-  if a.proj != nil and ui.iconButton("map.newcoll", plusR, "plus16",
-                                     "New collection: a folder for sorting objects and pieces of any type. " &
-                                     "Drag rows onto it to put them in", focusable = false):
-    a.newCollection(if a.collsPicked.len == 1: toSeq(a.collsPicked)[0] else: 0)
-  # The search, at the right of the header. Ctrl+F goes to it with the mouse
-  # over the tab, or the list focused and the mouse off the views (there it flips).
-  const FilterId = "map.filter"
-  let fx0 = plusR.x + plusR.w + 22   # the magnifier left of it
-  let fw = clamp(r.x + r.w - 4 - fx0, 0, 240)
-  let fr = rect(r.x + r.w - 4 - fw, r.y + 2, fw, 22)
-  let w = a.window
-  if w.ctrl and not w.alt and not w.shiftDown and w.buttonPressed[KeyF] and fw > 0 and
-     (ui.focusId.len == 0 or ui.focusId == FilterId) and
-     (ui.mouse.inside(r) or (ui.navId == "map.layers" and not ui.mouse.inside(a.viewsArea))):
-    ui.focusId = FilterId
-    ui.navId = FilterId
-    ui.focusFresh = true
-    ui.navTaken.incl KeyF
-  var selectFound = false
-  if fw > 40:
-    let wasFocused = ui.focusId == FilterId
-    let enter = wasFocused and (w.buttonPressed[KeyEnter] or w.buttonPressed[NumpadEnter])
-    let esc = wasFocused and w.buttonPressed[KeyEscape]
-    ui.icon("search16", vec2(fr.x - 11, fr.y + fr.h / 2), colTextDim)
-    discard ui.textField(FilterId, fr, a.mapFilter, "Name or #id")
-    ui.tip(fr, "Shows the rows whose name holds this, or the object with this #id (Ctrl+F). " &
-                "Enter selects what it finds; Escape clears it.")
-    if esc or enter: ui.navTaken.incl {KeyEscape, KeyEnter, NumpadEnter}   # not the views' too
-    if esc: a.mapFilter = ""
-    if enter:
-      selectFound = true
-      ui.enterUsed = true
-  let query = a.mapFilter.strip.toLowerAscii
+type MapRows = ref object
+  ## The Map tab's rows and what its drawing asks about them, made by
+  ## buildMapRows.
+  info: seq[PieceInfo]
+  allMembers: seq[TreeRow]
+  foundCounts: CountTable[string]
+  deep: Table[int32, seq[TreeRow]]
+  layers: seq[(string, string, int, string)]
+  rows: seq[TreeRow]
+  groupMembers: Table[(string, int32), seq[TreeRow]]
+
+var mapRowsCache: tuple[key: Hash, rows: MapRows]
+
+proc mapRowsKey(a: App, query: string): Hash =
+  ## Everything the Map tab's rows are made from, as one number. Like
+  ## TrenchBroom's layer list, which is rebuilt when the document changes
+  ## rather than every frame: the rows are made again only when this changes.
+  ## Edits, undo and redo bump objEpoch; the rest is looked at directly, as
+  ## folds, collections, a search and drags change it without an undo step.
+  var h = hash(query) !& objEpoch !& a.classes.len !& ord(a.busy)
   let filtering = query.len > 0
-  let list = rect(r.x, r.y + 26, r.w, max(0'f32, r.h - 26))
+  if a.geo != nil:
+    h = h !& cast[int](a.geo) !& a.geo.version !& a.geo.pieces.len
+    for p in a.geo.pieces:
+      h = h !& p.coll.int !& p.group.int
+      if filtering: h = h !& ord(p.brush)
+  h = h !& a.objects.len
+  for o in a.objects:
+    h = h !& cast[int](o) !& o.coll.int !& hash(o.layer)
+    if filtering: h = h !& hash(o.label) !& o.id
+    elif o.tag == "PART": h = h !& hash(o.node.xpath("OSD/Class").str)
+  h = h !& a.groups.len
+  for g in a.groups:
+    h = h !& g.id.int !& g.parent.int !& hash(g.name) !& g.objs.len
+    for o in g.objs: h = h !& cast[int](o)
+  h = h !& a.colls.len
+  for c in a.colls: h = h !& c.id.int !& c.parent.int !& hash(c.name)
+  var folds: Hash   # the same set in any order
+  for k in a.expanded: folds = folds +% hash(k)
+  !$(h !& folds !& a.expanded.len)
+
+proc buildMapRows(a: App, query: string, newSearch: bool, objGid: Table[LevelObject, int32]): MapRows =
+  ## The Map tab's rows: collections first, then the layers, groups as folds
+  ## in them, as far as a.expanded opens them. A new search opens the folds
+  ## holding a match.
+  let filtering = query.len > 0
   let info = a.pieceInfo
   # Collections first (any type in each), then the layers: geometry, then one
   # per object type, with what's in no collection.
@@ -3291,86 +3296,16 @@ proc drawMapTab(a: App, r: Rect) =
   if not filtering or looseFound[GeometryLayer] > 0: layers.add (GeometryLayer, "Geometry", worldCount, "pieces")
   for t in tags:
     if not filtering or looseFound[t] > 0: layers.add (t, typeName(t), counts[t], "objects")
-  proc countText(key: string, n: int, unit: string): string =
-    ## "12 objects", or while searching "3 of 12 objects".
-    if not filtering: return &"{n} {unit}"
-    &"{foundCounts[key]} of {n} {unit}"
-  let newSearch = query != a.mapFilterSeen
-  a.mapFilterSeen = query
   proc scopeOf(home: int32): string = (if home == 0: "" else: "C#" & $home & "|")
-  proc openHome(home: int32) =
-    var c = home
-    var guard = 0
-    while c != 0 and guard < 1000:
-      a.expanded.incl "C#" & $c
-      c = a.collParent(c)
-      inc guard
   # Groups are folds inside each layer (or collection), before its loose members;
   # a group shows the members it holds there, groups inside it first.
-  var objGid: Table[LevelObject, int32]
   var kids: Table[int32, seq[int32]]
-  for g in a.groups:
-    for o in g.objs: objGid[o] = g.id
-    kids.mgetOrPut(g.parent, @[]).add g.id
+  for g in a.groups: kids.mgetOrPut(g.parent, @[]).add g.id
   # Each name lowered once, not per comparison (hundreds of groups, every frame).
   var lowName: Table[int32, string]
   for g in a.groups: discard lowName.hasKeyOrPut(g.id, g.name.toLowerAscii)
   for k in kids.mvalues:
     k.sort(proc(x, y: int32): int = cmp(lowName.getOrDefault(x), lowName.getOrDefault(y)))
-  if a.mapReveal != nil:
-    # The folds around the object shown from elsewhere open.
-    let home = homeOf(a.mapReveal.coll)
-    if home == 0: a.expanded.incl a.mapReveal.layer else: openHome(home)
-    var g = objGid.getOrDefault(a.mapReveal)
-    while g != 0 and a.groupAt(g) >= 0:
-      a.expanded.incl scopeOf(home) & a.mapReveal.layer & "/" & $g
-      g = a.groups[a.groupAt(g)].parent
-  # A selection made elsewhere (the views, undo...): the Map tab opens the folds
-  # it's in and goes to it. A group selected whole stays a closed row.
-  var facePieces: HashSet[int32]
-  if a.geo != nil:
-    for fi in a.selFaces:
-      if fi in 0 .. a.geo.faces.high: facePieces.incl a.geo.faces[fi].piece
-  let selNow = a.currentSel
-  let jump = not sameSel(selNow, a.mapSeen)
-  if jump:
-    var whole: Table[int32, bool]
-    # One pass over the level for every group asked about (a select all asks
-    # about hundreds), and each place revealed once, not once per piece.
-    var scan: GroupScan
-    var scanned = false
-    var revealed: HashSet[(string, int32, int32)]
-    proc wholeGroup(g: int32): bool =
-      if g notin whole:
-        if not scanned:
-          scan = a.groupScan
-          scanned = true
-        let (objs, pieces) = a.members(scan, g)
-        whole[g] = (objs.len + pieces.len > 0) and objs.allIt(it.selected) and
-                   pieces.allIt(it in a.selPieces)
-      whole[g]
-    proc reveal(layer: string, home, gid: int32) =
-      if revealed.containsOrIncl((layer, home, gid)): return
-      if home == 0: a.expanded.incl layer else: openHome(home)
-      let scope = scopeOf(home)
-      var chain: seq[int32]   # innermost first
-      var g = gid
-      while g != 0 and a.groupAt(g) >= 0 and chain.len < 1000:
-        chain.add g
-        g = a.groups[a.groupAt(g)].parent
-      var stop = chain.len
-      for k in countdown(chain.high, 0):
-        if chain[k].wholeGroup:
-          stop = k
-          break
-      for k in min(stop + 1, chain.len) .. chain.high: a.expanded.incl scope & layer & "/" & $chain[k]
-      if stop == chain.len:
-        for k in chain: a.expanded.incl scope & layer & "/" & $k
-    proc pieceHome(pc: int32): int32 =
-      if a.geo != nil and pc >= 0 and pc < a.geo.pieces.len: homeOf(a.geo.pieces[pc].coll) else: 0
-    for o in selNow.objs: reveal(o.layer, homeOf(o.coll), objGid.getOrDefault(o))
-    for pc in selNow.pieces: reveal(GeometryLayer, pieceHome(pc), a.pieceGroup(pc))
-    for pc in facePieces: reveal(GeometryLayer, pieceHome(pc), a.pieceGroup(pc))
   var rows: seq[TreeRow]
   var groupMembers: Table[(string, int32), seq[TreeRow]]   # scope & layer, group -> its members there, nested too
   proc addMembers(key, scope: string, home: int32, members: seq[TreeRow], depth: int) =
@@ -3448,10 +3383,152 @@ proc drawMapTab(a: App, r: Rect) =
     if filtering and newSearch: a.expanded.incl key
     if key notin a.expanded: continue
     addMembers(key, "", 0, looseByLayer.getOrDefault(key), 1)
+  MapRows(info: info, allMembers: move allMembers, foundCounts: foundCounts, deep: move deep,
+          layers: layers, rows: move rows, groupMembers: move groupMembers)
+
+proc drawMapTab(a: App, r: Rect) =
+  let ui = a.ui
+  a.pruneMapSelection()
+  ui.sectionTitle(rect(r.x, r.y, r.w, 26), "Layers")
+  # New collection: inside the one collection selected, else at the top.
+  let plusR = rect(r.x + 8 + ui.textSize("Layers", FontSmall).x + 6, r.y + 3, 20, 20)
+  if a.proj != nil and ui.iconButton("map.newcoll", plusR, "plus16",
+                                     "New collection: a folder for sorting objects and pieces of any type. " &
+                                     "Drag rows onto it to put them in", focusable = false):
+    a.newCollection(if a.collsPicked.len == 1: toSeq(a.collsPicked)[0] else: 0)
+  # The search, at the right of the header. Ctrl+F goes to it with the mouse
+  # over the tab, or the list focused and the mouse off the views (there it flips).
+  const FilterId = "map.filter"
+  let fx0 = plusR.x + plusR.w + 22   # the magnifier left of it
+  let fw = clamp(r.x + r.w - 4 - fx0, 0, 240)
+  let fr = rect(r.x + r.w - 4 - fw, r.y + 2, fw, 22)
+  let w = a.window
+  if w.ctrl and not w.alt and not w.shiftDown and w.buttonPressed[KeyF] and fw > 0 and
+     (ui.focusId.len == 0 or ui.focusId == FilterId) and
+     (ui.mouse.inside(r) or (ui.navId == "map.layers" and not ui.mouse.inside(a.viewsArea))):
+    ui.focusId = FilterId
+    ui.navId = FilterId
+    ui.focusFresh = true
+    ui.navTaken.incl KeyF
+  var selectFound = false
+  if fw > 40:
+    let wasFocused = ui.focusId == FilterId
+    let enter = wasFocused and (w.buttonPressed[KeyEnter] or w.buttonPressed[NumpadEnter])
+    let esc = wasFocused and w.buttonPressed[KeyEscape]
+    ui.icon("search16", vec2(fr.x - 11, fr.y + fr.h / 2), colTextDim)
+    discard ui.textField(FilterId, fr, a.mapFilter, "Name or #id")
+    ui.tip(fr, "Shows the rows whose name holds this, or the object with this #id (Ctrl+F). " &
+                "Enter selects what it finds; Escape clears it.")
+    if esc or enter: ui.navTaken.incl {KeyEscape, KeyEnter, NumpadEnter}   # not the views' too
+    if esc: a.mapFilter = ""
+    if enter:
+      selectFound = true
+      ui.enterUsed = true
+  let query = a.mapFilter.strip.toLowerAscii
+  let filtering = query.len > 0
+  let list = rect(r.x, r.y + 26, r.w, max(0'f32, r.h - 26))
+  # Collections first (any type in each), then the layers: geometry, then one
+  # per object type, with what's in no collection.
+  var collIds: HashSet[int32]
+  for c in a.colls: collIds.incl c.id
+  proc homeOf(c: int32): int32 = (if c in collIds: c else: 0)
+  let newSearch = query != a.mapFilterSeen
+  a.mapFilterSeen = query
+  proc scopeOf(home: int32): string = (if home == 0: "" else: "C#" & $home & "|")
+  proc openHome(home: int32) =
+    var c = home
+    var guard = 0
+    while c != 0 and guard < 1000:
+      a.expanded.incl "C#" & $c
+      c = a.collParent(c)
+      inc guard
+  # Groups are folds inside each layer (or collection), before its loose members;
+  # a group shows the members it holds there, groups inside it first.
+  var objGid: Table[LevelObject, int32]
+  for g in a.groups:
+    for o in g.objs: objGid[o] = g.id
+  if a.mapReveal != nil:
+    # The folds around the object shown from elsewhere open.
+    let home = homeOf(a.mapReveal.coll)
+    if home == 0: a.expanded.incl a.mapReveal.layer else: openHome(home)
+    var g = objGid.getOrDefault(a.mapReveal)
+    while g != 0 and a.groupAt(g) >= 0:
+      a.expanded.incl scopeOf(home) & a.mapReveal.layer & "/" & $g
+      g = a.groups[a.groupAt(g)].parent
+  # A selection made elsewhere (the views, undo...): the Map tab opens the folds
+  # it's in and goes to it. A group selected whole stays a closed row.
+  var facePieces: HashSet[int32]
+  if a.geo != nil:
+    for fi in a.selFaces:
+      if fi in 0 .. a.geo.faces.high: facePieces.incl a.geo.faces[fi].piece
+  let selNow = a.currentSel
+  let jump = not sameSel(selNow, a.mapSeen)
+  if jump:
+    var whole: Table[int32, bool]
+    # One pass over the level for every group asked about (a select all asks
+    # about hundreds), and each place revealed once, not once per piece.
+    var scan: GroupScan
+    var scanned = false
+    var revealed: HashSet[(string, int32, int32)]
+    proc wholeGroup(g: int32): bool =
+      if g notin whole:
+        if not scanned:
+          scan = a.groupScan
+          scanned = true
+        let (objs, pieces) = a.members(scan, g)
+        whole[g] = (objs.len + pieces.len > 0) and objs.allIt(it.selected) and
+                   pieces.allIt(it in a.selPieces)
+      whole[g]
+    proc reveal(layer: string, home, gid: int32) =
+      if revealed.containsOrIncl((layer, home, gid)): return
+      if home == 0: a.expanded.incl layer else: openHome(home)
+      let scope = scopeOf(home)
+      var chain: seq[int32]   # innermost first
+      var g = gid
+      while g != 0 and a.groupAt(g) >= 0 and chain.len < 1000:
+        chain.add g
+        g = a.groups[a.groupAt(g)].parent
+      var stop = chain.len
+      for k in countdown(chain.high, 0):
+        if chain[k].wholeGroup:
+          stop = k
+          break
+      for k in min(stop + 1, chain.len) .. chain.high: a.expanded.incl scope & layer & "/" & $chain[k]
+      if stop == chain.len:
+        for k in chain: a.expanded.incl scope & layer & "/" & $k
+    proc pieceHome(pc: int32): int32 =
+      if a.geo != nil and pc >= 0 and pc < a.geo.pieces.len: homeOf(a.geo.pieces[pc].coll) else: 0
+    for o in selNow.objs: reveal(o.layer, homeOf(o.coll), objGid.getOrDefault(o))
+    for pc in selNow.pieces: reveal(GeometryLayer, pieceHome(pc), a.pieceGroup(pc))
+    for pc in facePieces: reveal(GeometryLayer, pieceHome(pc), a.pieceGroup(pc))
+  # The rows, made again only when what they show changed (mapRowsKey). After
+  # the folds opened above; a new search opens folds while they're made.
+  if newSearch or mapRowsCache.rows == nil or a.mapRowsKey(query) != mapRowsCache.key:
+    mapRowsCache.rows = a.buildMapRows(query, newSearch, objGid)
+    mapRowsCache.key = a.mapRowsKey(query)
+  let mr = mapRowsCache.rows
+  template info: untyped = mr.info
+  template allMembers: untyped = mr.allMembers
+  template deep: untyped = mr.deep
+  template layers: untyped = mr.layers
+  template rows: untyped = mr.rows
+  template groupMembers: untyped = mr.groupMembers
+  template foundCounts: untyped = mr.foundCounts
+  proc found(m: TreeRow): bool =
+    ## A member the search shows (all of them without one).
+    if not filtering: true
+    elif m.obj != nil: mapMatch(query, m.obj.label, m.obj.id)
+    else: mapMatch(query, "Piece " & $m.piece & (if a.geo.pieces[m.piece].brush: " (brush)" else: ""), -1)
+  proc countText(key: string, n: int, unit: string): string =
+    ## "12 objects", or while searching "3 of 12 objects".
+    if not filtering: return &"{n} {unit}"
+    &"{foundCounts[key]} of {n} {unit}"
   let links = a.affectedLinks
   let rowH = 22'f32
-  if a.treeAnchorKey.len > 0:
-    # The Shift+click anchor is the row last clicked, wherever folds moved it to.
+  if a.treeAnchorKey.len > 0 and
+     not (a.treeAnchor in 0 ..< rows.len and rows[a.treeAnchor].rowKey == a.treeAnchorKey):
+    # The Shift+click anchor is the row last clicked, wherever folds moved it to
+    # (looked for only when it isn't where it was: thousands of rows a frame).
     a.treeAnchor = -1
     for i, row in rows:
       if row.rowKey == a.treeAnchorKey:

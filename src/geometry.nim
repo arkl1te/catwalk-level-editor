@@ -18,6 +18,7 @@ type
 const
   MaxAnimSeed* = 999999
   DefaultEmitRadius* = 100'f32     ## A face's Emissive radius when it's first turned on.
+  DefaultSmoothAngle* = 89'f32    ## A face's Smooth angle when Smooth light is first turned on (ericw-tools' _phong_angle).
 
 type
 
@@ -61,6 +62,9 @@ type
                                      ## (lighting.nim emissiveLights); not the face itself.
     emitColor*: array[3, uint8]      ## The light it gives, 0..255, shared by its corners.
     emitRadius*: float32             ## How far that light reaches from each corner.
+    smooth*: float32                 ## Smooth light: the bake bends the face's light together with
+                                     ## smoothed faces meeting it at up to this many degrees, as if
+                                     ## the surface were curved (lighting.nim smoothNormals); 0 = flat.
 
   Face* = object
     verts*: seq[int32]               ## Indices into Geometry.points, in order.
@@ -893,6 +897,7 @@ proc save*(g: Geometry, path: string) =
       let l = f.light
       fj["fl"] = %*[l.unlit, (if l.emissive: 1 else: 0),
                     (l.emitColor[0].int shl 16) or (l.emitColor[1].int shl 8) or l.emitColor[2].int, l.emitRadius]
+      if l.smooth > 0: fj["fl"].add %l.smooth
     if f.lightAnims.len > 0:
       var la = newJArray()
       for l in f.lightAnims: la.add %*[l.corner, animJson(l.anim)]
@@ -975,6 +980,7 @@ proc loadGeometry*(path: string): Geometry =
         f.light = FaceLight(unlit: clamp(e[0].getFloat, 0, 1).float32, emissive: e[1].getInt != 0,
                             emitColor: [uint8((c shr 16) and 255), uint8((c shr 8) and 255), uint8(c and 255)],
                             emitRadius: max(e[3].getFloat, 0).float32)
+        if e.len >= 5: f.light.smooth = clamp(e[4].getFloat, 0, 180).float32
     for v in fj["v"].getElems: f.verts.add v.getInt.int32
     let uv = fj["uv"].getElems
     var k = 0
@@ -1059,7 +1065,7 @@ proc markerMaterial*(f: Face): string =
 proc xmlEsc(s: string): string =
   s.multiReplace(("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("\"", "&quot;"))
 
-proc daePieces(g: Geometry, f: Face): seq[seq[int]] =
+proc daePieces*(g: Geometry, f: Face): seq[seq[int]] =
   ## Corner lists (indices into f.verts) to write for f. OniSplit drops any
   ## polygon with more than 4 corners but still files it in the octree, which
   ## then throws KeyNotFoundException, so larger faces go out as a fan of quads

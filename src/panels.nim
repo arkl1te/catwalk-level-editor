@@ -2368,7 +2368,7 @@ proc drawToolOptions*(a: App) =
     hint "Click 2 or 3 points (on faces in 3D), or drag to place 2; drag points to move them; double-click a face to clip along it."
   of toolSpin:
     # Enter in these fields only commits them, not Apply too.
-    if ui.focusId in ["opt.spinanchor", "opt.spinangle#field", "opt.spinsegments#field"] and
+    if ui.focusId in ["opt.spinanchor", "opt.spinangle#field", "opt.spinsegments#field", "opt.spinrings#field"] and
        (ui.window.buttonPressed[KeyEnter] or ui.window.buttonPressed[NumpadEnter]):
       ui.navTaken.incl {KeyEnter, NumpadEnter}
     label "Anchor"
@@ -2395,6 +2395,13 @@ proc drawToolOptions*(a: App) =
     discard ui.numberField("opt.spinsegments", rect(x, y, 64, 24), a.spinSegments, 1, 1,
                            MaxSpinSegments.float)
     x += 72
+    label "Rings"
+    let rr = rect(x, y, 56, 24)
+    discard ui.numberField("opt.spinrings", rr, a.spinRings, 1, 1, MaxSpinRings.float)
+    ui.tip(rr, "Cuts each face into this many strips out from the axis before turning it, so it spins " &
+           "into that many rings: a spun floor gets corners every so far out from the middle, where the " &
+           "baked light can show a lamp's pool and shadows instead of streaks along each wedge. 1 = the face whole.")
+    x += 64
     block:
       let r = rect(x, y, 26, 24)
       if a.shapeGroup: ui.rect(r, colAccentDim)
@@ -3038,6 +3045,16 @@ proc lightingRows(a: App, x: float32, y: var float32, w: float32) =
     let before = a.proj.projSettings
     a.proj.softShadows = soft
     a.editProject("Change Soft Shadows", before)
+  y += 30
+  var fitLight = a.proj.fitLight
+  let fr = a.propName("Fit light to faces", x, y, w, "On: the bake measures the light across big faces, " &
+    "not only at their corners, and picks the corner colors that show it best: no bright or dark wedges " &
+    "from one corner, and no seams where faces in the same plane meet. Off: each corner gets the light " &
+    "at its own spot. Baking gets slower.")
+  if ui.checkbox("map.fitlight", vec2(fr.x, y + 2), "", fitLight):
+    let before = a.proj.projSettings
+    a.proj.fitLight = fitLight
+    a.editProject(if fitLight: "Turn On Fit Light to Faces" else: "Turn Off Fit Light to Faces", before)
   y += 30
   var bounces = a.proj.bounces.float
   let nr = a.propName("Light bounces", x, y, w, "Indirect light: how many times the lights' light bounces " &
@@ -7475,6 +7492,41 @@ proc drawFaceProps(a: App, x, y0, w: float32): float32 =
     let v = unlit.float32
     a.faceEdit("Unlit", proc(fi: int) = app.geo.faces[fi].light.unlit = v)
   y += 30
+  # Smooth light: the bake bends the light of smoothed neighbours together (lighting.nim smoothNormals).
+  var nSmooth = 0
+  for fi in key:
+    if a.geo.faces[fi].light.smooth > 0: inc nSmooth
+  var smooth = nSmooth == key.len
+  let smr = a.propName("Smooth light", x, y, w, "On: the bake lights the face as if the surface were " &
+    "curved, together with the smoothed faces it meets at up to Smooth angle: a cylinder or a curved wall " &
+    "made of flat faces gets one even sweep of light instead of a band per face. Like Blender's smooth " &
+    "shading and Quake's _phong. Shadows still fall as the flat faces cast them.")
+  if ui.checkbox("face.smooth", vec2(smr.x, y + 2), "", smooth, mixed = nSmooth > 0 and nSmooth < key.len):
+    let on = smooth
+    a.applyToFaces(if on: "Smooth light on" else: "Smooth light off", proc(fi: int) =
+      app.geo.faces[fi].light.smooth = if on: (if app.geo.faces[fi].light.smooth > 0: app.geo.faces[fi].light.smooth
+                                               else: DefaultSmoothAngle)
+                                       else: 0)
+  y += 30
+  if nSmooth > 0:
+    var angle = DefaultSmoothAngle.float
+    var angleMixed = false
+    var seen = false
+    for fi in key:
+      let s = a.geo.faces[fi].light.smooth
+      if s <= 0: continue
+      if not seen:
+        angle = s.float
+        seen = true
+      elif s.float != angle: angleMixed = true
+    let sar = a.propName("Smooth angle", x, y, w, "Degrees: smoothed faces meeting at up to this angle " &
+      "share their light; sharper edges stay sharp (a box's 90° corners stay crisp at the default 89). " &
+      "Two faces use the smaller of their two angles.")
+    if ui.numberField("face.smoothAngle", sar, angle, 1, 1, 180, decimals = 0, live = true, mixed = angleMixed):
+      let v = angle.float32
+      a.faceEdit("Smooth angle", proc(fi: int) =
+        if app.geo.faces[fi].light.smooth > 0: app.geo.faces[fi].light.smooth = v)
+    y += 30
   # Emissive: the bake lights the face's surroundings from its corners (lighting.nim).
   var nEmit = 0
   for fi in key:

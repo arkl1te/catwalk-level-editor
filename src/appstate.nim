@@ -285,7 +285,7 @@ type
     softShadows*: float
     bounces*: int
     bounceStrength*: float
-    bounceTint*, autoBounce*: bool
+    bounceTint*, autoBounce*, fitLight*: bool
     skyGrade*: SkyGrade
     fog*: Fog
     texFilters*: Table[string, TexFilter]
@@ -723,6 +723,7 @@ type
     spinAxis*: int                  ## ...the world axis through it, 0 X, 1 Y (up), 2 Z,
     spinAngle*: float               ## ...how far they turn (degrees, 1..360),
     spinSegments*: float            ## ...in how many brushes,
+    spinRings*: float               ## ...each face first cut into this many rings out from the axis,
     spinInner*: bool                ## ...the faces nobody sees then made Invisible (layout.json),
     spinHover*: tuple[ok: bool, pos: Vec3, view: int]  ## ...and where a click would put the anchor.
     splitX*, splitY*: float32       ## Map view dividers (fractions).
@@ -1885,7 +1886,7 @@ proc projSettings*(p: Project): ProjSettings =
   ProjSettings(title: p.title, sky: p.sky, music: p.music, musicVolume: p.musicVolume,
                autoBake: p.autoBake, ambient: p.ambient, softShadows: p.softShadows,
                bounces: p.bounces, bounceStrength: p.bounceStrength, bounceTint: p.bounceTint,
-               autoBounce: p.autoBounce, skyGrade: p.skyGrade, fog: p.fog, texFilters: p.texFilters)
+               autoBounce: p.autoBounce, fitLight: p.fitLight, skyGrade: p.skyGrade, fog: p.fog, texFilters: p.texFilters)
 
 proc editProject*(a: App, label: string, before: ProjSettings, merge = "") =
   ## After a change to the level's settings: saves them and leaves an undo
@@ -2003,8 +2004,8 @@ proc applyCmd(a: App, c: Cmd, undo: bool) =
     elif s.musicVolume != p.musicVolume: setMusicVolume(s.musicVolume)
     (p.title, p.sky, p.music, p.musicVolume, p.autoBake, p.ambient, p.softShadows, p.skyGrade, p.fog) =
       (s.title, s.sky, s.music, s.musicVolume, s.autoBake, s.ambient, s.softShadows, s.skyGrade, s.fog)
-    (p.bounces, p.bounceStrength, p.bounceTint, p.autoBounce) =
-      (s.bounces, s.bounceStrength, s.bounceTint, s.autoBounce)
+    (p.bounces, p.bounceStrength, p.bounceTint, p.autoBounce, p.fitLight) =
+      (s.bounces, s.bounceStrength, s.bounceTint, s.autoBounce, s.fitLight)
     p.texFilters = s.texFilters
     p.save()
   of ckVisibility: a.setVis(if undo: c.visBefore else: c.visAfter)
@@ -2821,7 +2822,7 @@ proc lights*(a: App): seq[Light] =
 proc lightingKey*(a: App): string =
   ## Everything a bake depends on; a different key means the lighting is stale.
   if a.geo == nil or a.proj == nil: return ""
-  result = $a.geo.version & "|" & $a.proj.ambient & "|" & $a.proj.softShadows
+  result = $a.geo.version & "|" & $a.proj.ambient & "|" & $a.proj.softShadows & "|" & $a.proj.fitLight
   if a.proj.bounces > 0:
     result.add &"|{a.proj.bounces}|{a.proj.bounceStrength}|{a.proj.bounceTint}|{a.texturesChanged}"
   for o in a.objects:
@@ -2890,7 +2891,8 @@ proc bakeLights*(a: App) =
   let before = a.geo.clone
   let t0 = epochTime()
   let lights = a.lights
-  let n = a.geo.bakeLighting(lights, a.ambientColor, a.proj.softShadows.float32, a.bounce(true), full = true)
+  let n = a.geo.bakeLighting(lights, a.ambientColor, a.proj.softShadows.float32, a.bounce(true), full = true,
+                                fit = a.proj.fitLight)
   if n > 0: a.push geoCmd("Bake lighting", before, a.geo)
   a.bakeKey = a.lightingKey
   a.bounceKey = a.bakeKey
@@ -2937,7 +2939,8 @@ proc autoBake*(a: App) =
   if key == a.bakeKey and not (withBounce and a.indirectStale): return
   if a.bakeWaits: return
   let t0 = epochTime()
-  discard a.geo.bakeLighting(a.lights, a.ambientColor, a.proj.softShadows.float32, a.bounce(withBounce))
+  discard a.geo.bakeLighting(a.lights, a.ambientColor, a.proj.softShadows.float32, a.bounce(withBounce),
+                          fit = a.proj.fitLight)
   a.bakeAt = epochTime()
   a.bakeTook = a.bakeAt - t0
   a.bakeKey = a.lightingKey

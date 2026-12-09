@@ -103,10 +103,15 @@ type
     lights: ptr UncheckedArray[Light]
     lgrid: ptr LightGrid
     pos, nrm, toCenter: ptr UncheckedArray[Vec3]
+    snrm: ptr UncheckedArray[Vec3]      ## Per spot: the normal its light comes in by (smooth
+                                        ## light; nil: nrm, the face's own).
     twoSided: ptr UncheckedArray[bool]
     faceOf: ptr UncheckedArray[int32]   ## Per corner: its face (nil: none, sampleLight).
     outSum: ptr UncheckedArray[Vec3]    ## Per corner: the lights' light (no ambient)...
     outDark: ptr UncheckedArray[bool]   ## ...and whether none reached it (so it looked beside it).
+    probe: ptr UncheckedArray[bool]     ## Per spot: a light sample inside a face (nil: none), which
+                                        ## doesn't look beside it when buried but says so...
+    outCovered: ptr UncheckedArray[bool] ## ...here: a solid covers it (fitCorners leaves it out).
     slot: ptr UncheckedArray[int32]     ## Per light: its column in outAnim, or -1 (not animated).
     slots: int
     outAnim: ptr UncheckedArray[float32] ## Per corner and animated light: how much of its light arrives.
@@ -748,6 +753,7 @@ proc shade(w: ptr Work, first, last: int) =
     insideSolid(w.bvh, q + n * RayLift, n, BuriedDepth)
   for i in first ..< last:
     let n = w.nrm[i]
+    let sn = if w.snrm != nil: w.snrm[i] else: n
     var sum = vec3(0, 0, 0)
     template gather(p: Vec3, share: float32) =
       for k in lightsNear(w.lgrid, p):
@@ -771,8 +777,10 @@ proc shade(w: ptr Work, first, last: int) =
               fall *= e * e * (3 - 2 * e)
         else:
           l = -lt.dir
-        var nd = dot(n, l)
-        let side = if nd >= 0: n else: -n
+        # How much arrives goes by the smooth normal; the shadow ray leaves the
+        # face itself (on a two-sided face, the side the light is on).
+        var nd = dot(sn, l)
+        let side = if w.twoSided[i] and dot(n, l) < 0: -n else: n
         if w.twoSided[i]: nd = abs(nd)
         if nd <= 0: continue
         if lt.shadows and casters:
@@ -803,6 +811,10 @@ proc shade(w: ptr Work, first, last: int) =
     else:
       gather(w.pos[i], 1'f32)
     if w.outDark != nil: w.outDark[i] = sum == vec3(0, 0, 0)
+    if w.probe != nil and w.probe[i]:
+      w.outCovered[i] = sum == vec3(0, 0, 0) and casters and not w.twoSided[i] and buried(w.pos[i], n)
+      w.outSum[i] = sum
+      continue
     if sum == vec3(0, 0, 0) and casters and not w.twoSided[i] and buried(w.pos[i], n):
       # Beside it on its own face's side, not past a wall it's under: that's another room.
       for step in UncoverSteps:
@@ -1033,7 +1045,8 @@ type
     first: seq[int32]               ## Per entry: where its words begin (one entry more).
     hash: seq[uint64]
     lo, hi: seq[Vec3]               ## Per entry: the box around its corners.
-    shaded, shadedN: seq[int32]     ## Per entry: its first corner the lights color, how many.
+    shaded, shadedN: seq[int32]     ## Per entry: its first corner the lights color, how many
+                                    ## (its light samples included, after its corners).
     colored, coloredN: seq[int32]   ## Per entry: its first colored corner (-1: none), how many.
 
   DirectCache = object
@@ -1046,8 +1059,10 @@ type
     sigs: seq[LightSig]             ## ...and their records.
     animSigs: seq[LightSig]         ## Per column of anim: its animated light's record.
     direct: seq[Vec3]               ## Per corner the lights color: their light (no ambient),
-    dark: seq[bool]                 ## whether none reached it (Work.outDark)...
+    dark: seq[bool]                 ## whether none reached it (Work.outDark), whether a solid
+    covered: seq[bool]              ## covers it (light samples, Work.outCovered)...
     anim: seq[float32]              ## ...and, per animated light, how much of it arrives.
+    fit: bool                       ## Faces had light samples (fitCorners).
 
   BounceCache = object
     ## The last bounce trace and the faces it was traced in.
@@ -1073,17 +1088,32 @@ type
 
   CheckSlice = tuple[work: ptr BounceCheck, first, last: int]
 
+  FitJoin = object
+    at, a, b: int32                  ## A corner's color in the middle of the edge from a to b...
+    t: float32                       ## ...this far along it.
+
+  FitCache = object
+    ## What fitCorners works out from the faces alone, and the faces' record (FaceSigs.words).
+    valid: bool
+    words: seq[uint32]
+    unk: seq[int32]                  ## Per corner entry: its color (-1: a light sample).
+    rep: seq[int32]                  ## Per color: its first corner entry.
+    joins: seq[FitJoin]              ## T-junctions.
+
+
 const MaxBoxes = 16         ## Changed faces' boxes kept apart; more are merged.
 
 var
   directCache: DirectCache
   bounceCache: BounceCache
   lastBake*: BakeStats
+  fitCache: FitCache
 
 proc forgetBakes*() =
   ## Drops what the bakes keep (a project closed): the next bake does everything.
   directCache = DirectCache()
   bounceCache = BounceCache()
+  fitCache = FitCache()
 
 proc nearReach(soft: float32): float32 =
   ## How far from a corner its light can depend on the geometry other than
@@ -1155,8 +1185,9 @@ proc hashWords(w: openArray[uint32]): uint64 =
     result = (result xor x.uint64) * 0xBF58476D1CE4E5B9'u64
     result = result xor (result shr 29)
 
-proc addFace(fs: var FaceSigs, g: Geometry, f: Face, lit, casts: bool) =
-  ## Adds f's record (its corner lists are set by the caller).
+proc addFace(fs: var FaceSigs, g: Geometry, f: Face, lit, casts: bool, smooth: openArray[Vec3] = []) =
+  ## Adds f's record (its corner lists are set by the caller); smooth: its
+  ## corners' smooth normals (smoothNormals), which its neighbours decide.
   let start = fs.words.len
   fs.words.add f.verts.len.uint32
   fs.words.add (if lit: 1'u32 else: 0) or (if casts: 2'u32 else: 0) or
@@ -1186,6 +1217,11 @@ proc addFace(fs: var FaceSigs, g: Geometry, f: Face, lit, casts: bool) =
     fs.words.add cast[uint32](p.x)
     fs.words.add cast[uint32](p.y)
     fs.words.add cast[uint32](p.z)
+  fs.words.add smooth.len.uint32
+  for v in smooth:
+    fs.words.add cast[uint32](v.x)
+    fs.words.add cast[uint32](v.y)
+    fs.words.add cast[uint32](v.z)
   fs.first.add fs.words.len.int32
   fs.hash.add hashWords(fs.words.toOpenArray(start, fs.words.len - 1))
   fs.lo.add lo
@@ -1473,6 +1509,517 @@ proc runShade(w: ptr Work, n: int) =
       createThread(ts[t], shadeSlice, (w, min(t * per, n), min((t + 1) * per, n)))
     joinThreads(ts)
 
+# --- fitting the corners to their faces --------------------------------------------------
+#
+# The game mixes a face's corner colors across it (two triangles per quad), so
+# the light at four spots has to stand for the whole face: a lamp's pool in the
+# middle of a wall doesn't show, and one corner in a thin shadow darkens a
+# wedge across half the face. With fit on, every face larger than FitSpacing
+# gets a grid of light samples (shaded with the corners, and kept between bakes
+# with them), and the corners get the colors whose mix across the face comes
+# closest to those samples (least squares, weighted by the area each sample
+# stands for). Each corner's own light counts too, a little, which settles
+# corners few samples reach.
+#
+# The driver decides which diagonal splits a quad (GL_QUADS), so a quad's
+# samples are fitted through both splits: the colors look right either way.
+# Faces with more than 4 corners are mixed as the quads Build cuts them into
+# (geometry.daePieces).
+#
+# Corners in the same spot and plane (neighbouring faces of one floor) share
+# one color, so the fit leaves no seam between the faces; not where something
+# stands between their corners (a wall standing on the floor between two
+# rooms). A corner in the middle of a neighbour's edge (a T-junction) is pulled
+# toward what that edge shows there. Samples a solid covers (under a sign) are
+# left out: nobody sees them. Each corner ends up within the lowest and highest
+# light measured near it (its own spot and the samples nearer it than any other
+# corner): a straight mix can't show a step (bright end, dim rest), and the
+# best line through one would take the dim end darker than anything there.
+#
+# Corners that override the lights keep their colors; their faces aren't
+# fitted. Animated lights' layers are fitted the same way.
+
+const
+  FitSpacing = 8'f32          ## Light samples on a fitted face are about this far apart...
+  FitMaxSamples = 256         ## ...but no more than this many on one face.
+  FitCornerShare = 0.25'f32   ## A fitted face's corner weighs this much of one sample's area.
+  FitJoinWeight = 8'f32       ## A T-junction's corner follows its edge as strongly as this
+                              ## many samples of FitSpacing² area.
+  FitKeyScale = 256'f32       ## Corners in the same spot: positions equal to 1/this.
+  FitSamePlane = 0.9999'f32   ## Corners in the same plane: normals' dot product above this.
+  FitJoinCell = 2'f32         ## Grid cell for finding T-junctions.
+
+type
+  FitSample = object
+    weight: float32                  ## The face area it stands for.
+    rows: int32                      ## 1 (a triangle) or 2 (a quad: both diagonals)...
+    k: array[2, array[3, int32]]     ## ...per row, the three face corners mixed...
+    a: array[2, array[3, float32]]   ## ...and how much of each.
+
+# --- smooth light ------------------------------------------------------------------------
+#
+# A face set to Smooth light (Face.light.smooth, degrees) takes its light as if
+# the surface were curved, like ericw-tools' _phong and Blender's smooth
+# shading: at each corner, the normals of the smoothed faces meeting there at
+# up to the smaller of the two faces' angles are summed, each weighted by its
+# face's angle at that corner, and the light's angle is worked out against that
+# normal; inside the face, against the corners' normals mixed as its colors
+# are. Shadows still come from the faces as they are (rays leave the face
+# itself). Where smoothed faces share a corner, the fit gives them one color.
+
+proc smoothNormals(g: Geometry, lit: seq[bool]): (seq[int32], seq[Vec3]) =
+  ## Per face: where its corners' smooth normals begin in the second list (-1:
+  ## not smoothed).
+  var base = newSeq[int32](g.faces.len)
+  var fn = newSeq[Vec3](g.faces.len)
+  var spots = initTable[(int32, int32, int32), seq[(int32, int32)]]()
+  template keyOf(p: Vec3): (int32, int32, int32) =
+    (int32(round(p.x * FitKeyScale)), int32(round(p.y * FitKeyScale)), int32(round(p.z * FitKeyScale)))
+  for fi, f in g.faces:
+    base[fi] = -1
+    if not lit[fi] or f.light.smooth <= 0 or f.verts.len < 3: continue
+    fn[fi] = g.normal(f)
+    for k, v in f.verts: spots.mgetOrPut(keyOf(g.points[v]), @[]).add (fi.int32, k.int32)
+  var ns: seq[Vec3]
+  for fi, f in g.faces:
+    if not lit[fi] or f.light.smooth <= 0 or f.verts.len < 3: continue
+    base[fi] = ns.len.int32
+    for k, v in f.verts:
+      var sum = vec3(0, 0, 0)
+      spots.withValue(keyOf(g.points[v]), list):
+        for (fj, kj) in list[]:
+          let fo = addr g.faces[fj]
+          let lim = cos(degToRad(min(f.light.smooth, fo.light.smooth).float64)).float32
+          if fj != fi and dot(fn[fi], fn[fj]) < lim - 1e-6: continue
+          let m = fo.verts.len
+          let p = g.points[fo.verts[kj]]
+          let a = g.points[fo.verts[(kj + m - 1) mod m]] - p
+          let b = g.points[fo.verts[(kj + 1) mod m]] - p
+          let la = a.length
+          let lb = b.length
+          if la < 1e-6 or lb < 1e-6: continue
+          sum += fn[fj] * arccos(clamp(dot(a, b) / (la * lb), -1, 1))
+      ns.add(if sum.length > 1e-6: sum.normalize else: fn[fi])
+  (base, ns)
+
+proc fittable(f: Face): bool =
+  ## A lit face the fit may give samples: all its corners take the lights' light.
+  if f.verts.len < 3 or f.colors.len < f.verts.len: return false
+  for k in 0 ..< f.verts.len:
+    if f.animAt(k).manual: return false
+  true
+
+proc cross2(a, b: Vec2): float32 {.inline.} = a.x * b.y - a.y * b.x
+
+proc faceSamples(g: Geometry, f: Face, n: Vec3, pos: var seq[Vec3], samples: var seq[FitSample]) =
+  ## Adds f's light samples (none on a face within FitSpacing across): a grid
+  ## over the face about FitSpacing apart, CornerInset in from its edges.
+  let nv = f.verts.len
+  let o = g.points[f.verts[0]]
+  let u = cross(n, if abs(n.x) < 0.7: vec3(1, 0, 0) else: vec3(0, 1, 0)).normalize
+  let v = cross(n, u)
+  var p2 = newSeq[Vec2](nv)
+  var lo = vec2(Inf.float32, Inf.float32)
+  var hi = -lo
+  for k, vi in f.verts:
+    let d = g.points[vi] - o
+    p2[k] = vec2(dot(d, u), dot(d, v))
+    lo = min(lo, p2[k])
+    hi = max(hi, p2[k])
+  let (w, h) = (hi.x - lo.x, hi.y - lo.y)
+  if max(w, h) <= FitSpacing: return
+  var area2 = 0'f32
+  for k in 0 ..< nv: area2 += cross2(p2[k], p2[(k + 1) mod nv])
+  let area = abs(area2) / 2
+  if area < 1e-3: return
+  let turn = if area2 > 0: 1'f32 else: -1'f32
+  let s = max(FitSpacing, sqrt(area / FitMaxSamples.float32))
+  # At least two rows across any side with room for them: one row down the
+  # middle of a strip says nothing about its light from edge to edge, and the
+  # fit could tip it (a neighbour's bright corner on one side, the other side
+  # pushed dark to make up for it).
+  let nx = max(if w >= 4 * CornerInset: 2 else: 1, int(ceil(w / s)))
+  let ny = max(if h >= 4 * CornerInset: 2 else: 1, int(ceil(h / s)))
+  let (cw, ch) = (w / nx.float32, h / ny.float32)
+  let pieces = g.daePieces(f)
+  proc bary(a, b, c, p: Vec2): array[3, float32] =
+    let d = cross2(b - a, c - a)
+    if abs(d) < 1e-9: return [-1'f32, -1, -1]
+    let wa = cross2(b - p, c - p) / d
+    let wb = cross2(c - p, a - p) / d
+    [wa, wb, 1 - wa - wb]
+  for iy in 0 ..< ny:
+    for ix in 0 ..< nx:
+      let p = vec2(lo.x + (ix.float32 + 0.5) * cw, lo.y + (iy.float32 + 0.5) * ch)
+      var inside = true
+      for k in 0 ..< nv:
+        let e = p2[(k + 1) mod nv] - p2[k]
+        if cross2(e, p - p2[k]) * turn < CornerInset * e.length:
+          inside = false
+          break
+      if not inside: continue
+      # The piece it's in (the one whose split the point is deepest inside), and
+      # its triangles under each split.
+      var smp = FitSample(weight: cw * ch)
+      var best = -Inf.float32
+      for piece in pieces:
+        let splits = if piece.len == 3: @[@[[0, 1, 2]]]
+                     else: @[@[[0, 1, 2], [0, 2, 3]], @[[0, 1, 3], [1, 2, 3]]]
+        var cand = FitSample(weight: smp.weight, rows: splits.len.int32)
+        var depth = Inf.float32
+        for r, split in splits:
+          var rowBest = -Inf.float32
+          for tri in split:
+            let b = bary(p2[piece[tri[0]]], p2[piece[tri[1]]], p2[piece[tri[2]]], p)
+            let m = min(b[0], min(b[1], b[2]))
+            if m > rowBest:
+              rowBest = m
+              var sum = 0'f32
+              for j in 0 .. 2:
+                cand.k[r][j] = piece[tri[j]].int32
+                cand.a[r][j] = max(b[j], 0)
+                sum += cand.a[r][j]
+              for j in 0 .. 2: cand.a[r][j] /= max(sum, 1e-6)
+          depth = min(depth, rowBest)
+        if depth > best:
+          best = depth
+          smp = cand
+      if best == -Inf.float32: continue
+      pos.add o + u * p.x + v * p.y
+      samples.add smp
+
+proc fitCorners(g: Geometry, words: seq[uint32], at: seq[(int32, int32)], samples: seq[FitSample],
+                pos, nrm: seq[Vec3], scos: seq[float32], two, covered: seq[bool],
+                direct: var seq[Vec3], anim: var seq[float32], slots: int) =
+  ## Sets the lights' light (and the animated lights' amounts) at every corner
+  ## entry of at to the fit of its faces' samples (see above). Entries: at[i]
+  ## = (face, corner), or (face, -1 - its sample in samples); a face's corner
+  ## entries come before its samples. words: the faces' record (FaceSigs), to
+  ## tell whether fitCache is still theirs. scos: per entry, the cosine of its
+  ## face's Smooth light angle (2: not smoothed).
+  let n = at.len
+  let bvh = addr bvhCache
+  let chans = 3 + slots
+  # Each face's first corner entry (a fitted face has all its corners, in order).
+  var firstEntry = newSeq[int32](g.faces.len)
+  for e in firstEntry.mitems: e = -1
+  for i in countdown(n - 1, 0):
+    if at[i][1] >= 0: firstEntry[at[i][0]] = i.int32
+  # --- what depends only on the faces (kept while they stay the same)
+  template lift(i: int): Vec3 = pos[i] + nrm[i] * RayLift
+  let fc = addr fitCache
+  if not (fc.valid and fc.words == words):
+    fc[] = FitCache(valid: true, words: words)
+    # --- corners sharing a color: same spot, same plane, nothing between them
+    var unk = newSeq[int32](n)
+    var rep: seq[int32]
+    var heads = initTable[(int32, int32, int32), seq[int32]]()
+    template keyOf(p: Vec3): (int32, int32, int32) =
+      (int32(round(p.x * FitKeyScale)), int32(round(p.y * FitKeyScale)), int32(round(p.z * FitKeyScale)))
+    for i in 0 ..< n:
+      unk[i] = -1
+      let (fi, k) = at[i]
+      if k < 0: continue
+      let key = keyOf(g.points[g.faces[fi].verts[k]])
+      var found = -1'i32
+      heads.withValue(key, list):
+        for u in list[]:
+          let r = rep[u]
+          # (the same plane, or smoothed faces within both their angles)
+          let d = dot(nrm[r], nrm[i])
+          if two[r] == two[i] and (d > FitSamePlane or (scos[r] <= 1 and scos[i] <= 1 and
+              d >= max(scos[r], scos[i]) - 1e-6)) and not blocked(bvh, lift(r), lift(i)):
+            found = u
+            break
+      if found < 0:
+        found = rep.len.int32
+        rep.add i.int32
+        heads.mgetOrPut(key, @[]).add found
+      unk[i] = found
+    fc.unk = move unk
+    fc.rep = move rep
+    let m = fc.rep.len
+    # T-junctions: a corner inside a neighbour's edge in its plane follows that edge.
+    # Each color is filed in the grid cells within 0.02 of it; each edge looks in
+    # the cells it passes through.
+    var cells = initTable[(int32, int32, int32), seq[int32]]()
+    var unkPoint = newSeq[Vec3](m)
+    for u in 0 ..< m:
+      let (fi, k) = at[fc.rep[u]]
+      let q = g.points[g.faces[fi].verts[k]]
+      unkPoint[u] = q
+      let a = (q - vec3(0.02, 0.02, 0.02)) / FitJoinCell
+      let b = (q + vec3(0.02, 0.02, 0.02)) / FitJoinCell
+      for cz in int32(floor(a.z)) .. int32(floor(b.z)):
+        for cy in int32(floor(a.y)) .. int32(floor(b.y)):
+          for cx in int32(floor(a.x)) .. int32(floor(b.x)):
+            cells.mgetOrPut((cx, cy, cz), @[]).add u.int32
+    for fi, f in g.faces:
+      if firstEntry[fi] < 0: continue
+      let nv = f.verts.len
+      # Its corners' colors (-1: one that overrides the lights).
+      var mine = newSeq[int32](nv)
+      for k in 0 ..< nv: mine[k] = -1
+      var e = firstEntry[fi].int
+      while e < n and at[e][0] == fi and at[e][1] >= 0:
+        mine[at[e][1]] = fc.unk[e]
+        inc e
+      let ctr = g.center(f)
+      let fn = nrm[firstEntry[fi]]
+      let ftwo = two[firstEntry[fi]]
+      for k in 0 ..< nv:
+        let (ua, ub) = (mine[k], mine[(k + 1) mod nv])
+        if ua < 0 or ub < 0: continue
+        let (pa, pb) = (g.points[f.verts[k]], g.points[f.verts[(k + 1) mod nv]])
+        let d = pb - pa
+        let l2 = dot(d, d)
+        if l2 < 1e-6: continue
+        # The cells from pa to pb, in order (3D DDA).
+        var c = [int32(floor(pa.x / FitJoinCell)), int32(floor(pa.y / FitJoinCell)), int32(floor(pa.z / FitJoinCell))]
+        let last = [int32(floor(pb.x / FitJoinCell)), int32(floor(pb.y / FitJoinCell)), int32(floor(pb.z / FitJoinCell))]
+        var stepC: array[3, int32]
+        var tMax, tDelta: array[3, float32]
+        for ax in 0 .. 2:
+          if d[ax] > 0:
+            stepC[ax] = 1
+            tMax[ax] = ((c[ax] + 1).float32 * FitJoinCell - pa[ax]) / d[ax]
+            tDelta[ax] = FitJoinCell / d[ax]
+          elif d[ax] < 0:
+            stepC[ax] = -1
+            tMax[ax] = (c[ax].float32 * FitJoinCell - pa[ax]) / d[ax]
+            tDelta[ax] = -FitJoinCell / d[ax]
+          else:
+            tMax[ax] = Inf.float32
+            tDelta[ax] = Inf.float32
+        var steps = abs(last[0] - c[0]) + abs(last[1] - c[1]) + abs(last[2] - c[2])
+        while true:
+          cells.withValue((c[0], c[1], c[2]), list):
+            for up in list[]:
+              if up in mine: continue
+              let r = fc.rep[up]
+              if two[r] != ftwo or dot(nrm[r], fn) <= FitSamePlane: continue
+              let t = dot(unkPoint[up] - pa, d) / l2
+              if t <= 1e-3 or t >= 1 - 1e-3: continue
+              let on = pa + d * t
+              if (unkPoint[up] - on).length > 0.01: continue
+              let toC = ctr - on
+              let dc = toC.length
+              let into = if dc > 1e-6: on + toC * (min(CornerInset, dc * 0.05) / dc) else: on
+              if blocked(bvh, lift(r), into + fn * RayLift): continue
+              fc.joins.add FitJoin(at: up, a: ua, b: ub, t: t)
+          if steps <= 0: break
+          dec steps
+          let ax = if tMax[0] <= tMax[1] and tMax[0] <= tMax[2]: 0 elif tMax[1] <= tMax[2]: 1 else: 2
+          c[ax] += stepC[ax]
+          tMax[ax] += tDelta[ax]
+  let unk = fc.unk
+  let rep = fc.rep
+  let m = rep.len
+  if m == 0: return
+  # --- the normal equations: diag + off (pairs, both ways), rhs per channel
+  var diag = newSeq[float64](m)
+  var off: seq[(int64, float64)]
+  var rhs = newSeq[float64](m * chans)
+  var lo = newSeq[float32](m * chans)
+  var hi = newSeq[float32](m * chans)
+  for c in 0 ..< m * chans:
+    lo[c] = Inf.float32
+    hi[c] = -Inf.float32
+  template value(i, c: int): float32 =
+    (if c < 3: direct[i][c] else: anim[i * slots + c - 3])
+  template measured(u, i: int) =
+    for c in 0 ..< chans:
+      let y = value(i, c)
+      lo[u * chans + c] = min(lo[u * chans + c], y)
+      hi[u * chans + c] = max(hi[u * chans + c], y)
+  # Corners: each its own light, weighted by its share of the face.
+  var faceArea = newSeq[float32](g.faces.len)
+  var faceSampled = newSeq[bool](g.faces.len)
+  for i in 0 ..< n:
+    if at[i][1] < 0: faceSampled[at[i][0]] = true
+  for fi, f in g.faces:
+    if firstEntry[fi] < 0: continue
+    let nn = g.normal(f)
+    var a = 0'f32
+    let p0 = g.points[f.verts[0]]
+    for k in 1 ..< f.verts.len - 1:
+      a += dot(cross(g.points[f.verts[k]] - p0, g.points[f.verts[k + 1]] - p0), nn)
+    faceArea[fi] = abs(a) / 2
+  for i in 0 ..< n:
+    let (fi, k) = at[i]
+    if k < 0: continue
+    let f = addr g.faces[fi]
+    let wgt = max(if faceSampled[fi]: FitCornerShare * FitSpacing * FitSpacing
+                  else: faceArea[fi] / f.verts.len.float32, 1e-3'f32).float64
+    let u = unk[i]
+    diag[u] += wgt
+    for c in 0 ..< chans: rhs[u * chans + c] += wgt * value(i, c)
+    measured(u, i)
+  # Samples: per fitted face, its rows gathered into a small matrix first.
+  var i = 0
+  while i < n:
+    let fi = at[i][0]
+    var j = i
+    while j < n and at[j][0] == fi: inc j
+    if faceSampled[fi]:
+      let nv = g.faces[fi].verts.len
+      let base = firstEntry[fi]
+      var local = newSeq[float64](nv * nv)
+      for s in i ..< j:
+        let k = at[s][1]
+        if k >= 0 or covered[s]: continue
+        let smp = addr samples[-1 - k]
+        let wgt = smp.weight.float64 / smp.rows.float64
+        for r in 0 ..< smp.rows:
+          var near = 0                  # the corner it's nearest (the largest share)
+          for x in 0 .. 2:
+            let ax = smp.a[r][x].float64
+            if ax > smp.a[r][near]: near = x
+            if ax == 0: continue
+            let ux = unk[base + smp.k[r][x]]
+            for y in 0 .. 2:
+              local[smp.k[r][x] * nv + smp.k[r][y]] += wgt * ax * smp.a[r][y].float64
+            for c in 0 ..< chans: rhs[ux * chans + c] += wgt * ax * value(s, c)
+          measured(unk[base + smp.k[r][near]], s)
+      for x in 0 ..< nv:
+        for y in 0 ..< nv:
+          let val = local[x * nv + y]
+          if val == 0: continue
+          let (ux, uy) = (unk[base + x], unk[base + y])
+          if ux == uy: diag[ux] += val
+          else: off.add (ux.int64 * m + uy, val)
+    i = j
+  # T-junctions: each corner follows the edge it sits on.
+  let tw = (FitJoinWeight * FitSpacing * FitSpacing).float64
+  for j in fc.joins:
+    let us = [j.at, j.a, j.b]
+    let ws = [1'f64, -(1 - j.t).float64, -j.t.float64]
+    for x in 0 .. 2:
+      for y in 0 .. 2:
+        let val = tw * ws[x] * ws[y]
+        if us[x] == us[y]: diag[us[x]] += val
+        else: off.add (us[x].int64 * m + us[y], val)
+  # --- solve: conjugate gradients (Jacobi preconditioned), each patch of joined colors
+  # on its own; a color joined to none is its rows' weighted mean.
+  off.sort(proc(a, b: (int64, float64)): int = cmp(a[0], b[0]))
+  var rowStart = newSeq[int32](m + 1)
+  var col: seq[int32]
+  var val: seq[float64]
+  block:
+    var q = 0
+    for r in 0 ..< m:
+      rowStart[r] = col.len.int32
+      while q < off.len and off[q][0] div m == r:
+        let c = int32(off[q][0] mod m)
+        var s = 0'f64
+        while q < off.len and off[q][0] div m == r and int32(off[q][0] mod m) == c:
+          s += off[q][1]
+          inc q
+        col.add c
+        val.add s
+    rowStart[m] = col.len.int32
+  # Patches: union-find over the joins, then each patch's colors in order.
+  var parent = newSeq[int32](m)
+  for r in 0 ..< m: parent[r] = r.int32
+  proc root(parent: var seq[int32], r: int32): int32 =
+    var r = r
+    while parent[r] != r:
+      parent[r] = parent[parent[r]]
+      r = parent[r]
+    r
+  for r in 0 ..< m:
+    for q in rowStart[r] ..< rowStart[r + 1]:
+      let (a, b) = (parent.root(r.int32), parent.root(col[q]))
+      if a != b: parent[max(a, b)] = min(a, b)
+  var patchOf = initTable[int32, int32]()
+  var patches: seq[seq[int32]]
+  for r in 0 ..< m:
+    if rowStart[r + 1] == rowStart[r]: continue
+    let rt = parent.root(r.int32)
+    var pi = patchOf.getOrDefault(rt, -1)
+    if pi < 0:
+      pi = patches.len.int32
+      patchOf[rt] = pi
+      patches.add @[]
+    patches[pi].add r.int32
+  var x = newSeq[float64](m)
+  var res, z, p, ap: seq[float64]
+  if patches.len > 0:
+    res = newSeq[float64](m)
+    z = newSeq[float64](m)
+    p = newSeq[float64](m)
+    ap = newSeq[float64](m)
+  # Colors held at a bound: the rest of their patch is solved again around them.
+  var held = newSeq[bool](m)
+  for c in 0 ..< chans:
+    template bound(r: int32): (float64, float64) =
+      (lo[r * chans + c].float64, hi[r * chans + c].float64)
+    for r in 0 ..< m: x[r] = clamp(rhs[r * chans + c] / diag[r], bound(r.int32)[0], bound(r.int32)[1])
+    for patch in patches:
+      var bn = 0'f64
+      for r in patch: bn += rhs[r * chans + c] * rhs[r * chans + c]
+      if bn == 0:
+        for r in patch: x[r] = 0
+        continue
+      for r in patch: held[r] = false
+      for pass in 0 .. 1:
+        # (pass 1: only if pass 0 left colors past their bounds, which are held there)
+        if pass == 1:
+          var any = false
+          for r in patch:
+            let (a, b) = bound(r)
+            if x[r] < a or x[r] > b:
+              x[r] = clamp(x[r], a, b)
+              held[r] = true
+              any = true
+          if not any: break
+        template mul(v, outv: seq[float64]) =
+          for r in patch:
+            if held[r]: continue
+            var s = diag[r] * v[r]
+            for q in rowStart[r] ..< rowStart[r + 1]: s += val[q] * v[col[q]]
+            outv[r] = s
+        mul(x, ap)
+        var rz = 0'f64
+        for r in patch:
+          if held[r]:
+            res[r] = 0
+            z[r] = 0
+            p[r] = 0
+            continue
+          res[r] = rhs[r * chans + c] - ap[r]
+          z[r] = res[r] / diag[r]
+          p[r] = z[r]
+          rz += res[r] * z[r]
+        let tol = 1e-12 * bn
+        for iter in 0 ..< 500:
+          var rr = 0'f64
+          for r in patch: rr += res[r] * res[r]
+          if rr <= tol: break
+          mul(p, ap)
+          var pap = 0'f64
+          for r in patch:
+            if not held[r]: pap += p[r] * ap[r]
+          if pap <= 0: break
+          let alpha = rz / pap
+          var rz2 = 0'f64
+          for r in patch:
+            if held[r]: continue
+            x[r] += alpha * p[r]
+            res[r] -= alpha * ap[r]
+            z[r] = res[r] / diag[r]
+            rz2 += res[r] * z[r]
+          let beta = rz2 / rz
+          rz = rz2
+          for r in patch:
+            if not held[r]: p[r] = z[r] + beta * p[r]
+    for i in 0 ..< n:
+      let u = unk[i]
+      if u < 0: continue
+      let y = clamp(x[u].float32, lo[u * chans + c], hi[u * chans + c])
+      if c < 3: direct[i][c] = y
+      else: anim[i * slots + c - 3] = y
+
 proc sampleLight*(g: Geometry, lights: seq[Light], ambient: Vec3, pos, nrm: seq[Vec3], soft = 0'f32): seq[Vec3] =
   ## The light the bake would give points on surfaces facing nrm (before
   ## rounding to 0..255, not clamped).
@@ -1500,21 +2047,25 @@ proc sampleLight*(g: Geometry, lights: seq[Light], ambient: Vec3, pos, nrm: seq[
   for r in result.mitems: r += ambient
 
 proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
-                   bounce = Bounce(), full = false): int =
+                   bounce = Bounce(), full = false, fit = false): int =
   ## Sets every lit face corner's color to ambient (0..1) plus the lights'
   ## light (and, with bounce.passes, the light bouncing off the faces), and its
   ## light layers to the animated lights' (corners that override the lights
   ## keep theirs and get none); returns how many corners changed. Bumps
   ## g.version if any did. Works out again only the corners the changes since
-  ## the last bake reach, unless full (lastBake tells how many).
+  ## the last bake reach, unless full (lastBake tells how many). With fit, the
+  ## lights' light at the corners is fitted to light samples across the faces
+  ## (fitCorners).
   g.updateBvh()
   let gridEmpty = bvhCache.tris.len == 0
   lastBake = BakeStats()
   var faces = FaceSigs(first: @[0'i32])
   var pos, nrm, toCenter: seq[Vec3]
   var two: seq[bool]
-  var at: seq[(int32, int32)]           # (face, corner) of each entry
-  var cornerOf: seq[int32]              # each entry's colored corner
+  var at: seq[(int32, int32)]           # (face, corner) of each entry (corner -1 - n: light sample n)
+  var cornerOf: seq[int32]              # each entry's colored corner (-1: a light sample)
+  var probe: seq[bool]                  # each entry: a light sample
+  var samples: seq[FitSample]
   var entryOf: seq[int32]               # each entry's face record
   # Every colored corner, overriding the lights or not (the bounces' rays reach them all).
   var allPos, allNrm, allToCenter: seq[Vec3]
@@ -1523,15 +2074,23 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
   var faceBase = newSeq[int32](g.faces.len)
   var faceColored = newSeq[int32](g.faces.len)
   var faceTwo = newSeq[bool](g.faces.len)
+  var litOf = newSeq[bool](g.faces.len)
+  for fi, f in g.faces: litOf[fi] = f.isLit and not g.inHiddenPiece(f)
+  let (smoothBase, smoothN) = g.smoothNormals(litOf)
+  var shadeNrm: seq[Vec3]               # each entry's smooth normal (its face's when not smoothed)
+  var scos: seq[float32]                # each entry's face's Smooth light angle's cosine (2: off)
   for fi, f in g.faces:
     faceBase[fi] = -1
     faceTwo[fi] = (f.flags and gfTwoSided) != 0
     let hidden = g.inHiddenPiece(f)
-    let lit = f.isLit and not hidden
+    let lit = litOf[fi]
     let casts = f.castsShadow and not hidden
     if not lit and not casts: continue
     let e = faces.entries.int32
-    faces.addFace(g, f, lit, casts)
+    let sb = smoothBase[fi]
+    if sb >= 0: faces.addFace(g, f, lit, casts, smoothN.toOpenArray(sb, sb + f.verts.len - 1))
+    else: faces.addFace(g, f, lit, casts)
+    let sc = if sb >= 0: cos(degToRad(f.light.smooth.float64)).float32 else: 2'f32
     faces.shaded.add pos.len.int32
     faces.colored.add(if lit: allPos.len.int32 else: -1'i32)
     if lit:
@@ -1554,11 +2113,35 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
         if f.animAt(k).manual: continue
         pos.add q
         nrm.add n
+        shadeNrm.add(if sb >= 0: smoothN[sb + k] else: n)
+        scos.add sc
         toCenter.add toC
         two.add faceTwo[fi]
         at.add (fi.int32, k.int32)
         cornerOf.add all
         entryOf.add e
+        probe.add false
+      if fit and f.fittable:
+        let first = pos.len
+        g.faceSamples(f, n, pos, samples)
+        for s in first ..< pos.len:
+          let si = samples.len - (pos.len - s)
+          nrm.add n
+          if sb >= 0:
+            # The corners' smooth normals, mixed as the sample's colors are.
+            let smp = addr samples[si]
+            var m = vec3(0, 0, 0)
+            for r in 0 ..< smp.rows:
+              for j in 0 .. 2: m += smoothN[sb + smp.k[r][j]] * smp.a[r][j]
+            shadeNrm.add(if m.length > 1e-6: m.normalize else: n)
+          else: shadeNrm.add n
+          scos.add sc
+          toCenter.add c - pos[s]
+          two.add faceTwo[fi]
+          at.add (fi.int32, int32(-1 - si))
+          cornerOf.add -1
+          entryOf.add e
+          probe.add true
     faces.shadedN.add int32(pos.len - faces.shaded[e])
     faces.coloredN.add faceColored[fi]
   var layers = newSeq[seq[LightLayer]](g.faces.len)
@@ -1589,7 +2172,7 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
   # --- direct light: which corners to shade again
   let dc = addr directCache
   let reach = nearReach(soft)
-  var all = full or not dc.valid or dc.soft != soft or dc.gridEmpty != gridEmpty
+  var all = full or not dc.valid or dc.soft != soft or dc.gridEmpty != gridEmpty or dc.fit != fit
   var changedLights: seq[Light]
   if not all:
     var (i, j) = (0, 0)
@@ -1646,7 +2229,7 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
     var hit = newSeq[bool](pos.len)
     var boxList = boxes
     var cw = DirectCheck(pos: cast[ptr UncheckedArray[Vec3]](pos[0].addr),
-                         nrm: cast[ptr UncheckedArray[Vec3]](nrm[0].addr),
+                         nrm: cast[ptr UncheckedArray[Vec3]](shadeNrm[0].addr),
                          twoSided: cast[ptr UncheckedArray[bool]](two[0].addr),
                          dark: cast[ptr UncheckedArray[bool]](wasDark[0].addr),
                          entry: cast[ptr UncheckedArray[int32]](entryOf[0].addr),
@@ -1677,24 +2260,32 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
   var sPos, sNrm, sTo: seq[Vec3]
   var sTwo: seq[bool]
   var sFace: seq[int32]
+  var sProbe: seq[bool]
+  var sSn: seq[Vec3]
   for i in todo:
     sPos.add pos[i]
     sNrm.add nrm[i]
+    sSn.add shadeNrm[i]
     sTo.add toCenter[i]
     sTwo.add two[i]
     sFace.add faceOf[i]
+    sProbe.add probe[i]
   var sOut = newSeq[Vec3](n)
   var sDark = newSeq[bool](n + 1)
+  var sCovered = newSeq[bool](n + 1)
   var sAnim = newSeq[float32](n * slots + 1)
   if n > 0:
     var w = Work(bvh: addr bvhCache, lgrid: addr lgrid, soft: soft,
                  pos: cast[ptr UncheckedArray[Vec3]](sPos[0].addr),
                  nrm: cast[ptr UncheckedArray[Vec3]](sNrm[0].addr),
+                 snrm: cast[ptr UncheckedArray[Vec3]](sSn[0].addr),
                  toCenter: cast[ptr UncheckedArray[Vec3]](sTo[0].addr),
                  twoSided: cast[ptr UncheckedArray[bool]](sTwo[0].addr),
                  faceOf: cast[ptr UncheckedArray[int32]](sFace[0].addr),
                  outSum: cast[ptr UncheckedArray[Vec3]](sOut[0].addr),
                  outDark: cast[ptr UncheckedArray[bool]](sDark[0].addr),
+                 probe: cast[ptr UncheckedArray[bool]](sProbe[0].addr),
+                 outCovered: cast[ptr UncheckedArray[bool]](sCovered[0].addr),
                  slot: cast[ptr UncheckedArray[int32]](slot[0].addr), slots: slots,
                  outAnim: cast[ptr UncheckedArray[float32]](sAnim[0].addr))
     if pr.len > 0: w.lights = cast[ptr UncheckedArray[Light]](pr[0].addr)
@@ -1713,22 +2304,43 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
   let oldSlots = dc.animSigs.len
   var direct = newSeq[Vec3](pos.len)
   var dark = newSeq[bool](pos.len)
+  var covered = newSeq[bool](pos.len)
   var outAnim = newSeq[float32](pos.len * slots)
   var t = 0
   for i in 0 ..< pos.len:
     if t < n and todo[t] == i:
       direct[i] = sOut[t]
       dark[i] = sDark[t]
+      covered[i] = sCovered[t]
       for j in 0 ..< slots: outAnim[i * slots + j] = sAnim[t * slots + j]
       inc t
     else:
       let o = oldOf[i]
       direct[i] = dc.direct[o]
       dark[i] = dc.dark[o]
+      covered[i] = dc.covered[o]
       for j in 0 ..< slots:
         if oldColumn[j] >= 0: outAnim[i * slots + j] = dc.anim[o * oldSlots + oldColumn[j]]
   dc[] = DirectCache(valid: true, soft: soft, gridEmpty: gridEmpty, faces: faces, lights: pr,
-                     sigs: sigs, animSigs: animSigs, direct: direct, dark: dark, anim: outAnim)
+                     sigs: sigs, animSigs: animSigs, direct: direct, dark: dark, covered: covered,
+                     anim: outAnim, fit: fit)
+  if fit:
+    g.fitCorners(faces.words, at, samples, pos, nrm, scos, two, covered, direct, outAnim, slots)
+  if samples.len > 0:
+    # From here on, only the corners.
+    var keep = 0
+    for i in 0 ..< pos.len:
+      if at[i][1] < 0: continue
+      at[keep] = at[i]
+      cornerOf[keep] = cornerOf[i]
+      direct[keep] = direct[i]
+      for j in 0 ..< slots: outAnim[keep * slots + j] = outAnim[i * slots + j]
+      inc keep
+    at.setLen keep
+    cornerOf.setLen keep
+    direct.setLen keep
+    outAnim.setLen keep * slots
+    pos.setLen keep               # (only its length counts from here on)
 
   # Per corner and animated light: how its color moves with that light's
   # animation (the light's change, times how much of it arrives).

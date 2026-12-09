@@ -343,7 +343,7 @@ proc main() =
               brushHeight: 64, rotateAngle: 15,
               moveBy: "0 0 0", shade: [200.0, 200, 200],
               splitX: 0.55, splitY: 0.5, shapeSides: 8, shapeSteps: 4, shapeAxis: 1, shapeThickness: 8, shapeGroup: true,
-              spinAxis: 1, spinAngle: 90, spinSegments: 4,
+              spinAxis: 1, spinAngle: 90, spinSegments: 4, spinRings: 1,
               treeAnchor: -1,
               extrudeHover: -1, browserPress: (-1, vec2(0, 0)), scaleBySize: true, rotAxis: 1, newSky: Skies[0],
               uvView: UvView(face: -1, height: DefaultUvViewH, grid: [1, 1]))

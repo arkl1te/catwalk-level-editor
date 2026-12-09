@@ -2618,11 +2618,11 @@ proc spinPreview*(a: App): tuple[geo: Geometry, err: string] =
   let faces = a.spinFaceList
   if faces.len == 0: return (nil, "Select the faces to spin (Shift+click)")
   if not a.spinAnchorSet: return (nil, "Click a corner or a face to place the anchor")
-  let key = &"{cast[uint](a.geo)} {a.geo.version} {faces} {a.spinAnchor} {a.spinAxis} {a.spinAngle} {a.spinSegments}"
+  let key = &"{cast[uint](a.geo)} {a.geo.version} {faces} {a.spinAnchor} {a.spinAxis} {a.spinAngle} {a.spinSegments} {a.spinRings}"
   if key != spinCache.key:
     let g = Geometry()
     let (_, err) = a.geo.spinFaces(faces, a.spinAnchor, a.spinAxisVec, a.spinAngle,
-                                   a.spinSegments.int, a.densityFn, g)
+                                   a.spinSegments.int, a.densityFn, g, a.spinRings.int)
     spinCache = (key, (if err.len == 0: g else: nil), err)
   (spinCache.geo, spinCache.err)
 
@@ -2643,7 +2643,7 @@ proc applySpin*(a: App) =
   let faces = a.spinFaceList
   let before = a.geo.clone
   let (made, err2) = a.geo.spinFaces(faces, a.spinAnchor, a.spinAxisVec, a.spinAngle,
-                                     a.spinSegments.int, a.densityFn, a.geo)
+                                     a.spinSegments.int, a.densityFn, a.geo, a.spinRings.int)
   if err2.len > 0:
     a.say("Could not spin extrude: " & err2, true)
     return
@@ -2661,7 +2661,8 @@ proc applySpin*(a: App) =
   for pc in made: a.selPieces.incl pc
   let axis = ["X", "Y", "Z"][clamp(a.spinAxis, 0, 2)]
   a.say &"Spin extrude: {faces.len} face(s) turned {fmtNum(a.spinAngle.float32)}° about {axis} " &
-        &"in {a.spinSegments.int} segment(s), {made.len} brush(es)" & (if grouped: " (grouped)" else: "") & inner
+        &"in {a.spinSegments.int} segment(s)" & (if a.spinRings.int > 1: &" and {a.spinRings.int} rings" else: "") &
+        &", {made.len} brush(es)" & (if grouped: " (grouped)" else: "") & inner
 
 proc startGeometryDrag(a: App, kind: DragKind, vi: int, mouse: Vec2, world: Vec3,
                        points: HashSet[int32]) =

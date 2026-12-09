@@ -17,6 +17,7 @@ import geometry, geomops
 
 const
   MaxSpinSegments* = 64
+  MaxSpinRings* = 32
   MaxSpinAngle* = 360.0
   OnAxis = 0.01'f64     ## Corners this close to the axis are on it: they stay put.
   MinChord = 0.02'f64   ## Turned corners closer than this would weld into one.
@@ -232,15 +233,86 @@ proc edgeNeighbour(g: Geometry, fi: int, p, q: Vec3, outward: Vec3): int =
         result = h
     if result >= 0: return
 
+type RingStrip* = object
+  corners*: seq[DVec3]   ## Counter-clockwise as the face's.
+  edge*: seq[int]        ## Per corner, the face's edge its edge to the next lies on (-1: a cut).
+
+proc ringStrips*(face: openArray[DVec3], anchor, axis: DVec3, rings: int): tuple[strips: seq[RingStrip], err: string] =
+  ## The face cut into rings strips across, evenly by distance out from the
+  ## axis (along the way from the axis to the face's middle), so each turns
+  ## into a ring of its own: more corners out along a spun floor for its
+  ## light. rings 1: the face itself. Repeated corners dropped as spinSweep
+  ## drops them.
+  proc clean(st: var RingStrip) =
+    # Corners on top of the next one go (the edge from the one kept is the next's).
+    var i = 0
+    while st.corners.len > 0 and i < st.corners.len:
+      let j = (i + 1) mod st.corners.len
+      if st.corners.len > 1 and (st.corners[i] - st.corners[j]).length <= 1e-6:
+        st.corners.delete i
+        st.edge.delete i
+        if i >= st.corners.len: i = 0 else: discard
+        if st.corners.len < 3: break
+      else: inc i
+  var whole = RingStrip()
+  for k, p in face:
+    whole.corners.add p
+    whole.edge.add k
+  if rings <= 1:
+    whole.clean
+    return (@[whole], "")
+  if rings > MaxSpinRings: return (@[], &"Rings must be 1 to {MaxSpinRings}")
+  if axis.length < 1e-9: return (@[], "The axis has no direction")
+  let u = axis.normalize
+  var mid = middle(face)
+  let off = (mid - anchor) - u * u.dot(mid - anchor)
+  if off.length < 1e-6:
+    return (@[], "The face's middle is on the axis, so it has no way out from it to cut rings along")
+  let r = off.normalize
+  var lo = Inf
+  var hi = -Inf
+  for p in face:
+    let t = (p - anchor).dot(r)
+    lo = min(lo, t)
+    hi = max(hi, t)
+  if hi - lo < 1e-3:
+    return (@[], "The face doesn't reach out from the axis, so it has no rings to cut: set Rings to 1")
+  proc clip(st: RingStrip, c: float64, keepAbove: bool): RingStrip =
+    # Sutherland-Hodgman against t = c, each corner keeping the edge it starts.
+    let n = st.corners.len
+    template f(p: DVec3): float64 = (if keepAbove: (p - anchor).dot(r) - c else: c - (p - anchor).dot(r))
+    for i in 0 ..< n:
+      let a = st.corners[i]
+      let b = st.corners[(i + 1) mod n]
+      let (fa, fb) = (f(a), f(b))
+      let ina = fa >= 0
+      let inb = fb >= 0
+      if ina:
+        result.corners.add a
+        result.edge.add st.edge[i]
+      if ina != inb:
+        let x = a + (b - a) * (fa / (fa - fb))
+        result.corners.add x
+        result.edge.add(if ina: -1 else: st.edge[i])
+  for j in 0 ..< rings:
+    var st = whole
+    if j > 0: st = st.clip(lo + (hi - lo) * j.float64 / rings.float64, true)
+    if j < rings - 1: st = st.clip(lo + (hi - lo) * (j + 1).float64 / rings.float64, false)
+    st.clean
+    if st.corners.len >= 3: result.strips.add st
+
 proc spinFaces*(g: Geometry, faces: openArray[int], anchor, axis: Vec3, angleDeg: float64,
                 segments: int, densityOf: proc(tex: string): float32,
-                into: Geometry): tuple[made: seq[int32], err: string] =
+                into: Geometry, rings = 1): tuple[made: seq[int32], err: string] =
   ## Spins each of g's faces into brushes added to into (g itself, or an empty
   ## geometry for a preview); all or nothing. A segment's caps look like the
   ## face, turned with it; each side like the face beside the edge it was
   ## swept from (a rail's top, its sides), its texture carried on around the
   ## turn so the segments join without a seam. The brushes join the group of
-  ## their face's piece.
+  ## their face's piece. With rings, each face is first cut into that many
+  ## strips out from the axis (ringStrips), each spun into a ring of its own;
+  ## a strip's sides along the face's edges look like the face beside that
+  ## edge, those along a cut like the face itself.
   if faces.len == 0: return (@[], "Select the faces to spin (Shift+click)")
   type Plan = object
     sweep: SpinSweep
@@ -255,31 +327,46 @@ proc spinFaces*(g: Geometry, faces: openArray[int], anchor, axis: Vec3, angleDeg
     if f.objectId != -1:
       return (@[], which & "it belongs to an object (furniture, a door, a console...); spin the level's own faces")
     if f.verts.len < 3: return (@[], which & "the face has no area")
-    let sw = spinSweep(f.verts.mapIt(d64(g.points[it])), d64(anchor), d64(axis), angleDeg, segments)
-    if sw.err.len > 0: return (@[], which & sw.err)
-    var plan = Plan(sweep: sw)
-    plan.cap.attr = attrOf(f)
-    plan.cap.attr.frame = g.texFrame(f, densityOf(f.texture))
-    plan.cap.map = g.uvMapOf(f)
-    plan.group = if f.piece >= 0 and f.piece < g.pieces.len: g.pieces[f.piece].group else: 0
+    let fc = f.verts.mapIt(d64(g.points[it]))
+    var cap: SpinLook
+    cap.attr = attrOf(f)
+    cap.attr.frame = g.texFrame(f, densityOf(f.texture))
+    cap.map = g.uvMapOf(f)
+    let group = if f.piece >= 0 and f.piece < g.pieces.len: g.pieces[f.piece].group else: 0'i32
     let n = d64(g.normal(f))
-    let cs = sw.corners
-    for k in 0 ..< cs.len:
-      let (p, q) = (cs[k], cs[(k + 1) mod cs.len])
+    # The look of each of the face's edges' sides.
+    var edgeLooks: seq[SpinLook]
+    for k in 0 ..< fc.len:
+      let (p, q) = (fc[k], fc[(k + 1) mod fc.len])
+      if (q - p).length <= 1e-6:
+        edgeLooks.add SpinLook(attr: cap.attr, map: cap.map, fresh: true)
+        continue
       let outward = (q - p).cross(n).normalize
       let nb = g.edgeNeighbour(fi, f32(p), f32(q), f32(outward))
       if nb < 0:
         # Nothing beside it: the face's own look and light, its texture
         # mapped as new faces' are (read from the face, it would only smear).
-        plan.sides.add SpinLook(attr: plan.cap.attr, map: plan.cap.map, fresh: true)
+        edgeLooks.add SpinLook(attr: cap.attr, map: cap.map, fresh: true)
       else:
         var look = SpinLook(attr: attrOf(g.faces[nb]), map: g.uvMapOf(g.faces[nb]), bent: true)
         look.attr.frame = g.texFrame(g.faces[nb], densityOf(look.attr.texture))
         let (gu, gv) = look.map.gradients
         look.gu = gu
         look.gv = gv
-        plan.sides.add look
-    plans.add plan
+        edgeLooks.add look
+    let (strips, serr) = ringStrips(fc, d64(anchor), d64(axis), rings)
+    if serr.len > 0: return (@[], which & serr)
+    for st in strips:
+      let sw = spinSweep(st.corners, d64(anchor), d64(axis), angleDeg, segments)
+      if sw.err.len > 0: return (@[], which & sw.err)
+      if sw.corners.len != st.corners.len:
+        return (@[], which & "a ring's corners came out on top of each other: use fewer rings")
+      var plan = Plan(sweep: sw, cap: cap, group: group)
+      for k in 0 ..< st.corners.len:
+        let e = st.edge[k]
+        # Along a cut: inside the spun solid; the face's own look.
+        plan.sides.add(if e >= 0: edgeLooks[e] else: SpinLook(attr: cap.attr, map: cap.map, fresh: true))
+      plans.add plan
   # Nothing fails from here on.
   for plan in plans:
     let sw = plan.sweep

@@ -95,6 +95,7 @@ type
     bounceStrength*: float    ## Baked lighting: times the bounced light (1 = as the faces' colors give back).
     bounceTint*: bool         ## Baked lighting: bounced light takes the textures' colors (else their brightness).
     autoBounce*: bool         ## Automatic baking bakes the bounced light too (else only Bake light does).
+    fitLight*: bool           ## Baked lighting: corner colors fitted to the light across their faces (lighting.nim).
     customTextures*: seq[string]      ## Textures in env/images imported by the user.
     adoptedTextures*: seq[string]     ## Textures in env/images copied from a collection when applied
                                       ## (adoptTexture): they go again once no face uses them.
@@ -799,6 +800,7 @@ proc save*(p: Project) =
     "skyBrightness": p.skyGrade.brightness, "skyBlend": $p.skyGrade.blend, "skyTint": p.skyGrade.tint,
     "autoBake": p.autoBake, "ambient": p.ambient, "softShadows": p.softShadows,
     "bounces": p.bounces, "bounceStrength": p.bounceStrength, "bounceTint": p.bounceTint, "autoBounce": p.autoBounce,
+    "fitLight": p.fitLight,
     "customTextures": p.customTextures,
     "adoptedTextures": p.adoptedTextures, "textureCollections": p.textureCollections, "textureSources": p.textureSources,
     "textureOrigins": p.textureOrigins,
@@ -831,7 +833,8 @@ proc openProject*(dir: string): Project =
     autoBake: j{"autoBake"}.getBool, ambient: DefaultAmbient, skyGrade: PlainSky,
     softShadows: j{"softShadows"}.getFloat, bounces: clamp(j{"bounces"}.getInt, 0, MaxBounces),
     bounceStrength: clamp(j{"bounceStrength"}.getFloat(DefaultBounceStrength), 0, MaxBounceStrength),
-    bounceTint: j{"bounceTint"}.getBool(true), autoBounce: j{"autoBounce"}.getBool(true))
+    bounceTint: j{"bounceTint"}.getBool(true), autoBounce: j{"autoBounce"}.getBool(true),
+    fitLight: j{"fitLight"}.getBool(true))
   let amb = j{"ambient"}.getElems
   if amb.len == 3:
     for i in 0 .. 2: result.ambient[i] = clamp(amb[i].getInt, 0, 255)
@@ -1049,7 +1052,7 @@ proc importSteps(c: Config, levelNumber: int, dir, folder, title: string,
     dat = c.gameData / "level" & $levelNumber & "_Final.dat"
     p = Project(dir: dir, folder: folder, title: title, levelNumber: levelNumber,
                 source: "level" & $levelNumber & "_Final", ambient: DefaultAmbient, skyGrade: PlainSky,
-                bounceStrength: DefaultBounceStrength, bounceTint: true, autoBounce: true,
+                bounceStrength: DefaultBounceStrength, bounceTint: true, autoBounce: true, fitLight: true,
                 textureCollections: @["game:" & $levelNumber, "custom"])
   if dirExists(dir): raise newException(IOError, "A project named " & folder & " already exists")
   if not fileExists(dat): raise newException(IOError, "Not found: " & dat)
@@ -1169,7 +1172,7 @@ proc newLevelJob*(c: Config, folder, title: string, textureLevels: seq[int], sky
     p = Project(dir: dir, folder: folder, title: title, envName: envNameFor(folder), sky: sky,
                 levelNumber: ScratchLevelNumber, source: "level" & $ScratchLevelNumber & "_Final",
                 scratch: true, ambient: DefaultAmbient, skyGrade: PlainSky,
-                bounceStrength: DefaultBounceStrength, bounceTint: true, autoBounce: true,
+                bounceStrength: DefaultBounceStrength, bounceTint: true, autoBounce: true, fitLight: true,
                 textureCollections: textureLevels.mapIt("game:" & $it) & @["custom"])
   if dirExists(dir): raise newException(IOError, "A project named " & folder & " already exists")
   for n in textureLevels:

@@ -1,5 +1,5 @@
 diff --git a/src/silky/contexts.nim b/src/silky/contexts.nim
-index aa6bf25..7a237d8 100644
+index aa6bf25..7b24860 100644
 --- a/src/silky/contexts.nim
 +++ b/src/silky/contexts.nim
 @@ -80,6 +80,9 @@ type
@@ -12,7 +12,7 @@ index aa6bf25..7a237d8 100644
      ## Multiplies 9-patch borders for a denser atlas.
      sliceScale*: int = 1
      layoutStack*: seq[LayoutScope]
-@@ -116,10 +119,22 @@ type
+@@ -116,10 +119,34 @@ type
      avgFrameTime*: float64
      interactor*: Interactor
      window: Window
@@ -32,10 +32,22 @@ index aa6bf25..7a237d8 100644
 +  sk.holeMark = sk.drawer.layers[NormalLayer].len
 +  sk.holeDraw = draw
 +
++proc raiseVertices*(sk: Silky, spanStart, spanEnd: int) =
++  ## Moves the normal layer's vertices spanStart ..< spanEnd to its end, over
++  ## everything queued after them: widgets that take input early in a frame
++  ## but must show over what's drawn later. A hole marked after them stays
++  ## under the same vertices.
++  let layer = sk.drawer.layers[NormalLayer].len
++  if spanStart < 0 or spanStart >= spanEnd or spanEnd > layer or sk.clipStack.captures > 0:
++    return
++  sk.drawer.layers[NormalLayer].rotateLeft(spanStart ..< layer, spanEnd - spanStart)
++  if sk.holeMark >= spanEnd: sk.holeMark -= spanEnd - spanStart
++  elif sk.holeMark > spanStart: sk.holeMark = spanStart
++
  proc textInputs*(sk: Silky): TextInputs =
    ## Provides internal text input state to the text widgets.
    sk.inputs
-@@ -278,7 +293,11 @@ proc getImageSize*(sk: Silky, image: string): Vec2 =
+@@ -278,7 +305,11 @@ proc getImageSize*(sk: Silky, image: string): Vec2 =
      echo "[Warning] Image not found in atlas: " & image
      return vec2(0, 0)
    let uv = sk.atlas.entries[image]
@@ -48,7 +60,7 @@ index aa6bf25..7a237d8 100644
  
  proc nextRune(text: string, i: var int): Rune {.inline.} =
    ## Reads one UTF-8 rune and advances the byte index.
-@@ -531,7 +550,8 @@ proc drawText*(
+@@ -531,7 +562,8 @@ proc drawText*(
      layer = sk.drawer.currentLayer
      needsHAlign = hAlign != LeftAlign
      needsVAlign = vAlign != TopAlign
@@ -58,7 +70,7 @@ index aa6bf25..7a237d8 100644
  
    if clip:
      sk.pushClipRect(rect(pos, vec2(maxWidth, maxHeight)))
-@@ -550,9 +570,9 @@ proc drawText*(
+@@ -550,9 +582,9 @@ proc drawText*(
          of LeftAlign:
            0.0'f
          of CenterAlign:
@@ -70,7 +82,7 @@ index aa6bf25..7a237d8 100644
        if dx != 0:
          for j in lineStartIdx ..< sk.drawer.layers[layer].len:
            sk.drawer.layers[layer][j].pos.x += dx
-@@ -569,7 +589,7 @@ proc drawText*(
+@@ -569,7 +601,7 @@ proc drawText*(
      if rune == LineFeedRune:
        alignLine(currentPos.x - pos.x)
        currentPos.x = pos.x
@@ -79,7 +91,7 @@ index aa6bf25..7a237d8 100644
        hasPreviousRune = false
        continue
  
-@@ -588,15 +608,15 @@ proc drawText*(
+@@ -588,15 +620,15 @@ proc drawText*(
              break
            var wordEntry: ptr LetterEntry
            if fontData.lookupLetter(wordRune, 0, wordEntry):
@@ -98,7 +110,7 @@ index aa6bf25..7a237d8 100644
          (frac * fontData.subpixelSteps.float32).int mod
            fontData.subpixelSteps
        else:
-@@ -612,7 +632,7 @@ proc drawText*(
+@@ -612,7 +644,7 @@ proc drawText*(
        if wordWrap:
          alignLine(currentPos.x - pos.x)
          currentPos.x = pos.x
@@ -107,7 +119,7 @@ index aa6bf25..7a237d8 100644
        elif glyphClip:
          while i < text.len:
            var next: Rune
-@@ -621,26 +641,26 @@ proc drawText*(
+@@ -621,26 +653,26 @@ proc drawText*(
            discard text.nextRune(i)
          continue
  
@@ -140,7 +152,7 @@ index aa6bf25..7a237d8 100644
  
      previousRune = rune
      hasPreviousRune = true
-@@ -650,15 +670,15 @@ proc drawText*(
+@@ -650,15 +682,15 @@ proc drawText*(
    if needsVAlign:
      let
        textHeight =
@@ -159,7 +171,7 @@ index aa6bf25..7a237d8 100644
      if dy != 0:
        for j in textStartIdx ..< sk.drawer.layers[layer].len:
          sk.drawer.layers[layer][j].pos.y += dy
-@@ -670,10 +690,12 @@ proc getTextSize*(sk: Silky, font: string, text: string): Vec2 {.measure.} =
+@@ -670,10 +702,12 @@ proc getTextSize*(sk: Silky, font: string, text: string): Vec2 {.measure.} =
    if font notin sk.atlas.fonts:
      return vec2(0, 0)
  
@@ -174,7 +186,7 @@ index aa6bf25..7a237d8 100644
      maxWidth = 0.0'f
  
    while i < text.len:
-@@ -681,17 +703,17 @@ proc getTextSize*(sk: Silky, font: string, text: string): Vec2 {.measure.} =
+@@ -681,17 +715,17 @@ proc getTextSize*(sk: Silky, font: string, text: string): Vec2 {.measure.} =
      if rune == LineFeedRune:
        maxWidth = max(maxWidth, currentPos.x)
        currentPos.x = 0
@@ -195,7 +207,7 @@ index aa6bf25..7a237d8 100644
  
    maxWidth = max(maxWidth, currentPos.x)
    vec2(maxWidth, currentPos.y)
-@@ -763,8 +785,8 @@ proc drawImage*(
+@@ -763,8 +797,8 @@ proc drawImage*(
      mPos = vec2(m.x.float32, m.y.float32)
      mSize = vec2(m.width.float32, m.height.float32)
    sk.drawQuad(
@@ -206,7 +218,7 @@ index aa6bf25..7a237d8 100644
      vec2(uv.x.float32, uv.y.float32),
      vec2(uv.width.float32, uv.height.float32),
      color,
-@@ -958,6 +980,11 @@ proc clearScreen*(sk: Silky, color: ColorRGBX) {.measure.} =
+@@ -958,6 +992,11 @@ proc clearScreen*(sk: Silky, color: ColorRGBX) {.measure.} =
  
  proc endUi*(sk: Silky) =
    ## Flushes the queued draws through the active drawer.
@@ -218,7 +230,7 @@ index aa6bf25..7a237d8 100644
    for i in 1 ..< sk.drawer.layers.len:
      sk.drawer.layers[NormalLayer].add(sk.drawer.layers[i])
  
-@@ -982,12 +1009,20 @@ proc endUi*(sk: Silky) =
+@@ -982,12 +1021,20 @@ proc endUi*(sk: Silky) =
        quadsPtr = cast[pointer](unsafeAddr sk.drawer.layers[NormalLayer][0])
    else:
      quadsPtr = nil

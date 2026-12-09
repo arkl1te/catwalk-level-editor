@@ -256,6 +256,8 @@ const EventNames = ["Update", "Pulse", "Start", "Stop", "BackgroundFxStart", "Ba
                     "Die", "NewAttractor", "DelayStart", "DelayStop"]
 const
   evUpdate = 0
+  evPulse = 1
+  evBackgroundStart = 4
   evStart = 2
   evStop = 3
   evHitWall = 6
@@ -542,6 +544,8 @@ type
     decalScale*: Vec2
     flags*: int
     started*: bool   ## A script starts it (AutoStartTag, or a trigger volume's): it gets Start too.
+    audition*: bool  ## Preview dormant emitters: it plays even when it waits for the game.
+    events*: set[PreviewEvent]  ## With audition: what the level's scripts send its tag.
     spin*: float32   ## Its group's seconds per turn, 0 = none.
     pivot*: Vec3     ## On its group's axis.
     decal*: bool     ## Its class is a decal: drawn with or without Realtime preview.
@@ -1166,16 +1170,27 @@ proc start(s: ParticleSim, src: ParticleSource) =
   ## The object creates its particle.
   s.placed[src.id] = src
   let played = src.id in s.played
-  if src.id in s.held or ((src.flags and NotInitiallyCreated) != 0 and not played): return
+  if src.id in s.held or ((src.flags and NotInitiallyCreated) != 0 and not (played or src.audition)): return
   s.current = src.id
   let p = s.create(s.classOf(src.cls), src.pos, src.axes)
   if p == nil: return
   p.placed = true
   p.decalScale = src.decalScale
-  if s.run(p, evCreate) or not (src.started or played): return
-  if s.run(p, evStart) or not played: return
-  # Explode-only classes: that's what a script would send them.
-  if p.cls.events[evStart].len == 0: discard s.run(p, evExplode)
+  if s.run(p, evCreate): return
+  # Played from the panel, or auditioned with no script event of its own: as if started.
+  let audition = played or (src.audition and src.events == {})
+  if src.started or peStart in src.events or audition:
+    if s.run(p, evStart): return
+  if peBackground in src.events and s.run(p, evBackgroundStart): return
+  if pePulse in src.events and s.run(p, evPulse): return
+  if peExplode in src.events:
+    discard s.run(p, evExplode)
+    return
+  if not audition: return
+  # Explode-only classes: that's what a script would send them (pulse-only ones when auditioned).
+  if p.cls.events[evStart].len == 0:
+    if p.cls.events[evExplode].len > 0: discard s.run(p, evExplode)
+    elif src.audition: discard s.run(p, evPulse)
 
 proc stop(s: ParticleSim, id: SourceId) =
   ## The object's particles go, without their die events (those can emit).
@@ -1236,6 +1251,7 @@ proc sync*(s: ParticleSim, sources: seq[ParticleSource]) =
       continue
     let old = s.placed[src.id]
     if old.cls != src.cls or old.flags != src.flags or old.decalScale != src.decalScale or
+       old.audition != src.audition or old.events != src.events or
        old.started != src.started or old.spin != src.spin:
       s.stop(src.id)
       s.start(src)

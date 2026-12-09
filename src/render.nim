@@ -19,6 +19,7 @@ type
     col: array[4, uint8]
     nrm: Vec3                      ## Face normal (level geometry: picks the grid's plane); models: vertex normal.
     untint: array[4, uint8]        ## Face.untint (255 minus the tint; zero = none): Unlit shows the tint.
+                                   ## Its 4th byte: 255 = outside the open group (LockedFace, LockedEdge).
 
   DrawRange = object
     first, count: int32
@@ -67,6 +68,7 @@ type
     skyPass: bool                  ## drawMesh is drawing the sky.
     fog*: FogLook                  ## Realtime preview's fog (setFog); off unless shown.
     fogNow: bool                   ## The draws being made now take it (level, models, particles).
+    uLevelLocked: GLint
     uLevelFog, uLevelFogColor, uLevelFogParams, uSpriteFog, uSpriteFogColor, uSpriteFogParams: GLint
     uSpriteGain: GLint
     uLevelFacing, uLevelViewDir: GLint
@@ -133,6 +135,7 @@ type
     filtered: Table[GLuint, (GLuint, GLint, GLint)]  ## A filtered texture -> its copy with the
                                                      ## filter drawn (updateFilters), and its size.
     filterShown*: bool             ## A filtered copy was drawn (the app clears it): frames must keep coming.
+    lockedEdges: bool              ## Drawing a wireframe: faces outside the open group in LockedEdge.
     filterProg, filterFbo, filterVao: GLuint   ## Made on first use.
     uFilterSrc, uFilterSize, uFilterLines, uFilterLcolor, uFilterLblend, uFilterSweep,
       uFilterScolor, uFilterSblend: GLint
@@ -194,6 +197,9 @@ type
 
 const
   View3DBackground* = vec4(0.05, 0.055, 0.065, 1)   ## Behind the 3D views (and their photos).
+  FaceDepthBias = 1e-4
+    ## The level's faces are drawn this much farther back in the depth range
+    ## (TrenchBroom's EdgeOffset): what's drawn later on the same surface wins.
   InvisibleTint = vec4(0.55, 0.95, 1.0, 0.30)
     ## Invisible faces: light cyan, drawn even with marker faces hidden so a
     ## brush that's invisible on every side can still be seen and clicked
@@ -217,6 +223,7 @@ uniform float uOniAmbient;
 out vec2 vUv;
 out vec4 vCol;
 out vec3 vTint;
+out float vLocked;
 out vec3 vPos;
 out float vDepth;
 // flat: interpolating a 45-degree face's normal flips the grid's plane
@@ -237,6 +244,7 @@ void main() {
     vCol.rgb *= floor(min(s * 255.0, 255.0) + 0.5) / 255.0;
   }
   vTint = 1.0 - aUntint.rgb;
+  vLocked = aUntint.a;
   vPos = aPos;
   vNrm = aNrm;
 }
@@ -246,6 +254,7 @@ void main() {
 in vec2 vUv;
 in vec4 vCol;
 in vec3 vTint;
+in float vLocked;
 in vec3 vPos;
 in float vDepth;
 flat in vec3 vNrm;
@@ -267,6 +276,11 @@ uniform vec3 uViewDir;
 uniform int uSkyBlend;      // The sky's blend mode (skygrade.nim), -1 for anything else.
 uniform vec3 uSkyTint;
 uniform float uSkyGain;
+uniform int uLocked;        // Faces outside the open group: 1 tinted (faces), 2 in LockedEdge (wireframes).
+
+// TrenchBroom's locked faces and edges (its render/Colors/Locked faces and Locked edges).
+const vec3 LockedFace = vec3(0.85, 0.85, 1.0);
+const vec3 LockedEdge = vec3(0.13, 0.3, 1.0);
 uniform int uFog;           // Realtime preview's fog, as Oni draws it (FogLook).
 uniform vec3 uFogColor;
 uniform vec4 uFogParams;    // Start, end (projected depth), Oni's near and far planes.
@@ -359,6 +373,8 @@ void main() {
   if (uFog == 1) fragColor.rgb = mix(uFogColor, fragColor.rgb, oniFog(vDepth));
   if (uGrid == 1)
     fragColor.rgb = mix(fragColor.rgb, uGridColor, grid(vPos, vNrm) * uGridAlpha);
+  if (uLocked != 0 && vLocked > 0.5)
+    fragColor.rgb = uLocked == 2 ? LockedEdge : fragColor.rgb * LockedFace;
 }
 """
   spriteVs = """
@@ -603,6 +619,7 @@ proc newRenderer*(): Renderer =
   result.uLevelFog = glGetUniformLocation(result.levelProg, "uFog")
   result.uLevelFogColor = glGetUniformLocation(result.levelProg, "uFogColor")
   result.uLevelFogParams = glGetUniformLocation(result.levelProg, "uFogParams")
+  result.uLevelLocked = glGetUniformLocation(result.levelProg, "uLocked")
   result.flatProg = link(flatVs, flatFs)
   result.uFlatMvp = glGetUniformLocation(result.flatProg, "uMvp")
   result.spriteProg = link(spriteVs, spriteFs)
@@ -986,10 +1003,11 @@ proc sharedSides(g: Geometry, faces: seq[int], hidden: proc(fi: int): bool): Has
                 break search
 
 proc setGeometry*(r: Renderer, g: Geometry, texturePath: proc(name: string): string,
-                  hidden: proc(fi: int): bool) =
+                  hidden: proc(fi: int): bool, locked: proc(fi: int): bool = nil) =
   ## Uploads the editable geometry: visible faces batched per texture, and
   ## invisible and marker faces into their own layers, plus each one's face
   ## outlines. Corners with a light animation are remembered for setLiveColors.
+  ## locked: faces outside the open group, drawn bluer (TrenchBroom's locked faces).
   var byTex: OrderedTable[(string, bool), seq[int]]
   var invis, marks: seq[int]
   for i, f in g.faces:
@@ -1005,22 +1023,27 @@ proc setGeometry*(r: Renderer, g: Geometry, texturePath: proc(name: string): str
     let f = g.faces[fi]
     if f.animAt(c).mode != amNone or f.lightAnims.len > 0:
       r.liveVerts.add LiveVert(layer: layer, index: index.int32, face: fi.int32, corner: c.int32)
+  proc untint(fi: int): array[4, uint8] =
+    result = g.faces[fi].untint4
+    if locked != nil and locked(fi): result[3] = 255
   proc emit(data: var seq[LevelVert], fi: int, layer: Layer) =
     let f = g.faces[fi]
     let n = g.normal(f)
+    let u = untint(fi)
     for k in 1 ..< f.verts.len - 1:
       for c in [0, k, k + 1]:
         if layer == lGeometry: r.live(layer, data.len, fi, c)
         data.add LevelVert(pos: g.points[f.verts[c]], uv: f.uvs[c], col: f.shownColor(c), nrm: n,
-                           untint: f.untint4)
+                           untint: u)
   proc edges(faces: seq[int], layer: Layer) =
     var data: seq[LevelVert]
     for fi in faces:
       let f = g.faces[fi]
+      let u = untint(fi)
       for k in 0 ..< f.verts.len:
         for c in [k, (k + 1) mod f.verts.len]:
           if layer == lGeometryEdges: r.live(layer, data.len, fi, c)
-          data.add LevelVert(pos: g.points[f.verts[c]], col: f.shownColor(c), untint: f.untint4)
+          data.add LevelVert(pos: g.points[f.verts[c]], col: f.shownColor(c), untint: u)
     r.upload(layer, data, @[DrawRange(first: 0, count: data.len.int32)], lines = true)
     r.liveData[layer] = data
   var data: seq[LevelVert]
@@ -1272,6 +1295,7 @@ proc drawMesh(r: Renderer, m: MeshLayer, mvp: M4, tint: Vec4, textured: bool, li
   glUniform1f(r.uLevelLight, (if r.fullbright or not lit: 1'f32 else: 0'f32))
   glUniform1i(r.uLevelShowTint, (if r.fullbright and r.showTint and lit: 1 else: 0))
   glUniform4f(r.uLevelTint, tint.x, tint.y, tint.z, tint.w)
+  glUniform1i(r.uLevelLocked, (if r.photo: 0 elif r.lockedEdges: 2 else: 1))
   let showGrid = grid and r.grid3D > 0
   glUniform1i(r.uLevelGrid, (if showGrid: 1 else: 0))
   glUniform1f(r.uLevelGridSize, r.grid3D)
@@ -1708,6 +1732,15 @@ proc drawCompass(r: Renderer, cam: Camera, x, glY: int32) =
     v.add FlatVert(pos: axis, col: col)
   r.drawFlat(v, GL_LINES, mul(proj, view))
 
+proc alongRays(mvp: M4, cam: Camera, h: int32, dir: float32): M4 =
+  ## mvp with what it draws moved along the view rays, away from the camera
+  ## (dir 1) or toward it (dir -1), by a share of its distance: the same spot
+  ## on screen, a depth difference big enough to beat what a surface's depth
+  ## varies within a pixel at a slant down to ~5 degrees (12 pixels' angles).
+  let k = 1'f32 + dir * 12'f32 * cam.fovY / max(h, 1).float32
+  let c = cam.pos * (1'f32 - k)
+  mul(mvp, [k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, c.x, c.y, c.z, 1])
+
 proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
                bg: Vec4, opts: ViewOptions) =
   ## Renders one map view. (x, y) is the top-left corner in framebuffer pixels.
@@ -1736,6 +1769,8 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
   let fogged = is3D and textured and r.fog.on
   proc wireLayer(tris, edges: Layer, tint: Vec4, lit: bool) =
     ## A layer's wireframe: its triangles, or its face outlines (showTriangles off).
+    r.lockedEdges = true
+    defer: r.lockedEdges = false
     if r.showTriangles:
       glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
       r.drawLayer(tris, mvp, tint, false, lit = lit)
@@ -1754,8 +1789,12 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
 
   if not wire:
     glDisable(GL_BLEND)
-    glEnable(GL_POLYGON_OFFSET_FILL)
-    glPolygonOffset(1, 1)
+    # A hair farther than what's drawn over it (TrenchBroom's way). Not
+    # glPolygonOffset: that goes back by the face's depth slope, far more on a
+    # floor or wall seen at a slant than on a face turned to the camera, so the
+    # sides buried between touching brushes came out along their edges as dark
+    # lines over the floors and walls.
+    glDepthRange(FaceDepthBias, 1)
     # As in Oni (and TrenchBroom): back faces are culled unless Two-sided, so
     # touching brushes' coincident opposite faces don't z-fight.
     r.cullBack = is3D
@@ -1767,7 +1806,7 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
     r.fogNow = false
     r.facing = false
     r.cullBack = false
-    glDisable(GL_POLYGON_OFFSET_FILL)
+    glDepthRange(0, 1)
     glEnable(GL_BLEND)
   else:
     if not is3D: glDisable(GL_DEPTH_TEST)
@@ -1795,15 +1834,14 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
     # first, both sides, without writing depth (M3rGeom_Draw_Environment_Alpha).
     glEnable(GL_BLEND)
     glDepthMask(GL_FALSE)
-    glEnable(GL_POLYGON_OFFSET_FILL)
-    glPolygonOffset(1, 1)
+    glDepthRange(FaceDepthBias, 1)
     r.facing = mode == rmSolid
     r.viewDir = cam.forward
     r.fogNow = fogged
     r.drawLayer(lGeometry, mvp, vec4(1, 1, 1, 1), textured, grid = true, pass = dpBlended)
     r.fogNow = false
     r.facing = false
-    glDisable(GL_POLYGON_OFFSET_FILL)
+    glDepthRange(0, 1)
     glDepthMask(GL_TRUE)
 
   if mode == rmSolid:
@@ -1837,35 +1875,32 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
   # Solids' Invisible and marker faces are culled from behind (setGeometry),
   # as solid faces are (wireframes show every side).
   r.cullBack = is3D and not wire
-  # The level was drawn pushed back (glPolygonOffset above, by its depth slope:
-  # far on a floor or wall seen at a slant), so an Invisible face buried in a
-  # wall, with an edge on the wall's or floor's surface (touching brushes'
-  # shared sides), poked out along that edge as cyan lines and slivers. These
-  # faces go back as far, along the view rays (they stay where they were on
-  # screen): what touches a visible surface stays behind it, down to a ~5
-  # degree slant.
-  var overlayMvp = mvp
-  if is3D and not wire:
-    let k = 1'f32 + 12'f32 * cam.fovY / max(h, 1).float32
-    let c = cam.pos * (1'f32 - k)
-    overlayMvp = mul(mvp, [k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, c.x, c.y, c.z, 1])
+  # Invisible and marker faces go a little back along the view rays (they
+  # stay where they were on screen): one buried in a wall, with an edge on the
+  # wall's or floor's surface (touching brushes' shared sides), stays behind
+  # that surface instead of showing along the edge, down to a ~5 degree slant.
+  let behindMvp = if is3D and not wire: mvp.alongRays(cam, h, 1) else: mvp
   if not wire:
-    r.drawLayer(lInvisible, overlayMvp, InvisibleTint, false, lit = false, grid = true)
+    r.drawLayer(lInvisible, behindMvp, InvisibleTint, false, lit = false, grid = true)
   else:
     wireLayer(lInvisible, lInvisibleEdges, vec4(InvisibleTint.xyz, 0.7), false)
   if opts.markers:
     if not wire:
-      r.drawLayer(lMarkers, overlayMvp, vec4(1.0, 0.55, 0.15, 0.30), false, lit = false, grid = true)
+      r.drawLayer(lMarkers, behindMvp, vec4(1.0, 0.55, 0.15, 0.30), false, lit = false, grid = true)
     else:
       wireLayer(lMarkers, lMarkerEdges, vec4(1.0, 0.55, 0.15, 0.6), false)
   r.cullBack = false
   if opts.rooms:
     r.drawLayer(lRooms, mvp, vec4(0.3, 0.8, 1.0, 0.16), false, lit = false)
   if not is3D: glDisable(GL_DEPTH_TEST)
-  r.drawFlat(r.tris, GL_TRIANGLES, mvp)
+  # What's drawn on the level (objects' boxes and fills, the clip plane) comes
+  # a little forward along the view rays, so a box's edge on a floor shows
+  # over it, down to a ~5 degree slant.
+  let frontMvp = if is3D and not wire: mvp.alongRays(cam, h, -1) else: mvp
+  r.drawFlat(r.tris, GL_TRIANGLES, frontMvp)
   glDepthMask(GL_TRUE)
-  r.drawFlat(r.lines, GL_LINES, mvp)
-  r.drawFlat(r.arrowTris(cam, h.float32, false), GL_TRIANGLES, mvp)
+  r.drawFlat(r.lines, GL_LINES, frontMvp)
+  r.drawFlat(r.arrowTris(cam, h.float32, false), GL_TRIANGLES, frontMvp)
   glDisable(GL_DEPTH_TEST)
   r.drawFlat(r.overlayTris, GL_TRIANGLES, mvp)
   r.drawFlat(r.overlayLines, GL_LINES, mvp)

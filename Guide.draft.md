@@ -22,15 +22,22 @@ changed later in View > Settings > General.
 
 ## Window
 
-- **Toolbar:** tools, duplicate and flips, UV lock, local axes, snap, multisurface snapping and grid. On the right are
-  the spawn point, the start point (beginning or a save point), **Build** and **Play**.
-- **Tool options strip:** settings for the current tool (with no tool: the shape new
-  brushes get, and Move objects by). Cylinders take TrenchBroom's options: axis, sides,
-  circle shape, hollow walls, and Triangle fan (ends made of triangles around the middle).
-  Group joins a shape's brushes; Apply rebuilds the selection.
-  **Overlays** is on its right: the grid's color, opacity and thickness, and entity directions.
-- **Map views:** 1–4 panes (View menu), in the **Viewport** panel with the tool
-  options strip. The 2D views share zoom and pan.
+- **Toolbar:** on the right, the spawn point, the start point (beginning or a save
+  point), **Build** and **Play**.
+- **Tool bar:** floating at the top-left of the first view: the tools, duplicate and
+  flips, UV lock, local axes, snap, multisurface snapping and the grid size. Drag its
+  right edge for one to three buttons a row, its bottom edge for bigger or smaller
+  buttons, or its corner for both. Dragged all the way left it hides behind a small
+  arrow, which brings it back at the size it had. In a view too small for it, its buttons
+  shrink until the view grows again.
+- **Tool options row:** floating at the top-right of the views, as wide as what it
+  holds: settings for the current tool (with no tool: the shape new brushes get, and Move
+  objects by). Cylinders take TrenchBroom's options: axis, sides, circle shape, hollow
+  walls, and Triangle fan (ends made of triangles around the middle). Group joins a
+  shape's brushes; Apply rebuilds the selection. A tool's hint comes after its controls,
+  cut short with "…" when the view is narrow (hover it for all of it).
+- **Map views:** 1–4 panes (View menu, or the pane layouts dropdown at the right end of a
+  view header), in the **Viewport** panel. The 2D views share zoom and pan.
 - **View header:** each view has buttons for Realtime preview (right-click it to choose
   what it plays: animated lighting, Sound objects, level music, particles and fog),
   **Gizmos** (object boxes,
@@ -46,6 +53,13 @@ changed later in View > Settings > General.
   Arklite shows it as the map's picture on the Join page, fitted into 200×75. Right-click
   it to untick **konoko_generic**: the photo then leaves out characters of that class (the
   button gets a dashed outline while it does; the views still show them).
+  **Bake Light**, next to it, bakes the lighting (blue while there's something to bake);
+  right-click it for **Bake automatically** and **Indirect light too**. Its outline shows
+  automatic baking: solid with the indirect light, dashed without it.
+  At the header's right end, always shown however narrow the view: **Overlays** (the
+  layers icon: the grid's color, opacity and thickness, and entity directions) and the
+  pane layouts dropdown (a drawing of the current layout: one to four panes, or maximize
+  the current view).
 - **Panels:** Viewport, Properties, Map, Files, Classes, Entity Browser, Texture Browser,
   Texture Collections, Sound Browser, Console, Issues and Scripts. Drag a panel's tab onto
   another panel's tabs (or its middle) to tab it there, or onto a side of a panel or of the
@@ -73,20 +87,23 @@ a face in a message to select it.
 ### Properties
 
 Ctrl+2 (Ctrl+5 turns it on or off). What's selected, as rows of name and value under a
-header that names it:
+breadcrumb trail of arrows from the level to it: **Level**, the groups it's in, then the
+selection, as in `Level > Piece 511`, `Level > DecoFloor3 > (13 pieces)` or
+`Level > konoko_generic_1`. Click **Level** to select nothing and show the level's
+settings, or a group to select that group and show its page (not while Properties is
+locked). The pages:
 
 - **Level** (nothing selected): its name in the Custom Game list, sky, music,
   lighting and fog.
-- An object's type (**Character**, **Point light**, ...): its fields, with a search;
+- Objects (one by its name, several as `(3 characters)`): their fields, with a search;
   several objects show what they share (Position, Rotation, a furniture's Scale and Tint,
   and the fields that mean the same in each), with a value that differs left blank;
   typing one sets it on all of them. A Particle object has **Edit class**, which opens
   its class in Classes. Furniture also has **Surface flags**: the Face tab's flags
   (No shadow, No collision, ...) for every face it owns.
-- **Group** (click a group's row on the Map tab): name, Spin, what it holds, its linked
-  copies and size, and Ungroup. A strip above Properties shows which group the selection
-  is in.
-- **Face** (faces or pieces): the UV view, texture shift, scale and rotation, Face and
+- **Group** (click a group's row on the Map tab or its arrow in the trail): name, Spin,
+  what it holds, its linked copies and size, and Ungroup.
+- Faces or pieces (`Piece 511`, `Face 1204`, `(13 pieces)`): the UV view, texture shift, scale and rotation, Face and
   World align, flips and 90° turns, script id, shade, tint, unlit, emissive and surface flags.
 
 Rows that belong together sit under a heading, moved in under it, as in Classes: Fog,
@@ -99,14 +116,14 @@ Every value made of several numbers that isn't a color has a lock by its name: P
 Rotation and Scale, a door's Center, a sound's Box Min and Max, a trigger volume's Size, a
 decal's DecalScale, a patrol point's Point (or X, Y and Z), a particle emitter's Offset X,
 Y and Z and Drift's DirX, DirY and DirZ (on the X row), the Face tab's Shift and Scale, and
-the tool strip's x y z fields. Locked, changing one of its numbers in any way (typed,
+the tool options row's x y z fields. Locked, changing one of its numbers in any way (typed,
 worked out, the wheel, Up/Down) scales the others with it, so their ratio holds: a 20 40
 20 trigger volume given X 30 becomes 30 60 30. With several objects selected each keeps its
 own ratio. The handles that change the same value keep it too: a locked Size or Box Min/Max
 when dragging a volume's face, a locked Scale with the furniture scale gizmo, a locked Face
 Scale in the UV view. A number at 0 can't set a ratio: changing it changes only it (unless
 they're all 0: they stay alike). A lock is for that field of every object, and is kept
-between sessions. In a tool strip field, changing one of the numbers scales the others;
+between sessions. In a tool options row field, changing one of the numbers scales the others;
 change several at once and they're taken as typed.
 
 #### UV view
@@ -130,7 +147,7 @@ The strip under the view makes it taller. **Grid** sets the lines per texture re
 along U and V (1–16). The buttons under the view work on every selected face: **Face
 align** projects the texture onto the face's own plane (slopes aren't stretched),
 **World align** from the nearest axis, **Flip U**/**Flip V** mirror it, **90° left**/**90°
-right** turn it about the face's middle. UV lock (toolbar, U) is kept between sessions.
+right** turn it about the face's middle. UV lock (tool bar, U) is kept between sessions.
 - **Vertex** (handles in the vertex, edge or face tool): the corners' vertex color,
   unlit factor, Override lights and light animation.
 
@@ -199,6 +216,18 @@ the start (even one that waits for a script, with or without Realtime preview), 
 emission, and loops it. With Realtime preview's particles on, the views show each class
 edit as you make it, and particles that a trigger volume's Entry or Inside script starts
 (such as level 19's snow) run as if the player had walked in.
+
+In a game level (a copy or a preview), right click **Realtime preview** and turn on
+**Preview dormant emitters** to see the particles that wait for the game: those not
+initially created, and those the level's scripts start, pulse or explode, each sent what
+its script sends. It is on by default in game levels; off, the preview plays as in a
+level of your own.
+
+**View > Render > Sound effect**, under **Gizmos**, plays the Sound objects and marks
+each with a note in the views (in 3D, the near ones a wall doesn't hide); hover a note
+for its sound. Turning it on starts Realtime preview; turning it off leaves the rest
+of the preview playing. In the Entity Browser the Sound object has a note too, and a
+particle's tooltip lists the sounds its class plays.
 
 ### Entity Browser
 
@@ -622,8 +651,9 @@ in Properties (nothing selected):
   gets slower.
 - **Bake automatically:** on, every change to a light (moving, rotating, enabling), the
   ambient color or the geometry rebakes at once (big levels rebake a few times a second
-  while you drag). Off, the lighting changes only when you press **Bake light**, which is
-  one undo step.
+  while you drag geometry; a dragged light rebakes once, when you let go). Off, the lighting changes only when you press **Bake light**, which is
+  one undo step. A view header's **Bake Light** does the same, and its right-click menu
+  turns automatic baking on or off.
 
 A bake replaces the vertex colors of every visible face, including an original level's
 own lighting. Lights are Catwalk's own: they're kept in the project's `lights.xml` and are
@@ -676,6 +706,11 @@ in all of them, and the views outline the other copies an edit will change. Cutt
 face in a linked copy keeps the cut in that copy: its group leaves the link set (undo
 links it again).
 
+Double-click a group to open it. While it's open, everything outside it is locked and
+drawn in TrenchBroom's locked look: faces bluer, objects' boxes in blue, models tinted
+blue and no direction arrows. Double-click anything outside it (or empty space) to close
+it.
+
 ### Spinning groups
 
 To make geometry turn in the game, select its group on the **Map** tab and type the
@@ -713,7 +748,7 @@ no tool active:
 | Drag the selection | Move (Alt: vertically in 3D, Shift: lock to one axis, Ctrl: duplicate first) |
 | Ctrl+drag | Paint select (Ctrl+Shift, with no face selected: faces; started on a decal, only decals join) |
 | Shift+drag with faces selected | Paint more faces into the selection |
-| Ctrl+Shift+drag with faces selected | Cut them in two with a line parallel to the edge nearest the mouse, through every selected face the line crosses; dragged out past the edge instead, it adds a new face on the same plane, its texture running on, and so does every other selected face's open edge at the same distance. The piece stops being a brush: its faces stay separate, but CSG and removing corners no longer work on it. With Multisurface snapping on (toolbar, Edit menu), the line snaps to another selected face's parallel edge when it comes within 10 pixels of it, shown in cyan |
+| Ctrl+Shift+drag with faces selected | Cut them in two with a line parallel to the edge nearest the mouse, through every selected face the line crosses; dragged out past the edge instead, it adds a new face on the same plane, its texture running on, and so does every other selected face's open edge at the same distance. The piece stops being a brush: its faces stay separate, but CSG and removing corners no longer work on it. With Multisurface snapping on (tool bar, Edit menu), the line snaps to another selected face's parallel edge when it comes within 10 pixels of it, shown in cyan |
 | Drag with nothing selected | Draw a brush in the chosen shape. 2D: its depth comes from the last selection. 3D: on the surface under the mouse, one grid step high; Alt changes the height, Shift makes it square, Shift+Alt a cube. |
 | Shift+drag a selected brush's face | Extrude it, along with the other selected brushes' faces on the same plane (Ctrl: split off a new brush, Alt: move the face, Ctrl+Alt: stamp a new brush) |
 | Drag a volume's face handle | Resize a sound or trigger volume (a trigger volume turns with its object) |
@@ -732,7 +767,7 @@ Tools (press the key again or Esc to leave; Shift+Esc always leaves):
 | B | Brush tool: click faces to place points (on the grid in 2D views), double-click a face for its corners, drag for a rectangle, Shift+drag to stretch the shape; Enter builds the brush |
 | V, E, F | Vertex, edge, face tools: click/drag handles (Ctrl toggles), drag empty space to lasso, arrows move them, Delete removes corners. Brushes stay convex. |
 | C | Clip: click or drag points (2D anywhere, 3D on faces), drag them to adjust, double-click a face to clip along it; Enter applies, Ctrl+Enter switches the side kept, Delete removes the last point. With faces selected it cuts those faces instead of whole pieces; parts dropped are deleted, and their pieces stop being brushes |
-| Spin extrude (toolbar, Tools menu) | Turns the selected faces (Shift+click) around an anchor into a bend made of brushes, one per segment: a rail's end face round its inner corner makes the curve to the next rail. Click or drag to place the anchor (it snaps to a corner within 12 pixels, else onto the face under the mouse or the grid), or type it; arrows nudge it. The options strip sets the world axis through it (X, Y, Z), the angle (up to 360°) and the segments (up to 64), shows why it can't be made when it can't, and draws the brushes textured until Enter or Apply makes them. A face turns the way it faces. Each segment's sides look like the face beside the edge they come from (the rail's top and sides), their texture running on around the bend; its ends look like the face. With Group on, several brushes become one group, unless the face's piece is in a group: then they join it. Esc removes the anchor, then leaves the tool |
+| Spin extrude (tool bar, Tools menu) | Turns the selected faces (Shift+click) around an anchor into a bend made of brushes, one per segment: a rail's end face round its inner corner makes the curve to the next rail. Click or drag to place the anchor (it snaps to a corner within 12 pixels, else onto the face under the mouse or the grid), or type it; arrows nudge it. The tool options row sets the world axis through it (X, Y, Z), the angle (up to 360°) and the segments (up to 64), shows why it can't be made when it can't, and draws the brushes textured until Enter or Apply makes them. A face turns the way it faces. Each segment's sides look like the face beside the edge they come from (the rail's top and sides), their texture running on around the bend; its ends look like the face. With Group on, several brushes become one group, unless the face's piece is in a group: then they join it. With Inner faces invisible on (the eye button next to Group), the faces nobody can see once it's made get the Invisible flag in the same step: where the segments meet, the faces they turned from and the end of a rail the bend meets. Esc removes the anchor, then leaves the tool |
 | R | Rotate: drag the ring(s) around the center handle, drag the center to move it, or Apply an angle |
 | T | Scale: drag the box's sides, edges or corners (Shift: proportional, Alt: from the center), or Apply a size |
 | T (furniture only) | Scale furniture: drag a gizmo handle to scale along the furniture's own axis (Shift: all three axes), or the middle square for all three (right or up grows, left or down shrinks); steps of 0.05 while snapping to the grid. Or Apply factors, or type its Scale in Properties |

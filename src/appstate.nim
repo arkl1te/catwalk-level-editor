@@ -9,6 +9,7 @@ import crashlog
 import collada, levelobjects, project, jobs, camera, render, geometry, geomops, objtemplates, tga,
   presets, library, fieldchoices, lighting, files, scriptedit, particlesim, modelimport,
   importedmodels, tbmap, texanim, texfilter, inwardfaces
+from classes import ParticlePrefix
 from music import setMusicVolume, setProjectAmbients
 from std/osproc import Process
 import ambients, credits
@@ -121,6 +122,8 @@ type
     gizmos*: bool                      ## Opened on a view's Gizmos button.
     editorOnly*: bool                  ## Opened on a view's Editor-only button.
     photo*: bool                       ## Opened on a 3D view's Take Photo button.
+    bake*: bool                        ## Opened on a view's Bake Light button.
+    panes*: bool                       ## Opened on a view's pane layouts button.
     classAdd*: string                  ## Opened on a class's + button: "+" for an event, else the event an action goes in.
     classParentsOf*: string            ## Opened on a breadcrumb: the class whose other parents it lists.
     ambient*: string                   ## Opened on a sound list's ambient: duplicating or editing it.
@@ -622,6 +625,9 @@ type
     particleHaltNext*: seq[SourceId]     ## Stop pressed: for updateParticles.
     particleLoop*: bool                  ## The panel's Loop.
     particleScriptTags*: HashSet[string] ## Tags the trigger volumes' scripts start (trgvStartedTags): they get Start.
+    previewDormant*: bool                ## Realtime preview's Preview dormant emitters: Particle objects that wait
+                                         ## for the game (Not initially created, or a script's event) play too.
+    placedEvents*: Table[string, set[PreviewEvent]]  ## Game levels: what the level's scripts send each tag.
     particleAutoBuild*: bool        ## Level 0's particles were extracted for it.
     particleLevelTried*: HashSet[string]  ## "<oni folder>|<texture>": decal textures extracted for the preview.
     particleLevelCheckAt*: float          ## When oni/ was last looked in for missing ones.
@@ -692,6 +698,14 @@ type
     scaleBySize*: bool
     objScaleText*: string           ## Scale tool's factors for furniture (scaleObjects).
     ratioLocks*: HashSet[string]    ## Vector fields whose ratio is locked (panels.nim ratio keys; layout.json).
+    toolBarColumns*: int            ## The views' tool bar: buttons a row, 1..3; kept while it's hidden (layout.json).
+    toolBarHidden*: bool            ## Its edge dragged all the way left: only its arrow shows (layout.json).
+    toolBarButton*: int             ## Its buttons' side, ToolBarMinButton..ToolBarMaxButton (layout.json).
+    toolBarDragCols*: int           ## While its edge or corner is dragged: its columns on release (0: hidden),
+    toolBarDragButton*: int         ## and its buttons' side.
+    toolBarDragStep*: float32       ## Its columns' spacing when that drag began: the mouse picks columns by it.
+    toolRowW*: float32              ## The floating tool options row's width, as its controls measured last frame.
+    floatSpan*: (int, int)          ## The UI vertices of the tool bar and that row: raised over the views' overlays.
     shape*: ShapeKind
     shapeSides*: float
     shapeSteps*: float
@@ -709,6 +723,7 @@ type
     spinAxis*: int                  ## ...the world axis through it, 0 X, 1 Y (up), 2 Z,
     spinAngle*: float               ## ...how far they turn (degrees, 1..360),
     spinSegments*: float            ## ...in how many brushes,
+    spinInner*: bool                ## ...the faces nobody sees then made Invisible (layout.json),
     spinHover*: tuple[ok: bool, pos: Vec3, view: int]  ## ...and where a click would put the anchor.
     splitX*, splitY*: float32       ## Map view dividers (fractions).
     entityBrowserH*: float32        ## Classes page: the class list's height.
@@ -776,6 +791,8 @@ type
     classMarkStamp*: (int, int, int)
     classTrail*: seq[string]        ## Classes page: the open particle class's ancestors, outermost first.
     level0Spawns*: Table[string, seq[string]]  ## What level 0's particle classes spawn (read once).
+    soundBadgeCache: Table[string, seq[string]]  ## particleSounds, by class, as of soundBadgeStamp.
+    soundBadgeStamp: (int, int, int)
     classParentMap*: Table[string, seq[string]]  ## Every particle class's parents as of classParentStamp.
     classParentStamp*: (int, int, int)
     classText*: Table[string, string]
@@ -891,7 +908,10 @@ type
     collScroll*: array[2, float32]  ## ...and their lists' scroll.
     showDirections*: bool           ## Entities show where they point.
     showGizmos*: bool               ## Entities draw their gizmos (boxes, light shapes, arrows, volumes).
-    overlaysOpen*: bool             ## The Overlays popover (tool options strip, right end) is open.
+    overlaysOpen*: bool             ## The Overlays popover (a view header's Overlays button) is open.
+    overlaysView*: int              ## ...under the header of this view,
+    overlaysAnchor*: Rect           ## ...whose button is here,
+    overlaysAnchorFrame*: int       ## ...as drawn in this frame (frameNo).
     overlaysUnsaved*: bool          ## It changed a.cfg; saved once no drag or picker is on.
     gizmoHidden*: HashSet[string]   ## Object types left out of them (right click the Gizmos button).
     showEditorOnly*: bool           ## The Editor-only button: Invisible faces and objects' Notes...
@@ -988,11 +1008,17 @@ proc toggleRealtime*(a: App) =
   a.realtime = not a.realtime
   a.realtimeStart = epochTime()
 
+proc soundEffectsOn*(a: App): bool =
+  ## View > Render > Sound effect: Realtime preview plays the Sound objects,
+  ## and the views mark them with a note.
+  a.realtime and ppSounds in a.previewParts
+
 proc togglePreviewPart*(a: App, p: PreviewPart) =
   ## Turns one of Realtime preview's parts on or off. Turning off the last one
-  ## ends the preview and leaves Animated lighting on.
+  ## ends the preview and leaves Animated lighting on, but for the Sound objects:
+  ## the preview keeps running silent, so turning them on again plays the same.
   if p in a.previewParts: a.previewParts.excl p else: a.previewParts.incl p
-  if a.previewParts == {}:
+  if a.previewParts == {} and p != ppSounds:
     a.previewParts = {ppLights}
     if a.realtime: a.toggleRealtime()
 
@@ -1122,7 +1148,8 @@ proc particleSource(a: App, o: LevelObject, nth: int): ParticleSource =
   let started = tag == AutoStartTag or tag in a.particleScriptTags
   let m = objectMatrix(vec3(0, 0, 0), o.rot)
   ParticleSource(id: (o.id, nth), cls: cls, pos: o.pos, flags: flags, decalScale: decal,
-    started: started, decal: o.isDecal,
+    started: started, decal: o.isDecal, audition: a.previewDormant,
+    events: (if a.previewDormant: a.placedEvents.getOrDefault(tag) else: {}),
     axes: [(m * vec3(1, 0, 0)).normalize, (m * vec3(0, 1, 0)).normalize, (m * vec3(0, 0, 1)).normalize])
 
 proc particleSources*(a: App, only: seq[LevelObject] = @[]): seq[ParticleSource] =
@@ -1138,6 +1165,45 @@ proc particleSources*(a: App, only: seq[LevelObject] = @[]): seq[ParticleSource]
         src.spin = spins[o.id].seconds
         src.pivot = spins[o.id].center
       result.add src
+
+proc particleSounds*(a: App, cls: string): seq[string] =
+  ## The sounds a particle class plays (fly-by, impulse and ambient actions),
+  ## its emitters' and collision effects' classes' included, sorted.
+  let stamp = (a.pushCount, a.undoStack.len, a.redoStack.len)
+  if stamp != a.soundBadgeStamp:
+    a.soundBadgeCache.clear()
+    a.soundBadgeStamp = stamp
+  let root = cls.strip.toLowerAscii
+  if root.len == 0: return
+  if root in a.soundBadgeCache: return a.soundBadgeCache[root]
+  if not hasParticleCache(): return
+  var pending = @[root]
+  var visited: HashSet[string]
+  proc remember(sounds: var seq[string], value: string) =
+    let sound = value.strip
+    if sound.len > 0 and sound notin sounds: sounds.add sound
+  while pending.len > 0:
+    let name = pending.pop()
+    if name.len == 0 or name in visited: continue
+    visited.incl name
+    let obj = a.classes.getOrDefault(ParticlePrefix & name)
+    var node: XmlNode
+    if obj != nil: node = obj.node
+    else:
+      var path = originalParticlePath(name)
+      if a.proj != nil and fileExists(a.proj.particlePath(name)): path = a.proj.particlePath(name)
+      try: node = loadXml(path).child("Particle")
+      except CatchableError: continue
+    if node == nil: continue
+    result.remember(node.xpath("Options/FlyBySoundName").str)
+    for act in node.findAll("ImpulseSound") & node.findAll("AmbientSound"):
+      result.remember(act.xpath("Sound").str)
+    for emitter in node.findAll("Emitter"):
+      pending.add emitter.xpath("Class").str.strip.toLowerAscii
+    for act in node.findAll("CollisionEffect"):
+      pending.add act.xpath("Effect").str.strip.toLowerAscii
+  result.sort()
+  a.soundBadgeCache[root] = result
 
 # --- groups: membership and locking ----------------------------------------------------------
 
@@ -2513,8 +2579,12 @@ proc loadLayout*(a: App) =
   if j{"ratioLocks"} != nil and j["ratioLocks"].kind == JArray:
     a.ratioLocks.clear()
     for n in j["ratioLocks"]: a.ratioLocks.incl n.getStr
+  a.toolBarColumns = clamp(j{"toolBarColumns"}.getInt(a.toolBarColumns), 1, 3)
+  a.toolBarHidden = j{"toolBarHidden"}.getBool(a.toolBarHidden)
+  a.toolBarButton = clamp(j{"toolBarButton"}.getInt(a.toolBarButton), 24, 64)
   a.uvLock = j{"uvLock"}.getBool(a.uvLock)
   a.shapeGroup = j{"groupShapes"}.getBool(a.shapeGroup)
+  a.spinInner = j{"spinInnerInvisible"}.getBool(a.spinInner)
   a.gizmoLocal = j{"gizmoLocal"}.getBool(a.gizmoLocal)
   a.multiSnap = j{"multisurfaceSnap"}.getBool(a.multiSnap)
   a.uvView.height = clamp(j{"uvViewHeight"}.getFloat(a.uvView.height), MinUvViewH, MaxUvViewH).float32
@@ -2563,8 +2633,9 @@ proc saveLayout*(a: App) =
       "soundGroupsOpen": a.soundOpen.toSeq.mapIt($it), "soundUsedOnly": a.soundUsedOnly,
       "flySpeed": a.flySpeed, "renderMode": $a.opts.mode,
       "realtimePreview": a.previewParts.toSeq.mapIt($it),
-      "gizmos": a.showGizmos, "gizmosHidden": a.gizmoHidden.toSeq.sorted, "ratioLocks": a.ratioLocks.toSeq.sorted, "decalsUnlit": a.opts.decalsUnlit,
-      "uvLock": a.uvLock, "groupShapes": a.shapeGroup, "gizmoLocal": a.gizmoLocal, "multisurfaceSnap": a.multiSnap, "uvViewHeight": a.uvView.height, "uvGrid": a.uvView.grid,
+      "gizmos": a.showGizmos, "gizmosHidden": a.gizmoHidden.toSeq.sorted, "ratioLocks": a.ratioLocks.toSeq.sorted,
+      "toolBarColumns": a.toolBarColumns, "toolBarHidden": a.toolBarHidden, "toolBarButton": a.toolBarButton, "decalsUnlit": a.opts.decalsUnlit,
+      "uvLock": a.uvLock, "groupShapes": a.shapeGroup, "spinInnerInvisible": a.spinInner, "gizmoLocal": a.gizmoLocal, "multisurfaceSnap": a.multiSnap, "uvViewHeight": a.uvView.height, "uvGrid": a.uvView.grid,
       "editorOnly": a.showEditorOnly, "editorOnlyParts": a.editorOnlyParts.toSeq.mapIt($it),
       "notesRange": a.notesRange, "photoKonokoGeneric": not a.photoNoKonoko,
       "realtimeSoundVolume": a.previewSoundVolume, "realtimeMusicVolume": a.previewMusicVolume, "window": {"x": a.winPos.x, "y": a.winPos.y,
@@ -2827,6 +2898,25 @@ proc bakeLights*(a: App) =
   let bounced = if a.proj.bounces > 0: &" and {a.proj.bounces} bounce(s)" else: ""
   a.say &"Baked lighting from {lights.len} light(s){bounced}: {n} corner color(s) changed ({ms} ms)"
 
+proc setAutoBake*(a: App, on: bool) =
+  ## Bake automatically (Level properties' Lighting rows, the view header's
+  ## Bake Light menu), as an undo step; turned on, bakes what's not baked yet.
+  if a.proj == nil or a.proj.autoBake == on: return
+  let before = a.proj.projSettings
+  a.proj.autoBake = on
+  a.editProject(if on: "Turn On Automatic Baking" else: "Turn Off Automatic Baking", before)
+  if on and (a.bakeKey != a.lightingKey or (a.proj.autoBounce and a.indirectStale)):
+    a.bakeLights()   # one undo step to get back to
+
+proc setAutoBounce*(a: App, on: bool) =
+  ## Indirect light: Calculate automatically, as an undo step; turned on with
+  ## Bake automatically on, bakes the bounced light that's not baked yet.
+  if a.proj == nil or a.proj.autoBounce == on: return
+  let before = a.proj.projSettings
+  a.proj.autoBounce = on
+  a.editProject(if on: "Turn On Automatic Indirect Light" else: "Turn Off Automatic Indirect Light", before)
+  if on and a.proj.autoBake and a.indirectStale: a.bakeLights()   # one undo step to get back to
+
 proc bakeWaits*(a: App): bool =
   ## Automatic baking is on but won't run this frame: since it waits as long as
   ## the last bake took, a big level's bakes leave frames between them.
@@ -2839,6 +2929,9 @@ proc autoBake*(a: App) =
   ## reaches. No undo step: the lighting follows the edit that changed it. On
   ## big levels it waits as long as the last bake took.
   if a.proj == nil or a.geo == nil or not a.proj.autoBake: return
+  # Lights being dragged: once, when they are let go.
+  if a.drag.kind in {dkMove, dkGizmo, dkRotate} and a.drag.objs.len > 0 and
+      a.drag.objs.allIt(it.tag in LightTags): return
   let key = a.lightingKey
   let withBounce = a.proj.autoBounce
   if key == a.bakeKey and not (withBounce and a.indirectStale): return
@@ -2850,11 +2943,32 @@ proc autoBake*(a: App) =
   a.bakeKey = a.lightingKey
   if withBounce: a.bounceKey = a.bakeKey
 
+proc lockKey(a: App): Hash =
+  ## Which groups are open and what is inside them: the geometry is uploaded
+  ## again when it changes, to draw what's outside bluer.
+  result = hash(a.openGroups)
+  for g in a.openSet: result = result +% hash(g)
+
+var shownLockKey: Hash
+
+proc geometryStale*(a: App): bool =
+  a.geo != nil and (a.rend.geometryVersion != a.geo.version or a.lockKey != shownLockKey)
+
 proc refreshGeometry*(a: App) =
   if a.geo == nil: return
   let app = a
+  shownLockKey = a.lockKey
+  var locked: proc(fi: int): bool = nil
+  if a.openGroups.len > 0:
+    # TrenchBroom draws what the open group locks bluer.
+    var lockedCodes: HashSet[int32]
+    for o in a.objects:
+      if o.objectCode != -1 and a.groupLocked(a.objGroup(o)): lockedCodes.incl o.objectCode
+    locked = proc(fi: int): bool =
+      let f = app.geo.faces[fi]
+      if f.objectId == -1: app.groupLocked(app.pieceGroup(f.piece)) else: f.objectId in lockedCodes
   a.rend.setGeometry(a.geo, proc(n: string): string = app.textureFile(n),
-                     proc(fi: int): bool = not app.faceVisible(fi))
+                     proc(fi: int): bool = not app.faceVisible(fi), locked)
 
 proc updateWindowTitle*(a: App) =
   ## "<title> (<folder>) - Catwalk": the folder tells copies of one level apart.
@@ -2881,6 +2995,9 @@ proc loadProject*(a: App, p: Project) =
   inc objEpoch
   a.rend.clearAll()
   a.proj = p
+  a.previewDormant = p.preview or (not p.scratch and p.levelNumber in OriginalLevels)
+  a.placedEvents = p.placedParticleEvents
+  a.soundBadgeCache.clear()
   openSoundsDir = p.soundsDir
   decalDirs = (p.classesDir, particleCacheDir() / "classes")
   forgetDecalClasses()
@@ -3031,7 +3148,9 @@ proc writeProjectFiles(a: App): int =
   a.saveGroups(a.proj.dir)
   if a.saveCollections(a.proj.dir): inc n
   if a.saveHiddenState(a.proj.dir): inc n
-  n += a.scripts.saveAll
+  let scriptsSaved = a.scripts.saveAll
+  n += scriptsSaved
+  if scriptsSaved > 0: a.placedEvents = a.proj.placedParticleEvents
   a.proj.save()
   n
 
@@ -4287,6 +4406,21 @@ proc inwardFind*(a: App, faces: seq[int]): tuple[faces: seq[int], left, unaligne
   for fi in faces:
     if check.isInward(fi): found.add fi
   a.linkedInward(check, found)
+
+proc hideInnerFaces*(a: App, pieces: seq[int32]): tuple[made, left: int] =
+  ## Spin extrude's Inner faces invisible, once its brushes are in (the push
+  ## has copied them into every linked copy): of the new pieces' faces and
+  ## the faces they cover (the ones they were spun from, a rail's end they
+  ## meet: inwardfaces.touchedFaces), the ones nobody sees get the Invisible
+  ## flag, every linked copy alike (linkedInward), in the same undo step.
+  if a.geo == nil or a.undoStack.len == 0: return
+  let (found, left, _) = a.inwardFind(a.geo.touchedFaces(pieces))
+  result.left = left
+  result.made = a.geo.applyInward(found, iaInvisible)
+  if result.made > 0:
+    # Every copy changed alike: nothing for the next sync to copy.
+    a.storeLinkSigs()
+    a.undoStack[^1].geoAfter = a.geo.clone
 
 proc inwardFaces*(a: App, faces: seq[int], action: InwardAction, label = "Inward Faces"): int =
   ## Run > Add-Ons > Inward Faces (and MCP inward_faces): of faces, the ones

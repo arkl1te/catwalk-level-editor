@@ -152,7 +152,9 @@ Hiding or showing is an unsaved change, so Build (which saves first) always sees
   the way it faces and is refused when part of it would turn backward. Side textures run
   on around the bend: a corner's UV is the neighbour face's at its start, plus that
   face's UV gradient along the way the corner set off times the arc it travelled, so
-  segments and the source piece meet without seams.
+  segments and the source piece meet without seams. Inner faces invisible (the strip's
+  eye button, layout.json `spinInnerInvisible`) runs Inward Faces on what the spin made
+  once it's pushed (see Inward Faces).
 - Trigger volume boxes are drawn from Position to Position + Size, turned with the
   object; the game's exact reading of Size isn't confirmed.
 - Build writes every coordinate within 0.001 of the 1/8 grid on it (geometry.nim
@@ -664,7 +666,7 @@ doors matched their frames. Dialog with libei clicks and typing. Not run in the 
 
 Faces nobody can see, because the space just in front of them is inside a solid (the
 sides where two brushes touch, a brush buried in another, a model's parts sunk into
-each other), get the Invisible flag or are removed. inwardfaces.nim finds them; three
+each other), get the Invisible flag or are removed. inwardfaces.nim finds them; four
 places use it:
 
 - Run > Add-Ons > Inward Faces (panels.drawInwardFaces, appstate.inwardFaces; MCP
@@ -679,19 +681,31 @@ places use it:
   hide them); Files only removes them (an OBJ has no Invisible flag) and writes
   `<name>_noinward.obj` (inwardFilesJob, withoutInwardPolys: a polygon goes when all of
   its triangles are inward).
+- Spin extrude's Inner faces invisible (viewtools.applySpin, appstate.hideInnerFaces):
+  after the push (which has copied the brushes into every linked copy), on
+  touchedFaces: the new pieces' faces and every other face with a part in or on one of
+  them (the faces they were spun from, a rail's end the last segment meets). Invisible
+  only, linked copies alike, merged into the spin's undo step (storeLinkSigs, then the
+  step's geoAfter).
 
 Candidates: the level's own faces (objectId -1), not Ghost, door frames, markers or
 hidden pieces' faces. Solids, the things that hide a face:
 
 - Brushes (Piece.brush: closed and convex), exact. The face is clipped by every brush
-  near it (planes grown by Tol 0.002); a part inside one, at least MinDepth 0.01 deep at
-  Probe 0.05 in front of the face, is hidden. The face is inward when nothing wider than
-  MinWidth 0.005 (2 * area / perimeter) is left: cutting along a grown side leaves
-  Tol-wide strips where two solids meet, and a 0.02 strip showed in the views as a dashed
-  line. A face cut into more than MaxFrags 4000 bits is kept (a ground under ~1500
-  brushes took 11 s). A cheap pass first: the face's center and corners (5% in) must be
-  covered at depth -Probe, so faces whose center lies on a seam between two solids still
-  pass it.
+  near it (sides grown by Tol 0.002, plus bevels); a part inside one is hidden unless
+  it lies on one of the brush's sides that faces the way the face does (inFront: the
+  brush behind it, back to back; only a side within 0.8° of parallel counts). No probe
+  in front of the face: a spin's wedge segments are thinner than any probe near the
+  axis, and the old 0.05 probe left a strip there on every cap. Bevels: a plane along
+  each sharp edge (sides meeting at under 60°) facing out between them, since growing
+  the sides moves such an edge out by Tol / sin(half the angle), 0.04 past the axis for
+  a 5.6° wedge. The face is inward when nothing wider than MinWidth 0.005
+  (2 * area / perimeter) is left: cutting along a grown side leaves Tol-wide strips
+  where two solids meet, and a 0.02 strip showed in the views as a dashed line. A face
+  cut into more than MaxFrags 4000 bits is kept (a ground under ~1500 brushes took
+  11 s). A cheap pass first: the face's center and corners (5% in), Probe 0.05 in front,
+  must be within Probe of a solid, so faces whose center lies on a seam between two
+  solids still pass it.
 - Closed meshes: any other faces joined at their edges into a closed surface (union-find
   over edges; where more than two faces share an edge they pair by angle around it, so
   two touching boxes stay two meshes). What the brushes leave is sampled every 1 unit and
@@ -699,10 +713,17 @@ hidden pieces' faces. Solids, the things that hide a face:
   parity, the majority of three rays; triangles in an X/Z grid).
 - Not solids: Invisible, Transparent, Ghost, door frame and scripted faces, objects'
   faces (doors move), hidden pieces. A face is never hidden by its own piece or mesh.
-- settle: a brush with Invisible sides (from an earlier run) stays a solid while each of
-  those sides is itself hidden by the other solids, a greatest fixed point (all on, a
-  brush turned off when one of its Invisible sides isn't hidden, until nothing changes).
-  Without it a second run left alone what the first had made possible.
+- A brush with Invisible sides is a solid while one of its sides is drawn: an Invisible
+  side is taken as one nobody looks through (a floor's bottom over the void, a wall's
+  back, the sides an earlier run hid). Before, any Invisible side that could be seen
+  turned the brush off, and the spin's segments, each hidden by the next, went off one
+  after another: Lab Island's spins had their outer walls or bottoms made Invisible and
+  the add-on found none of their caps. The cost: a face seen only through a face made
+  Invisible by hand can get hidden too (377 of the 13654 more Lab Island now gives).
+- settle, for brushes Invisible all round (clips, blockers, ones buried on every side):
+  a solid while each of its sides is itself hidden by the other solids, a greatest fixed
+  point (all on, a brush turned off when one of its sides isn't hidden, until nothing
+  changes). A clip brush in the open hides nothing.
 
 Remove keeps the pieces' numbers and makes a piece that lost a face stop being a brush
 (it's open now); Invisible pieces stay brushes. Lab Island with LevelTwo.map: ~1.1 s to
@@ -730,6 +751,20 @@ Island + LevelTwo.map: 15249 faces made Invisible, six views compared before and
 ray through every changed pixel: none of the flagged faces is the first thing it hits.
 TrenchBroom import with the add-on is one undo step; sunk.obj as furniture and as level
 geometry, both actions; both dialogs with libei clicks and typing. Not run in the game.
+
+Spins (2026-12-09, tmp/inwardspin): on the user's Lab Island the six spin groups' faces
+lying face to face with another of the same spin are all found (one 16-segment strip
+Invisible all round is see-through, so the faces against it rightly stay). Whole level:
+19015 inward against 5361 before, none of the old ones lost; v3.nim casts 64 rays from
+the center and corners of each of the 13654 new ones (after flagging): 13277 blocked
+every way, 377 seen only through a face that was Invisible before, none seen otherwise.
+tmp/inward/t.nim now 31 cases (one Invisible side, a wedge spin meeting a rail: 34 inner
+faces, touchedFaces). Rig tmp/inwardspin/rig (nested KWin cw-inspin, MCP 47498): a 2x2
+rail spun 90° in 16 segments onto a second rail gives 264 inner faces with the toggle
+(256 of the spin, the 4 it turned from, the 4 of the rail it meets), the add-on then
+finds only the rails' own 16; one undo gives the rails' faces and points back as they were, redo the 264.
+In a linked copy (its duplicate 60 units away): 516 changed, 256 in each copy, the 4 end
+caps that meet the rail in one copy only left alone; a later edit leaves both alone.
 
 ## Logs and crash reports
 

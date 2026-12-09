@@ -8,7 +8,8 @@
 ## Solids are what hides a face for good:
 ## - brushes (Piece.brush, closed and convex): exact. The face is cut by each
 ##   brush near it; what lies in or on the brush with the brush in front of it
-##   is hidden, and the face is inward when nothing else is left.
+##   (not on one of its sides facing the way the face does) is hidden, and the
+##   face is inward when nothing else is left.
 ## - closed meshes (any other faces that, joined at their edges, enclose a
 ##   space with every edge used once each way): what the brushes leave is
 ##   sampled, every Spacing units and along its edges, and is hidden when each
@@ -17,6 +18,13 @@
 ## Transparent, Ghost and door frame faces, faces with a script id (scripts
 ## can hide them), objects' faces (doors move) and hidden pieces' (they aren't
 ## built). A face is never hidden by its own piece or mesh.
+##
+## A brush with Invisible sides is still a solid while one of its sides is
+## drawn: an Invisible side is one nobody looks through (the bottom of a
+## floor over the void, a wall's back, the sides an earlier run hid: the
+## segments of a spin extrude hide each other's ends). One that is Invisible
+## all round (clip and blocker brushes) is a solid only while each of its
+## sides is hidden by the others (settle).
 
 import std/[math, tables, sets, sequtils, strutils, os, strformat, algorithm]
 import vmath
@@ -39,11 +47,12 @@ type
     lo, hi: Vec3
     piece: int32                 ## Brush: its piece; mesh: -1.
     mesh: int32                  ## Mesh: its number (faces' meshOf); brush: -1.
-    planes: seq[Plane]           ## Brush.
+    planes: seq[Plane]           ## Brush: its sides...
+    clip: seq[Plane]             ## ...and bevels: what a face is cut by (bevels).
     tris: seq[array[3, Vec3]]    ## Mesh.
     cells: Table[(int32, int32), seq[int32]]   ## Mesh: triangles by X/Z cell.
     cell: float32
-    unseen: seq[int]             ## Brush: its Invisible sides...
+    unseen: seq[int]             ## Brush Invisible all round: its sides...
     off: bool                    ## ...one of which isn't hidden: not a solid.
 
   Finder = object
@@ -55,12 +64,13 @@ type
 const
   Tol = 0.002'f32        ## How near a brush's side counts as on it (float noise).
   Probe = 0.05'f32       ## How far in front of a face its front is looked at.
-  MinDepth = 0.01'f32    ## How far inside a brush the front has to be.
+  MinDepth = 0.01'f32    ## How far inside a closed mesh or brush a sample's front has to be.
   MinArea = 1e-3'f32     ## Faces with less area are left alone.
   MinWidth = 0.005'f32   ## Thinner bits of a face are float noise: wider ones are seen
                          ## (a 0.02-wide strip along a seam showed as a dashed line).
                          ## Over twice Tol: cutting along a brush's grown side leaves
                          ## Tol-wide strips where two solids meet.
+  Parallel = 0.9999'f32  ## A brush's side this near the face's direction is its plane (0.8°).
   Spacing = 1.0'f32      ## Oni units between samples against closed meshes.
   MaxSteps = 24          ## At most this many samples along a triangle's side.
   MaxFrags = 4000        ## A face cut into more bits than this is kept (seen): a ground
@@ -126,6 +136,32 @@ proc ekey(g: Geometry, v: int32): (int32, int32, int32) =
   let p = g.points[v]
   (int32(round(p.x * 64)), int32(round(p.y * 64)), int32(round(p.z * 64)))
 
+proc bevels(g: Geometry, faces: seq[int], planes: seq[Plane]): seq[Plane] =
+  ## A brush's sides, then a plane along each of its sharp edges (sides
+  ## meeting at under 60°), facing out between the two: cut by the sides
+  ## grown by Tol, such an edge moves out by Tol / sin(half its angle) (a
+  ## spin's wedges reached 0.04 past the axis); the bevel keeps it within Tol
+  ## (Quake's bevel planes).
+  result = planes
+  var byEdge: Table[((int32, int32, int32), (int32, int32, int32)), Vec3]
+  for fi in faces:
+    let f = g.faces[fi]
+    let n = g.normal(f)
+    for k in 0 ..< f.verts.len:
+      let v = f.verts[k]
+      let (kp, kq) = (g.ekey(v), g.ekey(f.verts[(k + 1) mod f.verts.len]))
+      if kp == kq: continue
+      let key = if kp < kq: (kp, kq) else: (kq, kp)
+      if key notin byEdge:
+        byEdge[key] = n
+        continue
+      let m = byEdge[key]
+      if n.dot(m) >= -0.5: continue
+      let b = n + m
+      if b.length < 1e-4: continue
+      let bn = b.normalize
+      result.add Plane(n: bn, d: bn.dot(g.points[v]))
+
 proc depth(planes: seq[Plane], p: Vec3): float32 =
   result = Inf.float32
   for pl in planes: result = min(result, -pl.dist(p))
@@ -189,8 +225,11 @@ proc finder(g: Geometry): Finder =
       for fi in faces:
         for v in g.faces[fi].verts: pts.add g.points[v]
       let (lo, hi) = bounds(pts)
-      result.solids.add Solid(lo: lo, hi: hi, piece: pc.int32, mesh: -1, planes: g.brushPlanes(faces)[0],
-                              unseen: faces.filterIt(g.faces[it].invisibleSide))
+      let drawn = faces.anyIt(g.faces[it].blocksSight)
+      let planes = g.brushPlanes(faces)[0]
+      result.solids.add Solid(lo: lo, hi: hi, piece: pc.int32, mesh: -1, planes: planes,
+                              clip: g.bevels(faces, planes),
+                              unseen: (if drawn: @[] else: faces))
     else:
       for fi in faces:
         if g.faces[fi].blocksSight: loose.add fi
@@ -309,6 +348,17 @@ proc samples(poly: seq[Vec3]): seq[Vec3] =
         p = p + (c - p) * 0.01
         result.add p
 
+proc inFront(planes: seq[Plane], poly: seq[Vec3], n: Vec3): bool =
+  ## Whether a convex solid holding poly (in it or on its sides) lies in front
+  ## of it: always, unless poly lies on one of its sides that faces the way
+  ## poly does (the solid behind it, back to back). Exact, however thin the
+  ## solid is (a spin's wedges are next to nothing at the axis: a sliver there
+  ## is within Tol of the far side too, which is only turned a few degrees,
+  ## so only a side as good as parallel counts).
+  for pl in planes:
+    if pl.n.dot(n) > Parallel and poly.allIt(pl.dist(it) >= -2 * Tol): return false
+  true
+
 proc covered(fd: Finder, near: seq[int32], piece, own: int32, q: Vec3, minDepth: float32): bool =
   ## Whether q is inside one of the near solids other than the face's own
   ## (brushes: at least minDepth in).
@@ -343,13 +393,13 @@ proc hidden(fd: Finder, g: Geometry, fi: int): bool =
     var next: seq[seq[Vec3]]
     for fr in frags:
       var inside = fr
-      for pl in s.planes:
+      for pl in s.clip:
         let grown = Plane(n: pl.n, d: pl.d + Tol)
         let outside = clipKeep(inside, grown, front = true)
         if not thin(outside): next.add outside
         inside = clipKeep(inside, grown, front = false)
         if inside.len < 3: break
-      if not thin(inside) and depth(s.planes, center(inside) + n * Probe) < MinDepth:
+      if not thin(inside) and not inFront(s.planes, inside, n):
         next.add inside
     frags = next
     if frags.len == 0: return true
@@ -365,11 +415,11 @@ proc hidden(fd: Finder, g: Geometry, fi: int): bool =
   true
 
 proc settle(fd: var Finder, g: Geometry) =
-  ## Brushes with Invisible sides (a run of the add-on made them, or they
-  ## were so) stay solids while each of those sides is hidden by the other
-  ## solids: two brushes whose touching sides are both Invisible still close
-  ## the space between them. Starting from all, a brush with a side that
-  ## isn't hidden stops being one, until none changes.
+  ## Brushes Invisible all round (clip and blocker brushes, or ones an
+  ## earlier run hid on every side) stay solids while each of their sides is
+  ## hidden by the other solids: a brush buried among others still closes the
+  ## space it fills. Starting from all, one with a side that isn't hidden
+  ## stops being one, until none changes.
   var changed = true
   var rounds = 0
   while changed and rounds < 64:
@@ -404,6 +454,39 @@ proc isInward*(c: InwardCheck, fi: int): bool =
   if fi in c.known: return c.known[fi]
   result = c.g.candidate(c.g.faces[fi]) and c.fd.hidden(c.g, fi)
   c.known[fi] = result
+
+proc touchedFaces*(g: Geometry, pieces: openArray[int32]): seq[int] =
+  ## The faces of pieces (brushes) and the other faces of the level that have
+  ## some of themselves in or on one of those brushes: the ones the brushes
+  ## can have hidden (a spin's segments, the faces they were turned from, the
+  ## end of a rail one meets).
+  let ps = toHashSet(pieces)
+  var byPiece: Table[int32, seq[int]]
+  for fi, f in g.faces:
+    if f.piece in ps: byPiece.mgetOrPut(f.piece, @[]).add fi
+  var brushes: seq[(seq[Plane], Vec3, Vec3)]
+  for pc, faces in byPiece:
+    result.add faces
+    if pc < 0 or pc >= g.pieces.len or not g.pieces[pc].brush: continue
+    var pts: seq[Vec3]
+    for fi in faces:
+      for v in g.faces[fi].verts: pts.add g.points[v]
+    let (lo, hi) = bounds(pts)
+    brushes.add (g.bevels(faces, g.brushPlanes(faces)[0]), lo - vec3(Tol), hi + vec3(Tol))
+  for fi, f in g.faces:
+    if f.piece in ps or f.verts.len < 3: continue
+    let poly = f.verts.mapIt(g.points[it])
+    let (lo, hi) = bounds(poly)
+    for (planes, blo, bhi) in brushes:
+      if hi.x < blo.x or hi.y < blo.y or hi.z < blo.z or lo.x > bhi.x or lo.y > bhi.y or lo.z > bhi.z:
+        continue
+      var inside = poly
+      for pl in planes:
+        inside = clipKeep(inside, Plane(n: pl.n, d: pl.d + Tol), front = false)
+        if inside.len < 3: break
+      if inside.len >= 3 and not thin(inside):
+        result.add fi
+        break
 
 proc findInwardFaces*(g: Geometry, faces: seq[int]): seq[int] =
   ## Of faces, the ones nobody can see (see the top of the file).

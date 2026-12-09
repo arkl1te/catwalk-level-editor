@@ -30,6 +30,9 @@ const
   GizmoSquareFrom = 0.2'f32   ## Plane squares span this much of an arrow's length...
   GizmoSquareTo = 0.5'f32     ## ...along both of their axes.
   HandleCol = [247'u8, 230, 59, 255]   ## TrenchBroom's handle color (render/Colors/Handle).
+  LockedEdgeCol = [33'u8, 77, 255, 255]   ## TrenchBroom's locked edges (render/Colors/Locked edges):
+                                         ## objects outside the open group.
+  LockedFaceTint = vec4(0.85, 0.85, 1, 1)  ## TrenchBroom's locked faces: their models.
 
 type
   Mods* = tuple[c, s, al: bool]
@@ -1349,10 +1352,15 @@ proc buildOverlays*(a: App) =
     forgetDecalClasses()   # A class may have been edited into or out of being a decal.
   # Decals find their walls a few a frame: a level with many stays smooth while editing.
   var decalBudget = 8
+  let groupOpen = a.openGroups.len > 0
   for o in a.objects:
     if not a.visible(o): continue
     let ol = a.objLook(o)
-    let l = ol.look
+    var l = ol.look
+    # Outside the open group: TrenchBroom's locked look (bounds in its locked
+    # edge blue, models tinted bluer, no direction arrows).
+    let outside = groupOpen and a.groupLocked(a.objGroup(o))
+    if outside: l.col = LockedEdgeCol
     let k = o.lookCorners(ol)
     # Objects with a model show it inside a plain box, like TrenchBroom.
     let (hasModel, model) = (ol.hasModel, ol.model)
@@ -1363,7 +1371,7 @@ proc buildOverlays*(a: App) =
       for part in model.parts:
         r.modelInstances.add ModelInstance(path: model.path, base: libraryDir(), noPhoto: noPhoto,
           transform: cast[M4](t * part),
-          tint: (if o.selected: vec4(1, 0.6, 0.6, 1) else: vec4(1, 1, 1, 1)),
+          tint: (if o.selected: vec4(1, 0.6, 0.6, 1) elif outside: LockedFaceTint else: vec4(1, 1, 1, 1)),
           wire: (if o.selected: sel(rgba(255, 110, 110, 200)) else: [l.col[0], l.col[1], l.col[2], 120'u8]))
     if a.opts.models and o.tag == "CONS":
       # The screen, showing the texture of the console's starting state.
@@ -1371,7 +1379,7 @@ proc buildOverlays*(a: App) =
       if hasScreen:
         r.modelInstances.add ModelInstance(path: screen, base: libraryDir(), image: image,
           transform: cast[M4](objectMatrix(o.pos, o.rot)),
-          tint: (if o.selected: vec4(1, 0.6, 0.6, 1) else: vec4(1, 1, 1, 1)),
+          tint: (if o.selected: vec4(1, 0.6, 0.6, 1) elif outside: LockedFaceTint else: vec4(1, 1, 1, 1)),
           wire: [l.col[0], l.col[1], l.col[2], 120'u8])
     if not a.entityGizmo(o): continue
     if o.tag == DirLightTag:
@@ -1405,7 +1413,7 @@ proc buildOverlays*(a: App) =
     else:
       if not hasModel: r.tris.solidBox(k, [l.col[0], l.col[1], l.col[2], 70'u8])
       r.lines.wireBox(k, (if hasModel: [l.col[0], l.col[1], l.col[2], 150'u8] else: l.col))
-    if a.showDirections and (o.selected or not o.isDecal):   # an arrow out of the wall covers it too
+    if a.showDirections and not outside and (o.selected or not o.isDecal):   # an arrow out of the wall covers it too
       let (points, dir) = if o.tag in [SpotLightTag, DirLightTag]: (true, o.lightDir) else: o.pointing
       if points:
         let base = if o.tag == "PART": objectMatrix(o.pos, o.rot) * vec3(0, l.lift, 0)
@@ -1618,7 +1626,7 @@ let filterEpoch = epochTime()   ## The texture filters' clock starts with Catwal
 proc drawViews*(a: App) =
   let s = a.sk.uiScale
   let fb = a.window.size
-  if a.geo != nil and a.rend.geometryVersion != a.geo.version: a.refreshGeometry()
+  if a.geometryStale: a.refreshGeometry()
   if a.geo != nil: a.rend.setLiveColors(a.geo, float32(epochTime() - a.realtimeStart),
                                          a.realtime and ppLights in a.previewParts)
   a.buildOverlays()
@@ -1800,6 +1808,22 @@ proc partsOutline(a: App, r: Rect, on, all: bool) =
   if all: a.ui.roundedBorder(r, colAccent, 2, 2)
   else: a.ui.dashedBorder(r, colAccent, 4, 3, 2)
 
+const PanesButtonW = 50'f32   ## A view header's pane layouts dropdown.
+
+proc layoutCells*(layout: PaneLayout, r: Rect): seq[Rect] =
+  ## The panes of layout drawn small inside r, in view order (as layoutViews
+  ## places them), with a 2 px gap between them.
+  let lw = floor(r.w * 0.55)
+  let th = floor(r.h * 0.5)
+  case layout
+  of pl1: @[r]
+  of pl2: @[rect(r.x, r.y, lw - 1, r.h), rect(r.x + lw + 1, r.y, r.w - lw - 1, r.h)]
+  of pl3: @[rect(r.x, r.y, lw - 1, r.h), rect(r.x + lw + 1, r.y, r.w - lw - 1, th - 1),
+            rect(r.x + lw + 1, r.y + th + 1, r.w - lw - 1, r.h - th - 1)]
+  of pl4: @[rect(r.x, r.y, lw - 1, th - 1), rect(r.x + lw + 1, r.y, r.w - lw - 1, th - 1),
+            rect(r.x, r.y + th + 1, lw - 1, r.h - th - 1),
+            rect(r.x + lw + 1, r.y + th + 1, r.w - lw - 1, r.h - th - 1)]
+
 proc drawViewHeader(a: App, vi: int, h: Rect, hot: bool) =
   ## The view's name (and the 3D render mode), then, like UnrealEd's viewport
   ## bar: Realtime preview, Gizmos, Editor-only, the view kind (Top, Front, Side, Perspective) and
@@ -1817,6 +1841,10 @@ proc drawViewHeader(a: App, vi: int, h: Rect, hot: bool) =
   for k in ViewKind: titleW = max(titleW, ui.textSize($k).x)
   var x = h.x + 8 + titleW + 12
   let bw = 36'f32
+  # Overlays and the pane layouts keep the header's right end at any width;
+  # the rest is cut off before them.
+  let fixedX = max(h.x, h.x + h.w - 4 - (bw + 4 + PanesButtonW))
+  ui.pushClip(rect(h.x, h.y, max(0'f32, fixedX - 4 - h.x), h.h))
   proc next(): Rect =
     result = rect(x, h.y + 3, bw, h.h - 6)
     x += bw + 4
@@ -1882,9 +1910,13 @@ proc drawViewHeader(a: App, vi: int, h: Rect, hot: bool) =
       else: "Wireframe: edges only. Press again for Lit Wireframe: edges in their vertex lighting colors"
     if a.headerButton(next(), (if isAlt: altIcon else: icon), mode in [m, alt], tip, isAlt):
       a.opts.mode = if mode == m: alt elif mode == alt: m else: m
+  # On the right (after the render modes when the view is narrow): Take Photo
+  # (3D views) and Bake Light, then Overlays and the pane layouts.
+  let bakeW = ui.textSize("Bake Light").x + 20
+  let rightW = (if kind == vk3D: bw + 4 else: 0'f32) + bakeW + 4
+  x = max(x + 7, fixedX - rightW)
   if kind == vk3D:
-    # Take Photo, on the right (after the render modes when the view is narrow).
-    let pr = rect(max(x + 7, h.x + h.w - 4 - bw), h.y + 3, bw, h.h - 6)
+    let pr = next()
     let photoClicked = a.headerButton(pr, "camera", false,
                       "Take Photo: this view as the game draws it (no grid, selection, gizmos or " &
                       "editor-only faces), saved as the project's preview.png. Build puts it next to " &
@@ -1899,12 +1931,95 @@ proc drawViewHeader(a: App, vi: int, h: Rect, hot: bool) =
     elif a.proj != nil and ui.hover(pr) and ui.pressed(MouseRight):
       a.ctx = CtxMenu(pos: ui.mouse, view: -1, face: -1, photo: true)
       a.menuSys.openContext(ui.mouse)
+  # Bake Light: solid outline while it bakes automatically with the indirect
+  # light, dashed without it, none while only the button bakes.
+  let br = rect(x, h.y + 3, bakeW, h.h - 6)
+  x += bakeW + 4
+  let canBake = a.proj != nil and a.geo != nil
+  let auto = a.proj != nil and a.proj.autoBake
+  let stale = canBake and (a.bakeKey != a.lightingKey or a.indirectStale)
+  let bakeTip = (if a.proj == nil: "Bake Light: no level open"
+                 elif a.geo == nil: "Bake Light: this project has no editable geometry to light"
+                 else: "Bake Light: works out every corner's vertex lighting again, bounced light included (" &
+                       (if stale: "not baked since the last change" else: "baked") & "). Right click to " &
+                       "bake automatically, and whether automatic bakes do the indirect light too")
+  if canBake:
+    # Blue while there's something to bake, as Level properties' Bake light.
+    let primary = if auto: a.indirectStale and not a.proj.autoBounce else: stale
+    let hov = ui.hover(br)
+    let down = hov and ui.down()
+    ui.roundedRect(br, (if primary: (if hov: colAccentHover else: colAccent)
+                        elif down: colPressed elif hov: colHover else: colPanelRaised), 2)
+    if not primary: ui.roundedBorder(br, colBorder, 2)
+    a.partsOutline(br, auto, a.proj.autoBounce)
+    ui.textIn("Bake Light", br, if primary: colOnAccent else: colText, h = CenterAlign)
+    if hov and ui.pressed():
+      ui.consumeClick()
+      a.bakeLights()
+    elif hov and ui.pressed(MouseRight):
+      a.ctx = CtxMenu(pos: ui.mouse, view: -1, face: -1, bake: true)
+      a.menuSys.openContext(ui.mouse)
+  else:
+    ui.textIn("Bake Light", br, colTextDisabled, h = CenterAlign)
+  ui.tip(br, bakeTip)
+  ui.popClip()
+  # Overlays: its popover (panels.nim drawOverlays) opens under this button,
+  # drawn by the panels from the next frame on.
+  x = fixedX
+  let ov = next()
+  let ovOpen = a.overlaysOpen and a.overlaysView == vi
+  if a.headerButton(ov, "overlays", ovOpen, "Overlays: the grid's color, opacity and thickness, " &
+                    "and entity directions"):
+    a.overlaysOpen = not ovOpen
+    a.overlaysView = vi
+  if a.overlaysOpen and a.overlaysView == vi:
+    a.overlaysAnchor = ov
+    a.overlaysAnchorFrame = a.frameNo
+  # The pane layouts: a drawing of the current one, a menu of all of them.
+  let pr = rect(x, h.y + 3, PanesButtonW, h.h - 6)
+  x += PanesButtonW + 4
+  let hov = ui.hover(pr)
+  if hov: ui.roundedRect(pr, colHover, 2)
+  let col = if hov: colWhite else: colTextDim
+  let shown = if a.maximized >= 0: pl1 else: a.layout
+  let cells = rect(pr.x + 8, floor(pr.y + pr.h / 2 - 8), 24, 16)
+  for i, c in layoutCells(shown, cells):
+    let v = if a.maximized >= 0: a.maximized else: i
+    if a.views[v].cam.kind == vk3D: ui.rect(c, col)
+    else: ui.border(c, col)
+  ui.icon("expand16", vec2(pr.x + pr.w - 11, pr.y + pr.h / 2), col)
+  ui.tip(pr, "Pane layouts: " & (if a.maximized >= 0: "a view maximized" else: $a.layout) &
+             ". Click to choose one, or to maximize the current view")
+  if hov and ui.pressed():
+    ui.consumeClick()
+    a.ctx = CtxMenu(pos: vec2(pr.x, pr.y + pr.h), view: -1, face: -1, panes: true)
+    a.menuSys.openContext(vec2(pr.x, pr.y + pr.h))
   ui.popClip()
 
 const
   NotesRangeHidden = 120'f32    ## How far an object's Notes show when a surface is in front
                                 ## of them (no farther than a.notesRange, the menu's bar).
   NotesMax = 48                 ## Most notes drawn at once (the nearest).
+
+proc drawSoundAreas(a: App, vi: int) =
+  ## Sound effect on: a note over each Sound object, its sound named on hover.
+  ## In the 3D view only near ones that a wall doesn't hide, but selected ones.
+  let ui = a.ui
+  let body = a.views[vi].viewBody
+  let cam = a.views[vi].cam
+  for o in a.objects:
+    if o.tag != "SNDG" or not a.visible(o) or not a.entityGizmo(o): continue
+    let (box, lo, hi) = o.extentBox
+    let center = if box: (lo + hi) / 2 else: o.pos
+    let (ok, p) = a.toScreen(vi, center)
+    if not ok or not p.inside(body): continue
+    if cam.kind == vk3D and not o.selected and
+       ((center - cam.pos).length > a.notesRange or a.hiddenFrom(center, cam.pos, o.objectCode)): continue
+    let badge = rect(floor(p.x - 12), floor(p.y - 28), 24, 24)
+    ui.roundedRect(badge, colPanel, 4)
+    ui.roundedBorder(badge, if o.selected: colAccent else: colBorder, 4)
+    ui.icon("music20", badge.xy + badge.wh / 2, colWhite)
+    ui.tip(badge, "Sound area: " & o.node.xpath("OSD/Class").str)
 
 proc drawNotes(a: App, vi: int) =
   ## Objects' Notes floating over them in the 3D view, nearest on top.
@@ -2202,6 +2317,7 @@ proc drawViewOverlays*(a: App) =
         if n > 300: break
     else:
       a.drawNotes(i)
+    if a.soundEffectsOn: a.drawSoundAreas(i)
     ui.popClip()
   if a.drag.kind in {dkBox, dkSelRect}:
     let v = a.views[a.drag.view]
@@ -2226,6 +2342,124 @@ proc particlePanelRect*(a: App): Rect =
   let (w, h) = (3 * 36 + 2 * 4 + 12 + 12'f32, 38 + 12'f32)
   if b.w < w + 24 or b.h < h + 24: return
   rect(b.x + b.w - w - 12, b.y + b.h - h - 12, w, h)
+
+const
+  ToolBarPad* = 5'f32
+  ToolBarGap* = 2'f32        ## Between its buttons.
+  ToolBarMaxCols* = 3
+  ToolBarDefaultButton* = 28 ## Its buttons' side, as dragged by its bottom edge:
+  ToolBarMinButton* = 24
+  ToolBarMaxButton* = 64
+  ToolBarSepH* = 8'f32       ## The separator between its first two groups.
+  ToolBarGrip* = 4'f32       ## How far past its edges they can be grabbed.
+
+proc toolBarLines(n, cols: int): int = (n + cols - 1) div cols
+
+proc toolBarLineCount(cols: int): int =
+  ## Its lines of buttons: four rows of three, one blank row after the third
+  ## and the fourth, a row of four toggles and the grid size's own row.
+  4 * toolBarLines(3, cols) + toolBarLines(4, cols) + 3
+
+proc toolBarSize*(cols, button: int): Vec2 =
+  ## The views' tool bar with cols buttons a row of side button (panels.nim
+  ## drawToolsBar), the separator under its first group included.
+  let step = button.float32 + ToolBarGap
+  vec2(2 * ToolBarPad + cols.float32 * step - ToolBarGap,
+       2 * ToolBarPad + toolBarLineCount(cols).float32 * step - ToolBarGap + ToolBarSepH)
+
+proc toolBarButtonFor*(cols: int, height: float32): int =
+  ## The button side whose bar is height tall (its bottom edge dragged there).
+  let step = (height - 2 * ToolBarPad + ToolBarGap - ToolBarSepH) / toolBarLineCount(cols).float32
+  clamp(int(round(step - ToolBarGap)), ToolBarMinButton, ToolBarMaxButton)
+
+const ToolRowH* = 32'f32   ## The floating tool options row (panels.nim drawToolOptions).
+
+proc toolRowBody*(a: App): Rect =
+  ## The view the tool options row floats in: the top-right one showing.
+  if a.proj == nil: return
+  var best = -1
+  for i in 0 .. 3:
+    let v = a.views[i].rect
+    if v.w < 2: continue
+    if best < 0: best = i
+    else:
+      let b = a.views[best].rect
+      if v.y < b.y - 1 or (v.y < b.y + 1 and v.x + v.w > b.x + b.w): best = i
+  if best >= 0: result = a.views[best].viewBody
+
+proc toolRowMaxW*(a: App): float32 =
+  ## The widest it may be: its view, 8 in from each side (the tool bar moves
+  ## down out of its way: toolBarTop).
+  let b = a.toolRowBody
+  if b.w > 0: result = max(0'f32, b.w - 16)
+
+proc toolRowRect*(a: App): Rect =
+  ## Anchored to its view's top-right corner, as wide as its controls were
+  ## last frame (no wider than toolRowMaxW).
+  let b = a.toolRowBody
+  if b.w <= 0: return
+  let w = min(if a.toolRowW > 0: a.toolRowW else: 480, a.toolRowMaxW)
+  rect(b.x + b.w - 8 - w, b.y + 8, w, ToolRowH)
+
+proc toolBarBody*(a: App): Rect =
+  ## The view the tool bar floats in: the first one showing.
+  if a.proj == nil: return
+  for i in 0 .. 3:
+    if a.views[i].rect.w >= 2: return a.views[i].viewBody
+
+proc toolBarCols*(a: App): int =
+  ## Buttons a row as drawn: the dragged ones while its right edge or corner
+  ## is dragged (0: it will hide), else 0 while hidden.
+  if a.splitDrag in ["toolbar.right", "toolbar.corner"]: a.toolBarDragCols
+  elif a.toolBarHidden: 0
+  else: a.toolBarColumns
+
+proc toolBarTop*(a: App): float32 =
+  ## Where the tool bar (or its arrow) starts: 8 under its view's top, or 8
+  ## under the tool options row when that reaches over it.
+  let b = a.toolBarBody
+  result = b.y + 8
+  let row = a.toolRowRect
+  if b.w <= 0 or row.w <= 0: return
+  let cols = a.toolBarCols
+  let want = if a.splitDrag in ["toolbar.bottom", "toolbar.corner"]: a.toolBarDragButton else: a.toolBarButton
+  let right = if cols > 0: b.x + 8 + toolBarSize(cols, want).x else: b.x + 16
+  if row.x < right + 8 and row.y < b.y + b.h and row.y + row.h > b.y: result = row.y + row.h + 8
+
+proc toolBarButtonSide*(a: App): int =
+  ## Its buttons' side as drawn: the set one (the dragged one while its
+  ## bottom edge or corner is dragged), smaller when the view is too short or
+  ## too narrow for it (down to ToolBarMinButton; the set one comes back as
+  ## the view grows).
+  result = if a.splitDrag in ["toolbar.bottom", "toolbar.corner"]: a.toolBarDragButton else: a.toolBarButton
+  let b = a.toolBarBody
+  if b.w <= 0: return
+  let cols = max(1, a.toolBarCols).float32
+  let lines = toolBarLineCount(max(1, a.toolBarCols)).float32
+  # 8 around it on each side (toolBarRect), from its top.
+  let room = b.y + b.h - 8 - a.toolBarTop
+  let byH = (room - 2 * ToolBarPad + ToolBarGap - ToolBarSepH) / lines - ToolBarGap
+  let byW = (b.w - 16 - 2 * ToolBarPad + ToolBarGap) / cols - ToolBarGap
+  result = clamp(int(floor(min(byH, byW))), ToolBarMinButton, result)
+
+proc toolBarRect*(a: App): Rect =
+  ## The tool bar, empty while hidden.
+  let b = a.toolBarBody
+  let cols = a.toolBarCols
+  if b.w <= 0 or cols <= 0: return
+  let s = toolBarSize(cols, a.toolBarButtonSide)
+  rect(b.x + 8, a.toolBarTop, s.x, s.y)
+
+proc toolBarRestoreRect*(a: App): Rect =
+  ## The arrow that shows the hidden tool bar again.
+  let b = a.toolBarBody
+  if b.w <= 0 or a.toolBarCols > 0: return
+  rect(b.x, a.toolBarTop, 16, 32)
+
+proc toolBarArea*(a: App): Rect =
+  ## What the views leave to the tool bar: it, its edge's grip, or its arrow.
+  let r = a.toolBarRect
+  if r.w > 0: rect(r.x, r.y, r.w + ToolBarGrip, r.h + ToolBarGrip) else: a.toolBarRestoreRect
 
 proc drawParticlePanel*(a: App) =
   ## The selected Particle objects' Play, Stop and Loop.
@@ -2398,7 +2632,10 @@ proc spinPreviewKey(a: App): string =
 proc applySpin*(a: App) =
   ## Apply (Enter): the brushes, one undo step; they're selected after. One
   ## group when there are several, Group is on and their faces' pieces are in
-  ## none (else they join those groups, as split and stamp do).
+  ## none (else they join those groups, as split and stamp do). With Inner
+  ## faces invisible on, the faces nobody sees then (the ends where the
+  ## segments meet, the faces they were spun from, a rail's end they meet)
+  ## get the Invisible flag in the same step (appstate.hideInnerFaces).
   let (pv, err) = a.spinPreview
   if pv == nil:
     if err.len > 0: a.say("Could not spin extrude: " & err, true)
@@ -2415,11 +2652,16 @@ proc applySpin*(a: App) =
     a.groupNewPieces(made, "Spin extrude")
     grouped = a.proj != nil
   a.push geoCmd("Spin extrude", before, a.geo)
+  var inner = ""
+  if a.spinInner:
+    let (hid, left) = a.hideInnerFaces(made)
+    inner = (if hid == 1: ", 1 inner face made Invisible" else: &", {hid} inner faces made Invisible") &
+            (if left > 0: &" ({left} left alone: not inner in every linked copy of their group)" else: "")
   a.clearSelection()
   for pc in made: a.selPieces.incl pc
   let axis = ["X", "Y", "Z"][clamp(a.spinAxis, 0, 2)]
   a.say &"Spin extrude: {faces.len} face(s) turned {fmtNum(a.spinAngle.float32)}° about {axis} " &
-        &"in {a.spinSegments.int} segment(s), {made.len} brush(es)" & (if grouped: " (grouped)" else: "")
+        &"in {a.spinSegments.int} segment(s), {made.len} brush(es)" & (if grouped: " (grouped)" else: "") & inner
 
 proc startGeometryDrag(a: App, kind: DragKind, vi: int, mouse: Vec2, world: Vec3,
                        points: HashSet[int32]) =
@@ -3456,28 +3698,51 @@ proc click(a: App, vi: int, m: Vec2) =
     return
   a.selectClick(vi, m, md)
 
+proc openGroupUnder(a: App, vi: int, m: Vec2): bool =
+  ## Whether a double-click at m lands on the open group's contents: the
+  ## nearest thing of the group under the mouse, and in 3D nothing outside it
+  ## in front (an outside wall hiding the group's piece is what's clicked).
+  let c = a.pick(vi, m)
+  if not c.found: return false
+  if a.is3D(vi):
+    let (fi, p) = a.faceUnder(vi, m, locked = true)
+    if fi >= 0:
+      let o = a.viewRay(vi, m).origin
+      if (p - o).length < (c.point - o).length - 0.01: return false
+  true
+
+proc exitGroupAt(a: App, vi: int, m: Vec2): bool =
+  ## TrenchBroom: double-clicking anything but the open group's contents
+  ## (the rest is locked) closes the group.
+  if a.openGroups.len == 0 or a.openGroupUnder(vi, m): return false
+  a.closeGroup()
+  true
+
 proc doubleClick(a: App, vi: int, m: Vec2) =
   let md = a.mods
   case a.tool
   of toolClip:
     if md.none:
       # TrenchBroom's FaceClipStrategy: the double-clicked face's plane, any
-      # visible face (outside the open group too).
+      # visible face (outside the open group too). No face: the group closes.
       let (fi, _) = a.faceUnder(vi, m, locked = true)
       if fi >= 0:
         a.clipPoints.setLen 0
         a.clipFace = a.geo.faces[fi].verts.mapIt(a.geo.points[it])
+      else: discard a.exitGroupAt(vi, m)
       return
   of toolBrush:
     if md.none and (a.is3D(vi) or (a.geo != nil and a.geometryEditable)):
       # The first click placed a point: the face's corners replace it. In 2D,
-      # the frontmost face under the mouse.
+      # the frontmost face under the mouse. Outside the open group, it closes.
+      if a.exitGroupAt(vi, m): return
       let (fi, _) = a.faceUnder(vi, m)
       if fi >= 0:
         if a.assemblePoints.len > 0: a.assemblePoints.setLen max(0, a.assemblePoints.len - 1)
         for v in a.geo.faces[fi].verts: a.assemblePoints.add a.geo.points[v]
       return
   else: discard
+  if a.exitGroupAt(vi, m): return
   if md.al and not (md.c and md.s) and (not md.s or (a.selFaces.len == 1 and not a.hasNodeSelection)):
     # Alt / Alt+Ctrl / Alt+Shift double-click: the selected face's texture onto
     # the whole piece (Alt+Shift wraps, like the click). Without one selected
@@ -3504,17 +3769,14 @@ proc doubleClick(a: App, vi: int, m: Vec2) =
     return
   let c = a.pick(vi, m)
   if not md.c:
-    # TrenchBroom: double-clicking a group opens it; double-clicking outside
-    # the open group (the rest is locked, so nothing is hit) closes it.
+    # TrenchBroom: double-clicking a group opens it (outside the open group
+    # it closed above).
     if c.found:
       let gid = if c.obj != nil: a.objGroup(c.obj) else: a.pieceGroup(c.piece)
       let unit = a.unitOf(gid)
       if unit != 0:
         a.openGroup(unit)
         return
-    elif a.openGroups.len > 0:
-      a.closeGroup()
-      return
   if not c.found: return
   if not md.c: a.clearSelection()
   elif a.selFaces.len > 0: a.clearSelection()
@@ -4741,7 +5003,7 @@ proc handleViews*(a: App, dt: float32) =
   let w = a.window
   let m = ui.mouse
   let blocked = ui.captured or a.modalOpen or a.menuSys.isOpen or a.splitDrag.len > 0 or
-                m.inside(a.particlePanelRect)
+                m.inside(a.particlePanelRect) or m.inside(a.toolBarArea) or m.inside(a.toolRowRect)
   a.hoverView = if blocked: -1 else: a.viewAt(m)
   if a.drag.kind == dkPlace: a.hoverView = if blocked and a.menuSys.contextOpen: -1 else: a.viewAt(m)
   elif a.drag.kind != dkNone: a.hoverView = a.drag.view

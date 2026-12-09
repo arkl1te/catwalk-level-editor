@@ -13,9 +13,10 @@ import particleevents, levelobjects, project, jobs, camera, render, geometry, ge
 import spinextrude, textmatch
 from std/unicode import runeLen, runeSubStr
 
+var wantCursor*: CursorKind   ## The mouse cursor this frame asks for (applyCursor).
+
 const
   ToolbarHeight* = 38'f32
-  OptionsHeight* = 32'f32
   RowH = 22'f32
 
 proc duplicateAmbient(a: App, source: string, pick: proc(v: string) = nil)
@@ -70,10 +71,12 @@ proc tabs[T: enum](ui: Ui, id: string, r: Rect, value: var T) =
     x += w
   ui.rect(rect(r.x, r.y + r.h - 1, r.w, 1), colBorder)
 
-proc dropdown(a: App, id: string, r: Rect, label: string, items: seq[string], clickFocus = true): int =
+proc dropdown(a: App, id: string, r: Rect, label: string, items: seq[string], clickFocus = true,
+              font = FontMain, compact = false): int =
   ## A button that opens a list; returns the picked index (or -1). With
   ## keyboard focus Space, Enter or Down opens it; then Up/Down pick a row,
   ## Space/Enter take it and Esc or Tab close it. clickFocus as textButton's.
+  ## compact: less room around the label, none for the arrow under 48 wide (the tool bar's grid).
   result = -1
   let ui = a.ui
   var open = a.openDropdown == id
@@ -81,8 +84,11 @@ proc dropdown(a: App, id: string, r: Rect, label: string, items: seq[string], cl
   let focused = ui.tabStop(id, r)
   ui.rect(r, if open: colPressed elif hov: colHover else: colPanel)
   ui.border(r, colBorder)
-  ui.textIn(ui.ellipsize(label, r.w - 28), rect(r.x + 8, r.y, r.w - 28, r.h), colText)
-  ui.icon("expand16", vec2(r.x + r.w - 12, r.y + r.h / 2), colTextDim)
+  let arrow = not compact or r.w >= 48   # a compact one too narrow for it: the label alone, centered
+  let (lx, lw) = if not compact: (8'f32, r.w - 28) elif arrow: (5'f32, r.w - 21) else: (2'f32, r.w - 4)
+  ui.textIn(ui.ellipsize(label, lw, font), rect(r.x + lx, r.y, lw, r.h), colText, font,
+            h = (if arrow: LeftAlign else: CenterAlign))
+  if arrow: ui.icon("expand16", vec2(r.x + r.w - (if compact: 9 else: 12), r.y + r.h / 2), colTextDim)
   if focused: ui.focusRing(r)
   if hov and ui.pressed():
     a.openDropdown = if open: "" else: id
@@ -836,6 +842,11 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
            "", hasProj and (a.realtime or a.realtimeWaits.len == 0), a.realtime,
            action = proc() = a.switchRealtime()),
       item("Gizmos", "", hasProj, a.showGizmos, action = proc() = a.showGizmos = not a.showGizmos),
+      item("Sound effect", "", hasProj, a.soundEffectsOn, action = proc() =
+        if a.realtime: a.togglePreviewPart(ppSounds)
+        else:
+          a.previewParts.incl ppSounds
+          a.switchRealtime()),
       sep(),
       item("Editor-only", "", true, a.showEditorOnly, action = proc() = a.switchEditorOnly()),
       item("Marker faces", "", true, a.opts.markers, action = proc() =
@@ -931,6 +942,8 @@ proc realtimeTree(a: App): MenuNode =
   proc partItem(menu: MenuNode, p: PreviewPart) =
     menu.check($p, checked = p in a.previewParts, action = proc() = a.togglePreviewPart(p))
   for p in PreviewPart: partItem(result, p)
+  result.check("Preview dormant emitters", checked = a.previewDormant, action = proc() =
+    a.previewDormant = not a.previewDormant)
   result.sep()
   result.item("Enable all", enabled = a.previewParts != {PreviewPart.low .. PreviewPart.high},
               action = proc() = a.previewParts = {PreviewPart.low .. PreviewPart.high})
@@ -957,6 +970,28 @@ proc photoTree(a: App): MenuNode =
   ## Right click on a 3D view's Take Photo button: what the photo leaves out.
   result = newMenuRoot()
   result.check("konoko_generic", checked = not a.photoNoKonoko, action = proc() = a.togglePhotoKonoko())
+
+proc bakeTree(a: App): MenuNode =
+  ## Right click on a view's Bake Light button: Level properties' automatic
+  ## baking toggles.
+  result = newMenuRoot()
+  if a.proj == nil: return
+  result.check("Bake automatically", checked = a.proj.autoBake,
+               action = proc() = a.setAutoBake(not a.proj.autoBake))
+  result.check("Indirect light too", checked = a.proj.autoBounce, enabled = a.proj.autoBake,
+               action = proc() = a.setAutoBounce(not a.proj.autoBounce))
+
+proc panesTree(a: App): MenuNode =
+  ## A view header's pane layouts dropdown: View > Panes.
+  result = newMenuRoot()
+  for l in PaneLayout:
+    let l = l
+    result.radio($l, checked = a.layout == l and a.maximized < 0, action = proc() =
+      a.layout = l
+      a.maximized = -1)
+  result.sep()
+  result.check("Maximize current view", "Ctrl+Space", a.maximized >= 0, action = proc() =
+    a.maximized = if a.maximized >= 0: -1 else: max(a.activeView, 0))
 
 proc editorOnlyTree(a: App): MenuNode =
   ## Right click on a view's Editor-only button: which of its things show.
@@ -1065,6 +1100,8 @@ proc contextTree(a: App): MenuNode =
   if c.gizmos: return a.gizmosTree()
   if c.editorOnly: return a.editorOnlyTree()
   if c.photo: return a.photoTree()
+  if c.bake: return a.bakeTree()
+  if c.panes: return a.panesTree()
   if c.classAdd.len > 0: return a.classAddTree(c.classAdd)
   if c.classParentsOf.len > 0: return a.classParentsTree(c.classParentsOf)
   if c.importedModel.len > 0:
@@ -1651,53 +1688,8 @@ proc drawToolbar*(a: App) =
   ui.rect(bar, colPanelRaised)
   ui.rect(rect(0, bar.y + bar.h - 1, bar.w, 1), colBorder)
   let hasProj = a.proj != nil
-  let geo = a.geo != nil
-  var x = 8'f32
+  let x = 8'f32   # (the tool buttons float over the views: drawToolsBar)
   let y = bar.y + 5
-  proc btn(id, icon, tip: string, enabled: bool, toggled = false): bool =
-    let r = rect(x, y, 28, 28)
-    x += 30
-    if toggled: ui.rect(r, colAccentDim)
-    ui.iconButton(id, r, icon & "20", tip, enabled and hasProj, toggled, clickFocus = false)
-  proc gap() =
-    x += 6
-    ui.rect(rect(x, y + 6, 1, 16), colSeparator)
-    x += 8
-  for (t, icon, tip, needsGeo) in [
-      (toolSelect, "cursor", "No tool: click selects, drag moves the selection or draws a brush (W)", false),
-      (toolBrush, "cube", "Brush tool: build a brush from points (B)", true),
-      (toolVertex, "vertex", "Vertex tool (V)", true),
-      (toolEdge, "edge", "Edge tool (E)", true),
-      (toolFace, "face", "Face tool (F)", true),
-      (toolClip, "scissors", "Clip tool (C)", true),
-      (toolSpin, "spinextrude", "Spin extrude: turn the selected faces around an anchor, in segments", true),
-      (toolRotate, "rotate", "Rotate tool (R)", false),
-      (toolScale, "scale", "Scale tool (T)", false)]:
-    if btn("tb." & $t, icon, tip, (not needsGeo) or geo, a.tool == t): a.setTool(t)
-  gap()
-  if btn("tb.dup", "duplicate", "Duplicate (Ctrl+D)", a.hasSelection):
-    a.duplicateSelection(vec3(0, 0, 0), flash = true)
-  if btn("tb.fliph", "fliph", "Flip horizontally (Ctrl+F)", a.hasSelection):
-    discard a.runMenu("Flip horizontally")
-  if btn("tb.flipv", "flipv", "Flip vertically (Ctrl+Alt+F)", a.hasSelection):
-    discard a.runMenu("Flip vertically")
-  gap()
-  if btn("tb.uvlock", "uvlock", "UV lock (U): textures move with geometry", true, a.uvLock):
-    a.toggleUvLock()
-  if btn("tb.localaxes", "localaxes", "Local axes (L): the move arrows and rotate rings follow " &
-         "the selected object's own rotation and Shift+drag moves a face along its normal; off, both " &
-         "stay on the world's axes", true, a.gizmoLocal):
-    a.toggleGizmoLocal()
-  if btn("tb.snap", "magnet", "Snap to grid (Alt+0)", true, a.snap): a.snap = not a.snap
-  if btn("tb.multisnap", "multisnap", "Multisurface snapping: with several faces selected, a " &
-         "Ctrl+Shift+drag cut snaps to their parallel edges", true, a.multiSnap):
-    a.toggleMultiSnap()
-  x += 6
-  var gridItems: seq[string]
-  for g in GridSizes: gridItems.add &"Grid {g:g}"
-  let gi = a.dropdown("tb.grid", rect(x, y, 104, 28), &"Grid {a.grid:g}", gridItems, clickFocus = false)
-  if gi >= 0: a.gridIndex = gi
-  x += 112
 
   # Start point, Build and Play on the right.
   let playR = rect(ui.size.x - 104, y, 96, 28)
@@ -1746,6 +1738,160 @@ proc drawToolbar*(a: App) =
     ui.tip(playR, "Save, build into CustomLevels and start Oni in this level (F5)")
     ui.tip(buildR, "Save and build into CustomLevels (F7)")
 
+# --- tool bar ----------------------------------------------------------------------------
+# The tools and their toggles, floating over the first view: up to three
+# buttons a row, grouped by blank rows. Its right edge drags its width (1..3
+# columns); dragged all the way left it hides behind a small arrow, which
+# brings it back at the size it had. Its bottom edge drags its buttons' size;
+# its corner both.
+
+proc drawToolsBar*(a: App) =
+  let ui = a.ui
+  if a.proj == nil: return
+  let body = a.toolBarBody
+  if body.w <= 0: return
+  ui.pushClip(body)
+  defer: ui.popClip()
+  let r = a.toolBarRect
+  if r.w <= 0:
+    # Hidden (or being dragged shut): the arrow.
+    let ar = a.toolBarRestoreRect
+    let hov = ui.hover(ar) and a.splitDrag.len == 0
+    ui.roundedRect(rect(ar.x + 1, ar.y + 3, ar.w, ar.h), colShadow, 4)
+    ui.roundedRect(ar, if hov: colHover else: colPanel, 4)
+    ui.roundedBorder(ar, colBorder, 4)
+    ui.icon("arrow16", vec2(ar.x + ar.w / 2, ar.y + ar.h / 2), if hov: colText else: colTextDim)
+    ui.tip(ar, "Show the tool bar")
+    if hov and ui.pressed():
+      ui.consumeClick()
+      a.toolBarHidden = false
+      a.saveLayout()
+  else:
+    ui.roundedRect(rect(r.x + 1, r.y + 3, r.w, r.h), colShadow, 6)
+    ui.roundedRect(r, colPanel, 6)
+    ui.roundedBorder(r, colBorder, 6)
+    let geo = a.geo != nil
+    let cols = a.toolBarCols
+    let side = a.toolBarButtonSide.float32
+    let step = side + ToolBarGap
+    let iconName = $toolBarIconSize(side.int)
+    let x0 = r.x + ToolBarPad
+    var col = 0
+    var y = r.y + ToolBarPad
+    proc nextRow() =
+      if col > 0: y += step
+      col = 0
+    proc btn(id, icon, tip: string, enabled: bool, toggled = false): bool =
+      if col == cols:
+        col = 0
+        y += step
+      let br = rect(x0 + col.float32 * step, y, side, side)
+      inc col
+      if toggled: ui.rect(br, colAccentDim)
+      ui.iconButton(id, br, icon & iconName, tip, enabled, toggled, clickFocus = false)
+    proc tool(t: Tool, icon, tip: string, needsGeo: bool) =
+      if btn("tb." & $t, icon, tip, (not needsGeo) or geo, a.tool == t): a.setTool(t)
+    tool(toolSelect, "cursor", "No tool: click selects, drag moves the selection or draws a brush (W)", false)
+    tool(toolRotate, "rotate", "Rotate tool (R)", false)
+    tool(toolScale, "scale", "Scale tool (T)", false)
+    nextRow()
+    tool(toolVertex, "vertex", "Vertex tool (V)", true)
+    tool(toolEdge, "edge", "Edge tool (E)", true)
+    tool(toolFace, "face", "Face tool (F)", true)
+    nextRow()
+    ui.rect(rect(x0 + 2, y + 3, r.w - 2 * ToolBarPad - 4, 1), colSeparator)
+    y += ToolBarSepH
+    tool(toolBrush, "cube", "Brush tool: build a brush from points (B)", true)
+    tool(toolClip, "scissors", "Clip tool (C)", true)
+    tool(toolSpin, "spinextrude", "Spin extrude: turn the selected faces around an anchor, in segments", true)
+    nextRow()
+    y += step
+    if btn("tb.dup", "duplicate", "Duplicate (Ctrl+D)", a.hasSelection):
+      a.duplicateSelection(vec3(0, 0, 0), flash = true)
+    if btn("tb.fliph", "fliph", "Flip horizontally (Ctrl+F)", a.hasSelection):
+      discard a.runMenu("Flip horizontally")
+    if btn("tb.flipv", "flipv", "Flip vertically (Ctrl+Alt+F)", a.hasSelection):
+      discard a.runMenu("Flip vertically")
+    nextRow()
+    y += step
+    if btn("tb.uvlock", "uvlock", "UV lock (U): textures move with geometry", true, a.uvLock):
+      a.toggleUvLock()
+    if btn("tb.localaxes", "localaxes", "Local axes (L): the move arrows and rotate rings follow " &
+           "the selected object's own rotation and Shift+drag moves a face along its normal; off, both " &
+           "stay on the world's axes", true, a.gizmoLocal):
+      a.toggleGizmoLocal()
+    if btn("tb.snap", "magnet", "Snap to grid (Alt+0)", true, a.snap): a.snap = not a.snap
+    if btn("tb.multisnap", "multisnap", "Multisurface snapping: with several faces selected, a " &
+           "Ctrl+Shift+drag cut snaps to their parallel edges", true, a.multiSnap):
+      a.toggleMultiSnap()
+    nextRow()
+    # The grid size, a row of its own.
+    let gr = rect(x0, y, cols.float32 * step - ToolBarGap, side)
+    var gridItems: seq[string]
+    for g in GridSizes: gridItems.add &"Grid {g:g}"
+    let room = if gr.w >= 48: gr.w - 21 else: gr.w - 4
+    var label = &"Grid {a.grid:g}"
+    if ui.textSize(label).x > room: label = &"{a.grid:g}"
+    let font = if ui.textSize(label).x <= room: FontMain else: FontSmall
+    let gi = a.dropdown("tb.grid", gr, label, gridItems, clickFocus = false, font = font, compact = true)
+    if gi >= 0: a.gridIndex = gi
+    ui.tip(gr, "Grid size (+ larger, - smaller)")
+
+  # Its grips: the right edge for 1 to 3 buttons a row (all the way left
+  # hides it), the bottom edge for its buttons' size, the corner for both.
+  let g = ToolBarGrip
+  let shown = if r.w > 0: r
+              else: (let s = toolBarSize(1, a.toolBarButtonSide); rect(body.x + 8, a.toolBarTop, s.x, s.y))
+  let cornerR = rect(shown.x + shown.w - 3 * g, shown.y + shown.h - 3 * g, 4 * g, 4 * g)
+  let rightR = rect(shown.x + shown.w - g, shown.y + 6, 2 * g, shown.h - 6 - 3 * g)
+  let bottomR = rect(shown.x + 6, shown.y + shown.h - g, shown.w - 6 - 3 * g, 2 * g)
+  let free = r.w > 0 and a.splitDrag.len == 0 and a.drag.kind == dkNone and not a.press.active and
+             a.openDropdown.len == 0
+  let hovered = if not free: "" elif ui.hover(cornerR): "toolbar.corner"
+                elif ui.hover(rightR): "toolbar.right" elif ui.hover(bottomR): "toolbar.bottom" else: ""
+  let active = if a.splitDrag.startsWith("toolbar."): a.splitDrag else: hovered
+  if r.w > 0:
+    # The corner's grip: three short diagonal lines.
+    let gc = if active == "toolbar.corner": colAccent else: colTextDisabled
+    for k in 1 .. 3:
+      let d = k.float32 * 3
+      ui.uiLine(vec2(r.x + r.w - 3 - d, r.y + r.h - 3), vec2(r.x + r.w - 3, r.y + r.h - 3 - d), gc, 1)
+  let lineCol = if a.splitDrag.len > 0: colAccent else: colAccentHover
+  case active
+  of "toolbar.right":
+    wantCursor = ResizeLeftRightCursor
+    if r.w > 0: ui.rect(rect(r.x + r.w - 2, r.y + 6, 3, r.h - 12), lineCol)
+  of "toolbar.bottom":
+    wantCursor = ResizeUpDownCursor
+    ui.rect(rect(r.x + 6, r.y + r.h - 2, r.w - 12, 3), lineCol)
+  of "toolbar.corner":
+    wantCursor = if a.splitDrag.len > 0: ClosedHandCursor else: OpenHandCursor
+  else: discard
+  if hovered.len > 0 and ui.pressed():
+    ui.consumeClick()
+    a.splitDrag = hovered
+    a.toolBarDragCols = a.toolBarColumns
+    a.toolBarDragButton = a.toolBarButton
+    a.toolBarDragStep = a.toolBarButtonSide.float32 + ToolBarGap
+  if a.splitDrag.startsWith("toolbar."):
+    if a.splitDrag in ["toolbar.right", "toolbar.corner"]:
+      # By the spacing the drag began with: the size the columns give the
+      # buttons (the corner's height, the view's fit) mustn't feed back into
+      # the columns, or the two flip each other every frame.
+      let c = int(floor((ui.mouse.x - shown.x - ToolBarPad + ToolBarGap) / a.toolBarDragStep + 0.5))
+      a.toolBarDragCols = clamp(c, 0, ToolBarMaxCols)
+    if a.splitDrag in ["toolbar.bottom", "toolbar.corner"]:
+      a.toolBarDragButton = toolBarButtonFor(max(1, a.toolBarCols), ui.mouse.y - shown.y)
+    if not ui.window.buttonDown[MouseLeft]:
+      # Hidden, it keeps its size for the arrow to bring back.
+      let hides = a.splitDrag in ["toolbar.right", "toolbar.corner"] and a.toolBarDragCols == 0
+      if hides: a.toolBarHidden = true
+      elif a.splitDrag in ["toolbar.right", "toolbar.corner"]: a.toolBarColumns = a.toolBarDragCols
+      # (what it shows: dragged past the view's bottom, the size that fits)
+      if not hides and a.splitDrag in ["toolbar.bottom", "toolbar.corner"]: a.toolBarButton = a.toolBarButtonSide
+      a.splitDrag = ""
+      a.saveLayout()
+
 # --- tool options strip -----------------------------------------------------------------
 
 proc parseVec(s: string): (bool, Vec3) =
@@ -1753,10 +1899,6 @@ proc parseVec(s: string): (bool, Vec3) =
   if parts.len != 3: return
   try: (true, vec3(evalMath(parts[0]), evalMath(parts[1]), evalMath(parts[2])))
   except CatchableError: (false, vec3(0, 0, 0))
-
-const
-  LayoutButtonW = 30'f32
-  LayoutButtonsW = 4 * (LayoutButtonW + 4) + 6   ## The four buttons and the gap before Overlays.
 
 # --- ratio locks ---------------------------------------------------------------------------
 # Every vector field (not a color) has a lock: on, changing one of its values
@@ -1951,49 +2093,11 @@ proc toolLock(a: App, id, key: string, x: var float32, y: float32) =
   a.ratioLockButton(id, key, rect(x - 4, y, 24, 24))
   x += 24
 
-proc layoutCells(layout: PaneLayout, r: Rect): seq[Rect] =
-  ## The panes of layout drawn small inside r, in view order (as layoutViews
-  ## places them), with a 2 px gap between them.
-  let lw = floor(r.w * 0.55)
-  let th = floor(r.h * 0.5)
-  case layout
-  of pl1: @[r]
-  of pl2: @[rect(r.x, r.y, lw - 1, r.h), rect(r.x + lw + 1, r.y, r.w - lw - 1, r.h)]
-  of pl3: @[rect(r.x, r.y, lw - 1, r.h), rect(r.x + lw + 1, r.y, r.w - lw - 1, th - 1),
-            rect(r.x + lw + 1, r.y + th + 1, r.w - lw - 1, r.h - th - 1)]
-  of pl4: @[rect(r.x, r.y, lw - 1, th - 1), rect(r.x + lw + 1, r.y, r.w - lw - 1, th - 1),
-            rect(r.x, r.y + th + 1, lw - 1, r.h - th - 1),
-            rect(r.x + lw + 1, r.y + th + 1, r.w - lw - 1, r.h - th - 1)]
-
-proc layoutButtons(a: App, x0, y: float32) =
-  ## One, two, three and four panes: each a small drawing of its panes as
-  ## hollow rectangles, the one holding the 3D view filled.
-  let ui = a.ui
-  var x = x0
-  for l in PaneLayout:
-    let r = rect(x, y, LayoutButtonW, 24)
-    x += LayoutButtonW + 4
-    let on = a.layout == l and a.maximized < 0
-    let hov = ui.hover(r)
-    if on: ui.roundedRect(r, colAccentDim, 2)
-    elif hov: ui.roundedRect(r, colHover, 2)
-    let col = if on or hov: colWhite else: colTextDim
-    let icon = rect(r.x + 6, r.y + 5, r.w - 12, r.h - 10)
-    for i, c in layoutCells(l, icon):
-      if a.views[i].cam.kind == vk3D: ui.rect(c, col)
-      else: ui.border(c, col)
-    ui.tip(r, $l)
-    if hov and ui.pressed():
-      ui.consumeClick()
-      a.layout = l
-      a.maximized = -1
-
 const
-  OverlaysId = "opt.overlays"
   OverlaysColorId = "overlays.gridcolor"
 
 proc drawOverlays(a: App, anchor: Rect) =
-  ## Blender's Viewport Overlays popover, under its button: the grid's look
+  ## Blender's Viewport Overlays popover, under its button in a view header: the grid's look
   ## (the same config values as View > Settings > View > Grid, saved as they
   ## change) and Entity directions. A click outside it or Esc closes it.
   let ui = a.ui
@@ -2090,33 +2194,19 @@ proc drawOverlays(a: App, anchor: Rect) =
     try: a.cfg.save()
     except CatchableError as e: a.say("Couldn't save the settings: " & e.msg, true)
 
-proc overlaysButton(a: App, r: Rect) =
-  ## Opens the Overlays popover (drawOverlays).
-  let ui = a.ui
-  let open = a.overlaysOpen
-  let hov = ui.hover(r)
-  let focused = ui.tabStop(OverlaysId, r)
-  ui.rect(r, if open: colPressed elif hov: colHover else: colPanel)
-  ui.border(r, colBorder)
-  ui.icon("overlays16", vec2(r.x + 15, r.y + r.h / 2), if open or hov: colText else: colTextDim)
-  ui.textIn("Overlays", rect(r.x + 28, r.y, r.w - 48, r.h), colText)
-  ui.icon("expand16", vec2(r.x + r.w - 12, r.y + r.h / 2), colTextDim)
-  if focused: ui.focusRing(r)
-  ui.tip(r, "Overlays: the grid's color, opacity and thickness, and entity directions")
-  if hov and ui.pressed():
-    ui.consumeClick()
-    ui.navId = OverlaysId
-    a.overlaysOpen = not open
-  elif ui.navActivate(OverlaysId):
-    a.overlaysOpen = not open
-  if a.overlaysOpen: a.drawOverlays(r)
+const ToolRowRight = 10'f32   ## Room after the controls, at the row's right end.
 
-proc drawToolOptions*(a: App, r: Rect) =
-  ## The strip above the views: settings for the current tool (TrenchBroom's
-  ## info bar), the pane layouts and the Overlays popover on the right.
+proc drawToolOptions*(a: App) =
+  ## The row floating at the views' top-right: settings for the current tool
+  ## (TrenchBroom's info bar), nothing else. As wide as its controls (measured as they're drawn, used
+  ## from the next frame), no wider than its view leaves it.
   let ui = a.ui
-  ui.rect(r, colPanel)
-  ui.rect(rect(r.x, r.y + r.h - 1, r.w, 1), colBorder)
+  let r = a.toolRowRect
+  if r.w <= 0: return
+  let maxW = a.toolRowMaxW
+  ui.roundedRect(rect(r.x + 1, r.y + 3, r.w, r.h), colShadow, 6)
+  ui.roundedRect(r, colPanel, 6)
+  ui.roundedBorder(r, colBorder, 6)
   var x = r.x + 10
   let y = r.y + 4
   proc label(s: string) =
@@ -2130,7 +2220,18 @@ proc drawToolOptions*(a: App, r: Rect) =
     x += 6
     ui.rect(rect(x, y + 5, 1, 14), colSeparator)
     x += 13
-  ui.pushClip(rect(r.x, r.y, r.w - 140 - LayoutButtonsW, r.h))
+  proc hint(s: string) =
+    ## What's left of the row at its widest, cut short with "…" and whole in a
+    ## tip: after the tool's controls, so they always show.
+    let room = r.x + maxW - ToolRowRight - x - 8
+    if room < 40: return
+    var t = s
+    if ui.textSize(t, FontSmall).x > room:
+      ui.tip(rect(x, y, room, 24), s)
+      while t.runeLen > 1 and ui.textSize(t & "…", FontSmall).x > room: t = t.runeSubStr(0, t.runeLen - 1)
+      t &= "…"
+    label t
+  ui.pushClip(rect(r.x, r.y, max(0'f32, r.w - ToolRowRight), r.h))
   case a.tool
   of toolSelect:
     label "Shape"
@@ -2252,19 +2353,19 @@ proc drawToolOptions*(a: App, r: Rect) =
       if ok: a.moveSelection(d)
   of toolBrush:
     label &"Brush tool: {a.assemblePoints.len} point(s)."
-    label "Click faces to place points (on the grid in 2D views), double-click a face for its corners, drag on a face for a rectangle, Shift+drag a polygon to raise it."
     if button("opt.asmcreate", "Create (Enter)"): a.createAssembled()
     if button("opt.asmclear", "Clear (Esc)"): a.assemblePoints.setLen 0
+    hint "Click faces to place points (on the grid in 2D views), double-click a face for its corners, drag on a face for a rectangle, Shift+drag a polygon to raise it."
   of toolVertex, toolEdge, toolFace:
     label &"{a.tool} tool: {a.selHandles.len} handle(s) selected."
-    label "Click or drag handles; drag empty space to lasso (Ctrl toggles); Delete removes corners from brushes."
+    hint "Click or drag handles; drag empty space to lasso (Ctrl toggles); Delete removes corners from brushes."
   of toolClip:
-    label "Click 2 or 3 points (on faces in 3D), or drag to place 2; drag points to move them; double-click a face to clip along it."
     for (s, side) in [("Keep front", sideFront), ("Keep both", sideBoth), ("Keep back", sideBack)]:
       if ui.radioButton("opt.clip." & s, vec2(x, y + 1), s, a.clipSide == side): a.clipSide = side
       x += ui.textSize(s).x + 34
     if button("opt.clipapply", "Apply (Enter)"): a.applyClip()
     if button("opt.clipreset", "Reset"): a.resetClip()
+    hint "Click 2 or 3 points (on faces in 3D), or drag to place 2; drag points to move them; double-click a face to clip along it."
   of toolSpin:
     # Enter in these fields only commits them, not Apply too.
     if ui.focusId in ["opt.spinanchor", "opt.spinangle#field", "opt.spinsegments#field"] and
@@ -2302,28 +2403,27 @@ proc drawToolOptions*(a: App, r: Rect) =
                        clickFocus = false):
         a.toggleShapeGroup()
       x += 32
+    block:
+      let r = rect(x, y, 26, 24)
+      if a.spinInner: ui.rect(r, colAccentDim)
+      if ui.iconButton("opt.spininner", r, "eyeoff20", "Inner faces invisible: the faces nobody can see " &
+                       "once it's spun get the Invisible flag (where the segments meet, and the faces " &
+                       "they turned from)", true, a.spinInner, clickFocus = false):
+        a.spinInner = not a.spinInner
+        a.saveLayout()
+      x += 32
     gap()
-    proc fitLabel(s: string) =
-      ## What's left of the strip, cut short with "…" and whole in a tip.
-      let room = r.x + r.w - 140 - LayoutButtonsW - x - 8
-      if room < 40: return
-      var t = s
-      if ui.textSize(t, FontSmall).x > room:
-        ui.tip(rect(x, y, room, 24), s)
-        while t.runeLen > 1 and ui.textSize(t & "…", FontSmall).x > room: t = t.runeSubStr(0, t.runeLen - 1)
-        t &= "…"
-      label t
     let (pv, err) = a.spinPreview
     if pv != nil:
       if button("opt.spinapply", "Apply (Enter)"): a.applySpin()
-      fitLabel &"{pv.pieces.len} brush(es). Shift+click faces; click or drag the anchor (corners snap), arrows nudge it."
+      hint &"{pv.pieces.len} brush(es). Shift+click faces; click or drag the anchor (corners snap), arrows nudge it."
     else:
       let w = ui.textSize("Apply (Enter)").x + 24
       ui.rect(rect(x, y, w, 24), colPanelRaised)
       ui.border(rect(x, y, w, 24), colBorder)
       ui.textIn("Apply (Enter)", rect(x, y, w, 24), colTextDisabled, h = CenterAlign)
       x += w + 6
-      if err.len > 0: fitLabel err
+      if err.len > 0: hint err
   of toolRotate:
     label "Center"
     if ui.focusId != "opt.rotcenter": a.rotCenterText = fmtVec(a.rotCenter)
@@ -2359,7 +2459,7 @@ proc drawToolOptions*(a: App, r: Rect) =
       if button("opt.objscaleapply", "Apply"):
         let (ok, v) = parseVec(a.objScaleText)
         if ok and v.x > 0 and v.y > 0 and v.z > 0: a.scaleObjects(v)
-      label "Drag a handle to scale along the furniture's own axis (Shift: all three), the middle square for all three."
+      hint "Drag a handle to scale along the furniture's own axis (Shift: all three), the middle square for all three."
     else:
       label "Scale objects"
       let mode = a.dropdown("opt.scalemode", rect(x, y, 104, 24),
@@ -2380,16 +2480,16 @@ proc drawToolOptions*(a: App, r: Rect) =
           if a.scaleBySize:
             for i in 0 .. 2: f[i] = if hi[i] - lo[i] > 1e-4: v[i] / (hi[i] - lo[i]) else: 1
           a.scaleSelection(f)
-      label "Drag the handles: Shift scales proportionally, Alt from the center."
+      hint "Drag the handles: Shift scales proportionally, Alt from the center."
   ui.popClip()
-  # Overlays, right-aligned (after the tool's controls in the Tab order).
-  let vr = rect(r.x + r.w - 134, y, 126, 24)
-  a.layoutButtons(vr.x - LayoutButtonsW, y)
-  a.overlaysButton(vr)
+  # Its width for the next frame: the controls drawn, and the right end's.
+  let w = min(x - r.x + ToolRowRight - 8, maxW)
+  if abs(w - a.toolRowW) > 0.5:
+    a.toolRowW = w
+    a.animUntil = max(a.animUntil, epochTime() + 0.1)   # (a frame or two more, to show it)
 
 # --- dividers ---------------------------------------------------------------------------------
 
-var wantCursor*: CursorKind
 var shownCursor = ArrowCursor
 
 proc divider*(a: App, id: string, r: Rect, vertical: bool): (bool, float32) =
@@ -2601,7 +2701,7 @@ proc updateRealtime*(a: App) =
   try: a.updateSoundScene()
   except CatchableError as e:
     a.say(e.msg, true)
-    a.realtime = false
+    a.previewParts.excl ppSounds   # the rest of the preview carries on
     stopSoundScene()
     a.sceneKey = ""
 
@@ -2969,22 +3069,14 @@ proc lightingRows(a: App, x: float32, y: var float32, w: float32) =
     "or the geometry rebakes the vertex lighting right away. Off: it changes only when you press Bake " &
     "light. Baking replaces the vertex colors of every visible face, including the level's original lighting.")
   if ui.checkbox("map.autobake", vec2(br.x, y + 2), "", auto):
-    let before = a.proj.projSettings
-    a.proj.autoBake = auto
-    a.editProject(if auto: "Turn On Automatic Baking" else: "Turn Off Automatic Baking", before)
-    if auto and (a.bakeKey != a.lightingKey or (a.proj.autoBounce and a.indirectStale)):
-      a.bakeLights()   # one undo step to get back to
+    a.setAutoBake(auto)
   y += 30
   var autoBounce = a.proj.autoBounce
   let ir = a.propName("Indirect light", x, y, w, "With Bake automatically on: on, every " &
     "automatic bake works out the bounced light too; off, automatic bakes give the lights' direct light " &
     "only (fast on big levels) and the bounced light comes with Bake light.")
   if ui.checkbox("map.autobounce", vec2(ir.x, y + 2), "Calculate automatically", autoBounce):
-    let before = a.proj.projSettings
-    a.proj.autoBounce = autoBounce
-    a.editProject(if autoBounce: "Turn On Automatic Indirect Light" else: "Turn Off Automatic Indirect Light",
-                  before)
-    if autoBounce and a.proj.autoBake and a.indirectStale: a.bakeLights()   # one undo step to get back to
+    a.setAutoBounce(autoBounce)
   y += 30
   let stale = a.geo != nil and (a.bakeKey != a.lightingKey or a.indirectStale)
   let lr = a.propName("Lighting", x, y, w)
@@ -4238,10 +4330,9 @@ proc drawLevelInfo(a: App, r: Rect) =
   ## Properties with nothing selected: the level's own settings.
   let ui = a.ui
   if a.proj == nil: return
-  ui.sectionTitle(rect(r.x, r.y, r.w, 26), "Level")
   let x = r.x + 10
   let w = r.w - 20
-  a.scrolledRows("props.level", rect(r.x, r.y + 26, r.w, max(0'f32, r.h - 26)), a.levelScroll,
+  a.scrolledRows("props.level", r, a.levelScroll,
                  proc(y0: float32): float32 =
     var y = y0
     var title = a.proj.title
@@ -5747,9 +5838,7 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
   ## share, drawMultiFields).
   let ui = a.ui
   propSearching = a.fieldFilter.strip.len > 0   # (every heading open: what matches shows)
-  let sameType = sel.allIt(it.tag == sel[0].tag)
-  ui.sectionTitle(rect(r.x, r.y, r.w, 26), if sameType: typeName(sel[0].tag) else: "Objects")
-  var props = rect(r.x, r.y + 26, r.w, max(0'f32, r.h - 26))
+  var props = r
   # Above the scrolled fields, so it stays put while they scroll.
   discard ui.textField("entity.fieldFilter", rect(props.x + 8, props.y + 6, props.w - 16, 26),
                        a.fieldFilter, "Search fields...")
@@ -6104,6 +6193,7 @@ proc drawEntityBrowser(a: App, br: Rect) =
       if visible:
         let col = LevelObject(tag: presetLayer(p)).look.col
         let typeCol = rgbx(col[0], col[1], col[2], 255)
+        let showNote = p.tag == "SNDG"
         ui.rect(cell, if hov: colHover else: colPanelRaised)
         if tiles:
           let img = rect(cell.x + (cw - tile) / 2, cell.y, tile, tile)
@@ -6117,10 +6207,15 @@ proc drawEntityBrowser(a: App, br: Rect) =
             # No model: the type's color, as the views draw the object.
             let b = tile * 0.3
             ui.rect(rect(img.x + (tile - b) / 2, img.y + (tile - b) / 2, b, b), typeCol)
+          if showNote:
+            let badge = rect(img.x + img.w - 21, img.y + 2, 19, 19)
+            ui.roundedRect(badge, colPanel, 3)
+            ui.icon("music16", badge.xy + badge.wh / 2, colAccent)
           ui.textIn(ui.ellipsize(p.label, cell.w - 6, FontSmall), rect(cell.x + 3, cell.y + tile, cell.w - 6, LabelH),
                     colText, FontSmall, h = CenterAlign)
         else:
-          ui.rect(rect(cell.x + 6, cell.y + 7, 10, 10), typeCol)
+          if showNote: ui.icon("music16", vec2(cell.x + 11, cell.y + cell.h / 2), colAccent)
+          else: ui.rect(rect(cell.x + 6, cell.y + 7, 10, 10), typeCol)
           ui.textIn(ui.ellipsize(p.label, cell.w - 26, FontSmall), rect(cell.x + 22, cell.y, cell.w - 22, cell.h),
                     colText, FontSmall)
         var tip = p.label
@@ -6128,6 +6223,9 @@ proc drawEntityBrowser(a: App, br: Rect) =
         if not p.generic: tip.add " (" & typeName(presetLayer(p)) & ")"
         if p.imported.len > 0: tip.add ". Right click to remove it from the browser"
         elif p.prefab.len > 0: tip.add ", with its geometry"
+        if hov and p.tag == "PART":
+          let sounds = a.particleSounds(p.presetClass)
+          if sounds.len > 0: tip.add "\nSounds: " & sounds.join(", ")
         ui.tip(cell, tip)
       if hov and ui.pressed() and a.proj != nil:
         ui.consumeClick()
@@ -7470,9 +7568,8 @@ proc drawGroupProps(a: App, r: Rect, gid: int32) =
   ## Properties for a group picked in the Map tab: its own name and contents.
   let ui = a.ui
   let g = a.groups[a.groupAt(gid)]
-  ui.sectionTitle(rect(r.x, r.y, r.w, 26), "Group")
   let (x, w) = (r.x + 10, r.w - 20)
-  a.scrolledRows("props.group", rect(r.x, r.y + 26, r.w, max(0'f32, r.h - 26)), a.propsScroll,
+  a.scrolledRows("props.group", r, a.propsScroll,
                  proc(y0: float32): float32 =
     var y = y0
     let id = "group.name." & $gid
@@ -7532,89 +7629,198 @@ proc selectionGroup(a: App, objs: seq[LevelObject], withGeometry = true): (int32
     for g in seen: return (g, false)
   (0'i32, seen.len > 1)
 
+type PropCrumb = object
+  label, tip: string
+  group: int32          ## A group's crumb: the group a click selects (0: not a group's).
+  level: bool           ## The Level crumb: a click selects nothing.
+
+proc drawCrumbs(a: App, id: string, x: float32, y: var float32, w: float32,
+                crumbs: seq[PropCrumb], clickable: bool): int =
+  ## Arrow-shaped breadcrumbs, as the particle classes' trail (drawClassTrail),
+  ## on as many rows as they take; the last is where they lead, the others
+  ## clickable. The index of the one clicked, else -1. y ends under them.
+  result = -1
+  let ui = a.ui
+  const
+    H = 24'f32
+    Tip = 10'f32
+    Gap = 3'f32
+    Pad = 8'f32
+  var rs = newSeq[Rect](crumbs.len)
+  var cx = x
+  var cy = y
+  for i, c in crumbs:
+    let front = if i > 0: Tip else: 0
+    let bw = min(ui.textSize(c.label, FontSmall).x + Pad * 2 + front, w - Tip)
+    if cx > x and cx + bw + Tip > x + w:
+      cx = x
+      cy += H + 4
+    rs[i] = rect(cx.floor, cy, bw.ceil, H)
+    cx = rs[i].x + rs[i].w + Gap
+  # Last to first: each point sits in the notch of the next one.
+  for i in countdown(crumbs.high, 0):
+    let c = crumbs[i]
+    let cr = rs[i]
+    let last = i == crumbs.high
+    let live = clickable and not last
+    let hov = live and ui.hover(cr)
+    let fill = if last: colAccent elif hov: colAccentDim else: colBorder
+    ui.rect(cr, fill)
+    if i > 0: ui.icon("crumbtip", vec2(cr.x + Tip / 2, cr.y + H / 2), colPanel)
+    ui.icon("crumbtip", vec2(cr.x + cr.w + Tip / 2, cr.y + H / 2), fill)
+    let front = if i > 0: Tip else: 0
+    let tr = rect(cr.x + front + Pad - (if i > 0: 2 else: 0), cr.y, cr.w - front - Pad, H)
+    ui.textIn(ui.ellipsize(c.label, tr.w, FontSmall), tr, if last: colOnAccent else: colText, FontSmall)
+    ui.tip(cr, c.tip)
+    if not live: continue
+    let cid = id & "." & $i
+    let focused = ui.tabStop(cid, cr)
+    if hov and ui.pressed():
+      ui.consumeClick()
+      result = i
+    if focused:
+      ui.cursorRing(cr)
+      if ui.navActivate(cid): result = i
+  y = cy + H
+
+proc count(n: int, one, many: string): string = $n & " " & (if n == 1: one else: many)
+
+proc typePlural(tag: string): string =
+  ## "characters", "point lights", "furniture".
+  let t = typeName(tag).toLowerAscii
+  if t.endsWith("ure"): t else: t & "s"
+
 proc drawProperties(a: App, r0: Rect) =
-  ## What's selected, under a header naming it: objects (their type), the
-  ## vertex tools' handles, faces, or with nothing selected the level. A group
-  ## picked in the Map tab has its own page; anything else that's in a group
-  ## has the group's name above it.
+  ## What's selected, under a breadcrumb trail from the level to it: Level, the
+  ## groups it's in, then the selection (an object's name, Piece 511, (13
+  ## pieces)). The pages: objects, the vertex tools' handles, faces, a group
+  ## picked in the Map tab, or with nothing selected the level. On the trail,
+  ## Level selects nothing and a group selects that group (as the Map tab).
   let ui = a.ui
   a.drop.live = false
   propDepth = 0
   propSearching = false
   defer: a.applyPropFold()
-  var r = r0
   # Locked (the lock on its tab): what it showed then, whatever is selected now.
   let lock = a.propsLock
-  var lockedObjs: seq[LevelObject]
-  if lock.kind != plNone:
-    proc gone(what: string) =
-      ui.textIn(what & " no longer exists (undo brings it back); unlock to show the selection",
-                rect(r.x + 10, r.y, r.w - 20, min(r.h, 80'f32)), colTextDim, FontSmall, h = CenterAlign)
-    case lock.kind
-    of plGroup:
-      a.fieldObj = nil
-      a.fieldSel = @[]
-      if a.groupAt(lock.group) >= 0: a.drawGroupProps(r, lock.group)
-      else: gone("The locked group")
-      return
-    of plLevel:
-      a.fieldObj = nil
-      a.fieldSel = @[]
-      a.drawLevelInfo(r)
-      return
+  type Page = enum pgGone, pgLevel, pgGroup, pgObjects, pgVertex, pgFaces
+  var page = pgLevel
+  var group = 0'i32       # pgGroup: its group; else the group the selection is in.
+  var several = false     # ...or in more than one.
+  var objs: seq[LevelObject]
+  var gone: string
+  case lock.kind
+  of plGroup:
+    if a.groupAt(lock.group) >= 0: (page, group) = (pgGroup, lock.group)
+    else: (page, gone) = (pgGone, "The locked group")
+  of plLevel: page = pgLevel
+  of plObjects:
+    objs = lock.objs.filterIt(it in a.objects)
+    if objs.len == 0: (page, gone) = (pgGone, if lock.objs.len == 1: "The locked object" else: "The locked objects")
     else:
-      lockedObjs = lock.objs.filterIt(it in a.objects)
-      if lockedObjs.len == 0:
-        a.fieldObj = nil
-        a.fieldSel = @[]
-        gone(if lock.objs.len == 1: "The locked object" else: "The locked objects")
-        return
-  let picked = if lock.kind == plNone: a.pickedGroup else: 0
-  if picked != 0:
-    a.fieldObj = nil
-    a.fieldSel = @[]
-    a.drawGroupProps(r, picked)
-    return
-  let (inGroup, severalGroups) = if lock.kind == plObjects: a.selectionGroup(lockedObjs, false)
-                                 else: a.selectionGroup(a.selection)
-  if inGroup != 0 or severalGroups:
-    var path = a.groupName(inGroup)
-    var g = if inGroup != 0: a.groups[a.groupAt(inGroup)].parent else: 0
-    while g != 0 and a.groupAt(g) >= 0:
-      path = a.groupName(g) & " / " & path
+      page = pgObjects
+      (group, several) = a.selectionGroup(objs, false)
+  of plNone:
+    let picked = a.pickedGroup
+    if picked != 0: (page, group) = (pgGroup, picked)
+    else:
+      (group, several) = a.selectionGroup(a.selection)
+      objs = a.selection
+      page = if a.geo != nil and a.tool in {toolVertex, toolEdge, toolFace} and a.selHandles.len > 0: pgVertex
+             elif objs.len > 0: pgObjects
+             elif a.geo != nil and a.selectedFaceSet.len > 0: pgFaces
+             else: pgLevel
+  # The trail.
+  let clickable = lock.kind == plNone
+  var leaf, leafTip: string
+  case page
+  of pgObjects:
+    if objs.len == 1:
+      leaf = objs[0].label
+      leafTip = typeName(objs[0].tag) & " " & leaf & "   #" & $objs[0].id
+    elif objs.allIt(it.tag == objs[0].tag):
+      leaf = "(" & $objs.len & " " & typePlural(objs[0].tag) & ")"
+      leafTip = "The properties they share"
+    else:
+      leaf = "(" & $objs.len & " objects)"
+      leafTip = "Objects of different types: the properties they share"
+  of pgVertex:
+    let n = a.selHandles.len
+    leaf = "(" & (case a.tool
+                  of toolVertex: count(n, "vertex", "vertices")
+                  of toolEdge: count(n, "edge", "edges")
+                  else: count(n, "face", "faces")) & ")"
+    leafTip = "The " & $a.tool & " tool's selected handles: their vertex colors"
+  of pgFaces:
+    let (np, nf) = (a.selPieces.len, a.selFaces.len)
+    if nf == 0 and np == 1:
+      for pc in a.selPieces: leaf = "Piece " & $pc
+    elif np == 0 and nf == 1:
+      for fi in a.selFaces: leaf = "Face " & $fi
+    else:
+      var parts: seq[string]
+      if np > 0: parts.add count(np, "piece", "pieces")
+      if nf > 0: parts.add count(nf, "face", "faces")
+      leaf = "(" & parts.join(", ") & ")"
+    leafTip = count(a.selectedFaceSet.len, "face", "faces") & ": the properties they share"
+  else: discard
+  var crumbs = @[PropCrumb(label: "Level", level: true,
+                           tip: if page == pgLevel: "The level's own settings"
+                                elif clickable: "Click to select nothing and show the level's own settings"
+                                else: "The level")]
+  if several:
+    crumbs.add PropCrumb(label: "Several groups", tip: "What's selected is in more than one group")
+  elif group != 0:
+    var chain: seq[int32]
+    var g = group
+    while g != 0 and a.groupAt(g) >= 0 and chain.len < 1000:
+      chain.insert(g, 0)
       g = a.groups[a.groupAt(g)].parent
-    let strip = rect(r.x, r.y, r.w, 26)
-    ui.rect(strip, colAccentDim)
-    ui.icon("folder16", vec2(strip.x + 16, strip.y + 13), colText)
-    ui.textIn(ui.ellipsize(if severalGroups: "Several groups" else: path, strip.w - 36),
-              rect(strip.x + 30, strip.y, strip.w - 36, strip.h), colText)
-    ui.tip(strip, if lock.kind == plObjects: "The group the locked objects are in" else: "The group the selection is in")
-    r = rect(r.x, r.y + 26, r.w, max(0'f32, r.h - 26))
-  let vertexColors = a.geo != nil and a.tool in {toolVertex, toolEdge, toolFace} and a.selHandles.len > 0
-  let body = rect(r.x, r.y + 26, r.w, max(0'f32, r.h - 26))
+    for g in chain:
+      let name = a.groupName(g)
+      crumbs.add PropCrumb(label: name, group: g,
+                           tip: if page == pgGroup and g == group: "Group " & name & ": its own properties"
+                                elif clickable: "Group " & name & ". Click to select it and show its properties"
+                                else: "Group " & name)
+  if leaf.len > 0: crumbs.add PropCrumb(label: leaf, tip: leafTip)
+  var y = r0.y + 6
+  let hit = a.drawCrumbs("props.crumb", r0.x + 8, y, r0.w - 16, crumbs, clickable)
+  y += 6
+  ui.rect(rect(r0.x, y, r0.w, 1), colBorder)
+  let r = rect(r0.x, y + 1, r0.w, max(0'f32, r0.y + r0.h - y - 1))
+  if hit >= 0:
+    # Once the frame is drawn: this frame's page goes on showing what it found.
+    let c = crumbs[hit]
+    let app = a
+    a.afterFrame.add proc() =
+      if c.level:
+        app.clearSelection()
+        app.groupPicked = 0
+      elif c.group != 0 and app.groupAt(c.group) >= 0:
+        discard app.openTo(app.groups[app.groupAt(c.group)].parent)
+        app.clearSelection()
+        app.groupPicked = c.group
+        app.selectGroup(c.group)
+  # The page.
+  if page != pgObjects:
+    a.fieldObj = nil
+    a.fieldSel = @[]
   let (x, w) = (r.x + 10, r.w - 20)
-  if lock.kind == plObjects:
-    a.drawObjectsPage(r, lockedObjs)
-  elif vertexColors:
-    a.fieldObj = nil
-    a.fieldSel = @[]
-    ui.sectionTitle(rect(r.x, r.y, r.w, 26), $a.tool)
-    let app = a
-    a.scrolledRows("props.vertex", body, a.propsScroll, proc(y: float32): float32 =
+  let app = a
+  case page
+  of pgGone:
+    ui.textIn(gone & " no longer exists (undo brings it back); unlock to show the selection",
+              rect(r.x + 10, r.y, r.w - 20, min(r.h, 80'f32)), colTextDim, FontSmall, h = CenterAlign)
+  of pgLevel: a.drawLevelInfo(r)
+  of pgGroup: a.drawGroupProps(r, group)
+  of pgObjects: a.drawObjectsPage(r, objs)
+  of pgVertex:
+    a.scrolledRows("props.vertex", r, a.propsScroll, proc(y: float32): float32 =
       app.drawVertexColors(x, y, w))
-  elif a.selection.len > 0:
-    a.drawObjectsPage(r, a.selection)
-  elif a.geo != nil and a.selectedFaceSet.len > 0:
-    a.fieldObj = nil
-    a.fieldSel = @[]
-    ui.sectionTitle(rect(r.x, r.y, r.w, 26), "Face")
-    let app = a
-    a.scrolledRows("props.face", body, a.faceScroll, proc(y: float32): float32 =
+  of pgFaces:
+    a.scrolledRows("props.face", r, a.faceScroll, proc(y: float32): float32 =
       app.drawFaceProps(x, y, w))
-  else:
-    a.fieldObj = nil
-    a.fieldSel = @[]
-    a.drawLevelInfo(r)
+
 
 var usedTex: HashSet[string]
 var usedTexGeo: Geometry
@@ -9046,7 +9252,16 @@ proc drawDockNode(a: App, n: DockNode) =
   ui.pushClip(body)
   case kind
   of pkViewport:
-    a.drawToolOptions(rect(body.x, body.y, body.w, OptionsHeight))
+    # Both float over the views; raised over their overlays at the frame's end.
+    let mark = ui.sk.vertexMark
+    # The Overlays popover, under its button in a view header (drawn after
+    # the panels: last frame's), or closed when that view isn't showing.
+    if a.overlaysOpen:
+      if a.overlaysAnchorFrame >= a.frameNo - 1: a.drawOverlays(a.overlaysAnchor)
+      else: a.overlaysOpen = false
+    a.drawToolOptions()
+    a.drawToolsBar()
+    a.floatSpan = (mark, ui.sk.vertexMark)
     let views = a.viewsArea
     if views.w > 0:
       for (id, r, vertical) in a.viewDividers(views):
@@ -9074,7 +9289,7 @@ proc layoutPanels*(a: App, area: Rect) =
   let l = a.dock.leafOf(pkViewport)
   a.viewsArea = rect(0, 0, 0, 0)
   if l != nil and l.activeTab == pkViewport:
-    let top = DockTabH + OptionsHeight
+    let top = DockTabH
     a.viewsArea = rect(l.r.x, l.r.y + top, l.r.w, max(0'f32, l.r.h - top))
 
 proc drawPanels*(a: App, area: Rect) =

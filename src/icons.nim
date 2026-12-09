@@ -50,6 +50,7 @@ const iconPaths = {
   "image": (24, "M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"),
   "solid": (24, "M12 2a10 10 0 1 1 0 20a10 10 0 1 1 0-20z"),
   "camera": (24, "M9 3h6l1.8 2H20a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3.2zM12 7.8a4.7 4.7 0 0 0 0 9.4a4.7 4.7 0 0 0 0-9.4zM12 9.6a2.9 2.9 0 0 1 0 5.8a2.9 2.9 0 0 1 0-5.8z"),
+  "tune": (24, "M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"),
   "contrast": (24, "M12 22c5.52 0 10-4.48 10-10S17.52 2 12 2 2 6.48 2 12s4.48 10 10 10zm1-17.93c3.94.49 7 3.85 7 7.93s-3.06 7.44-7 7.93V4.07z"),
   # Catwalk tools
   "cursor": (24, "M5 3l14 9.5-6.2 1.3 3.6 6.8-2.6 1.4-3.6-6.9L5 19z"),
@@ -197,6 +198,17 @@ const mouseIcons* = {
   "RDrag": ("mouse-rdrag16", "right", "h"),
 }
 
+const
+  ToolBarIcons = ["cursor", "rotate", "scale", "vertex", "edge", "face", "cube", "scissors", "spinextrude",
+                  "duplicate", "fliph", "flipv", "uvlock", "localaxes", "magnet", "multisnap"]
+  ToolBarIconSizes* = [16, 20, 24, 28, 32, 40, 48]   ## The views' tool bar's icons, for its button sizes.
+
+proc toolBarIconSize*(button: int): int =
+  ## The largest of them that fits a button of that side (20 in the 28 one).
+  result = ToolBarIconSizes[0]
+  for s in ToolBarIconSizes:
+    if s.float32 <= button.float32 * 0.72: result = s
+
 proc addIcons*(builder: AtlasBuilder, scale = 1'f32) =
   ## Names keep the nominal size; images are rasterized at size * scale.
   proc px(size: int): int = int(round(size.float32 * scale))
@@ -204,6 +216,9 @@ proc addIcons*(builder: AtlasBuilder, scale = 1'f32) =
     for size in [16, 20, 32]:
       let img = renderIcon(spec[1], spec[0], px(size))
       discard builder.addImage(name & $size, img)
+    if name in ToolBarIcons:
+      for size in ToolBarIconSizes:
+        if size notin [16, 20, 32]: discard builder.addImage(name & $size, renderIcon(spec[1], spec[0], px(size)))
   for (name, path) in letterPaths:
     discard builder.addImage(name & "32", renderLetter(path, px(32)))
   discard builder.addImage("ring16", ringIcon(px(16)))

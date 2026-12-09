@@ -166,6 +166,7 @@ proc frame(a: App) =
   a.drawAeMapImport()
   a.drawAmbientEditor()
   a.drawToolbar()
+  a.floatSpan = (0, 0)
   if a.proj == nil:
     a.drawWelcome(rect(0, top, usz.x, mainH))
   else:
@@ -186,6 +187,9 @@ proc frame(a: App) =
     a.drawViews()
     a.drawViewOverlays()
     a.drawParticlePanel()
+    # The tool bar and options row take input with the panels (before the
+    # views and the shortcuts) but show over the views' overlays.
+    a.sk.raiseVertices(a.floatSpan[0], a.floatSpan[1])
   elif not ui.captured:
     let app = a
     a.handleKeys(proc(label: string): bool = app.runMenu(label))
@@ -333,7 +337,7 @@ proc main() =
   args.keepItIf(it != "--mcp-server")
   let a = App(cfg: loadConfig(), mcpForced: forceMcp, gridIndex: GridKeyBase + 3, snap: true, multiSnap: true, showGrid: true,
               hoverView: -1, maximized: -1, layout: pl1, previewParts: {ppLights, ppSounds, ppParticles, ppFog},
-              previewSoundVolume: 1, previewMusicVolume: 1, dock: defaultDock(),
+              previewSoundVolume: 1, previewMusicVolume: 1, dock: defaultDock(), toolBarColumns: ToolBarMaxCols, toolBarButton: ToolBarDefaultButton,
               opts: ViewOptions(mode: rmDynamicLight, models: true, sky: true), showDirections: true, showGizmos: true,
               showEditorOnly: true, notesRange: DefaultNotesRange, editorOnlyParts: {EditorOnlyPart.low .. EditorOnlyPart.high}, lastTime: epochTime(), zoom2D: 0.5, flySpeed: StartFlySpeed, texThumb: DefaultTexThumb, entityPreview: 0.75, newTexLevel: 1, soundOpen: {SoundGroup.sgLoop}, codeFontSize: DefaultCodeFontSize, scriptSoundVolume: 1.0,
               brushHeight: 64, rotateAngle: 15,

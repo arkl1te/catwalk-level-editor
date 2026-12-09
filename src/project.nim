@@ -31,6 +31,9 @@ from mcp import DefaultMcpPort
 when defined(windows): import std/winlean
 
 type
+  PreviewEvent* = enum  ## What a level's script sends a particle tag (particle <tag> <event>).
+    peCreate, peStart, pePulse, peExplode, peBackground
+
   Config* = object
     aeDir*: string            ## Oni AE install (has Tools/OniSplit.exe and GameDataFolder)
     projectsDir*: string
@@ -2217,6 +2220,34 @@ proc scratchSteps(c: Config, p: Project, work, geo: string): seq[Step] =
       command("Writing level", proc(): seq[string] =
         c.splitArgs("-create", geo / "onlv", geo / "onlv-xml" / "ONLV" & p.envName & ".xml")),
       action("Linking level", proc() = copyCreated(geo / "onlv", work))]
+
+proc placedParticleEvents*(p: Project): Table[string, set[PreviewEvent]] =
+  ## A game level's scripts' `particle <tag> <event>` lines (`do` or not), by
+  ## tag: Realtime preview's Preview dormant emitters sends them, since no player
+  ## walks into the rooms that send them. Only game levels and previews.
+  if not p.preview and (p.scratch or p.levelNumber notin OriginalLevels): return
+  for path in walkFiles(p.dir / "IGMD" / p.envName / "*.bsl"):
+    var script: string
+    try: script = readFile(path)
+    except IOError: continue
+    for line in script.splitLines:
+      let toks = lexBsl(@[line])
+      for i, t in toks:
+        if t.kind != tkIdent or t.text != "particle": continue
+        var words: seq[string]
+        for j in i + 1 ..< toks.len:
+          let tok = toks[j]
+          if tok.kind in {tkIdent, tkString, tkNumber}: words.add tok.text.strip(chars = {'"'})
+          elif tok.kind != tkPunct or tok.text notin ["(", ","]: break
+        if not (words.len == 2 or (words.len == 3 and words[1] == "do")): continue
+        let event = case words[^1]
+          of "create": peCreate
+          of "start": peStart
+          of "pulse": pePulse
+          of "explode": peExplode
+          of "bgfx_start": peBackground
+          else: continue
+        result.mgetOrPut(words[0], {}).incl event
 
 proc mainBody(s: string): (int, int) =
   ## Where main()'s body is in a script: just after its { up to its } (the

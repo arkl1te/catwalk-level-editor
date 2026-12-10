@@ -95,7 +95,8 @@ type
     bounceStrength*: float    ## Baked lighting: times the bounced light (1 = as the faces' colors give back).
     bounceTint*: bool         ## Baked lighting: bounced light takes the textures' colors (else their brightness).
     autoBounce*: bool         ## Automatic baking bakes the bounced light too (else only Bake light does).
-    fitLight*: bool           ## Baked lighting: corner colors fitted to the light across their faces (lighting.nim).
+    fitLight*: bool           ## Baked lighting: corner colors fitted to the light across their faces (lighting.nim);
+                              ## on in new projects, off in ones saved before it existed.
     customTextures*: seq[string]      ## Textures in env/images imported by the user.
     adoptedTextures*: seq[string]     ## Textures in env/images copied from a collection when applied
                                       ## (adoptTexture): they go again once no face uses them.
@@ -834,7 +835,7 @@ proc openProject*(dir: string): Project =
     softShadows: j{"softShadows"}.getFloat, bounces: clamp(j{"bounces"}.getInt, 0, MaxBounces),
     bounceStrength: clamp(j{"bounceStrength"}.getFloat(DefaultBounceStrength), 0, MaxBounceStrength),
     bounceTint: j{"bounceTint"}.getBool(true), autoBounce: j{"autoBounce"}.getBool(true),
-    fitLight: j{"fitLight"}.getBool(true))
+    fitLight: j{"fitLight"}.getBool(false))   # levels from before Fit light to faces keep their bake
   let amb = j{"ambient"}.getElems
   if amb.len == 3:
     for i in 0 .. 2: result.ambient[i] = clamp(amb[i].getInt, 0, 255)

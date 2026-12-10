@@ -154,7 +154,12 @@ Hiding or showing is an unsaved change, so Build (which saves first) always sees
   face's UV gradient along the way the corner set off times the arc it travelled, so
   segments and the source piece meet without seams. Inner faces invisible (the strip's
   eye button, layout.json `spinInnerInvisible`) runs Inward Faces on what the spin made
-  once it's pushed (see Inward Faces).
+  once it's pushed (see Inward Faces). Rings (`ringStrips`) first clips the face into
+  strips of equal width along the direction from the axis to the face's middle
+  (Sutherland-Hodgman, each corner tagged with the face edge it lies on); each strip spins
+  on its own, its sides along face edges taking that edge's neighbour look, those along a
+  cut the face's own (they end up inside: Inner faces invisible hides them). Rings 1 gives
+  exactly what the tool made before Rings existed.
 - Trigger volume boxes are drawn from Position to Position + Size, turned with the
   object; the game's exact reading of Size isn't confirmed.
 - Build writes every coordinate within 0.001 of the 1/8 grid on it (geometry.nim
@@ -164,6 +169,33 @@ Hiding or showing is an unsaved change, so Build (which saves first) always sees
   leaf, so walls vanished from some views (Condemned, 2026-11-19). A quad about 0.006
   from a leaf face (some furniture strips) or a sloped one can still be left out:
   check a built level with `tools/octree_scan.py <project>/build/geometry/xml/AKEV<name>.xml`.
+
+## Baked lighting: fit and smooth light
+
+Oni only has the corner colors, mixed across each quad's two triangles, and the driver
+picks the diagonal (`GL_QUADS`). Both settings are worked out in lighting.nim at bake time;
+the game gets nothing new.
+
+- Fit light to faces (`Project.fitLight`, project.json `fitLight`, missing = off, so older
+  levels keep their bake): faces wider than 8 units get a sample grid (about 8 apart, at
+  most 256, at least two rows across any side of 2 units or more, 0.5 in from the edges),
+  shaded with the corners and kept with them in the incremental cache. Samples under a
+  solid (dark and buried) are dropped. The corners are the least-squares fit of the samples
+  through both diagonals (faces over 4 corners as Build's `daePieces` quads), plus a small
+  weight on each corner's own light. Corners in the same spot and plane share one color
+  unless a shadow ray between them is blocked; a corner inside a neighbour's edge is pulled
+  toward that edge's mix. Each corner is bounded by the light measured near it (its own
+  spot and the samples it dominates), and its patch solved again with the bounded ones
+  held: a straight mix through a step would otherwise take the dim end darker than
+  anything there. Solved per patch with Jacobi-preconditioned conjugate gradients; which
+  corners share and the T-junctions are kept while the faces' records stay the same.
+  Incremental bakes give exactly what full ones do (tmp/lightfit rigs).
+- Smooth light (`FaceLight.smooth`, degrees, geometry.json `fl` fifth value): each corner's
+  normal is the corner-angle-weighted sum of the smoothed lit faces meeting there within
+  the smaller of the two angles (not transitive, as ericw-tools' `_phong`); samples blend
+  their face's corner normals. Only the light's angle uses it: shadow rays still leave the
+  face itself. The smooth normals go into each face's record, so a neighbour's change
+  rebakes it; the fit shares colors across smoothed faces within their angles.
 
 ## .bslx scripts
 

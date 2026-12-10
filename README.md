@@ -17,6 +17,7 @@ Catwalk's aim is to make Oni levels as easy to build as Quake maps.
 - **Play with one key** (F5): Catwalk builds the level and starts Oni in it, from the beginning or from a save point.
 - **A picture of your map** from the 3D view's camera button, shown on Arklite's Join page.
 - **TrenchBroom's tools**: brushes, vertex, edge, face, clip, rotate and scale, CSG, groups and linked groups. Faces can be cut, extended, joined, separated and spun into bends.
+- **Baked lighting** from point, spot and directional lights, with soft shadows, light that bounces off the walls, lights that pulse, flicker or break down (and can make a sound when they do), face tints, faces that glow and light their surroundings, light fitted across big faces, and smooth light on curved ones.
 - **Groups that spin** in the game, particles included.
 - **An Entity Browser** of ready-made characters, weapons, power-ups, furniture, doors, consoles, turrets and particles, with previews of their models. Drag one into the level.
 - **Your own models as furniture** (OBJ, glTF, Collada, FBX), kept in the Entity Browser with their credits.

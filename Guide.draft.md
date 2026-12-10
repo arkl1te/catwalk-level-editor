@@ -104,7 +104,7 @@ locked). The pages:
 - **Group** (click a group's row on the Map tab or its arrow in the trail): name, Spin,
   what it holds, its linked copies and size, and Ungroup.
 - Faces or pieces (`Piece 511`, `Face 1204`, `(13 pieces)`): the UV view, texture shift, scale and rotation, Face and
-  World align, flips and 90° turns, script id, shade, tint, unlit, emissive and surface flags.
+  World align, flips and 90° turns, script id, shade, tint, unlit, smooth light, emissive and surface flags.
 
 Rows that belong together sit under a heading, moved in under it, as in Classes: Fog,
 Surface flags, Light animation, a texture's Filter and its Scan lines and Sweep line, and
@@ -649,6 +649,11 @@ in Properties (nothing selected):
 - **Soft shadows:** how many units around a corner it takes its light from. Shadows get
   soft edges, which corners can show, where hard ones come out in steps. 0 = hard; baking
   gets slower.
+- **Fit light to faces:** on, the bake measures the light across every face bigger than
+  8 units, not only at its corners, and picks the corner colors that show it best: no
+  bright or dark wedge across a face because one corner sits in a thin shadow, and no
+  seam where faces in the same plane meet. On in new projects; levels made before it
+  start with it off. Baking gets slower.
 - **Bake automatically:** on, every change to a light (moving, rotating, enabling), the
   ambient color or the geometry rebakes at once (big levels rebake a few times a second
   while you drag geometry; a dragged light rebakes once, when you let go). Off, the lighting changes only when you press **Bake light**, which is
@@ -672,8 +677,17 @@ its **Emissive color** shared out among them and reaching **Emissive radius** fr
 with shadows. It lights everything around the face but not the face itself, so give a
 glowing panel some Unlit too.
 
-Corners are all Oni lights, so a big face can't show a pool of light in its middle. Cut it
-where the light needs more corners (Ctrl+Shift+drag, see Controls).
+**Smooth light** lights the face as if the surface were curved, like Blender's smooth
+shading or Quake's `_phong`: a cylinder or a curved wall made of flat faces gets one even
+sweep of light instead of a band per face. Smoothed faces share their light where they meet
+at up to **Smooth angle** (89° when turned on): a cylinder's gentle bends blend, a box's
+square corners stay sharp, and two faces go by the smaller of their angles. Select a piece
+to set it on all its faces. Shadows still fall as the flat faces cast them.
+
+Corners are all Oni lights, so a big face can't show a pool of light or a shadow in its
+middle, even fitted. Give the light more corners where it needs them: cut the faces
+(Ctrl+Shift+drag, see Controls), across the whole floor so cuts don't stop halfway, or for
+a spun floor use Spin extrude's **Rings**.
 
 ### Light sounds
 
@@ -767,7 +781,7 @@ Tools (press the key again or Esc to leave; Shift+Esc always leaves):
 | B | Brush tool: click faces to place points (on the grid in 2D views), double-click a face for its corners, drag for a rectangle, Shift+drag to stretch the shape; Enter builds the brush |
 | V, E, F | Vertex, edge, face tools: click/drag handles (Ctrl toggles), drag empty space to lasso, arrows move them, Delete removes corners. Brushes stay convex. |
 | C | Clip: click or drag points (2D anywhere, 3D on faces), drag them to adjust, double-click a face to clip along it; Enter applies, Ctrl+Enter switches the side kept, Delete removes the last point. With faces selected it cuts those faces instead of whole pieces; parts dropped are deleted, and their pieces stop being brushes |
-| Spin extrude (tool bar, Tools menu) | Turns the selected faces (Shift+click) around an anchor into a bend made of brushes, one per segment: a rail's end face round its inner corner makes the curve to the next rail. Click or drag to place the anchor (it snaps to a corner within 12 pixels, else onto the face under the mouse or the grid), or type it; arrows nudge it. The tool options row sets the world axis through it (X, Y, Z), the angle (up to 360°) and the segments (up to 64), shows why it can't be made when it can't, and draws the brushes textured until Enter or Apply makes them. A face turns the way it faces. Each segment's sides look like the face beside the edge they come from (the rail's top and sides), their texture running on around the bend; its ends look like the face. With Group on, several brushes become one group, unless the face's piece is in a group: then they join it. With Inner faces invisible on (the eye button next to Group), the faces nobody can see once it's made get the Invisible flag in the same step: where the segments meet, the faces they turned from and the end of a rail the bend meets. Esc removes the anchor, then leaves the tool |
+| Spin extrude (tool bar, Tools menu) | Turns the selected faces (Shift+click) around an anchor into a bend made of brushes, one per segment: a rail's end face round its inner corner makes the curve to the next rail. Click or drag to place the anchor (it snaps to a corner within 12 pixels, else onto the face under the mouse or the grid), or type it; arrows nudge it. The tool options row sets the world axis through it (X, Y, Z), the angle (up to 360°), the segments (up to 64) and the rings (up to 32: each face cut into that many strips out from the axis before it turns, so a spun floor gets corners all the way out for its light), shows why it can't be made when it can't, and draws the brushes textured until Enter or Apply makes them. A face turns the way it faces. Each segment's sides look like the face beside the edge they come from (the rail's top and sides), their texture running on around the bend; its ends look like the face. With Group on, several brushes become one group, unless the face's piece is in a group: then they join it. With Inner faces invisible on (the eye button next to Group), the faces nobody can see once it's made get the Invisible flag in the same step: where the segments meet, the faces they turned from and the end of a rail the bend meets. Esc removes the anchor, then leaves the tool |
 | R | Rotate: drag the ring(s) around the center handle, drag the center to move it, or Apply an angle |
 | T | Scale: drag the box's sides, edges or corners (Shift: proportional, Alt: from the center), or Apply a size |
 | T (furniture only) | Scale furniture: drag a gizmo handle to scale along the furniture's own axis (Shift: all three axes), or the middle square for all three (right or up grows, left or down shrinks); steps of 0.05 while snapping to the grid. Or Apply factors, or type its Scale in Properties |

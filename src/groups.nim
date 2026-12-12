@@ -967,6 +967,19 @@ proc addSelectionToGroup*(a: App, gid: int32, join = false) =
   a.selectGroup(gid)
   a.say (if join: "Joined the selection to group " else: "Added the selection to group ") & a.groupName(gid)
 
+proc joinTarget*(a: App): int32 =
+  ## The group the selection's loose things can join: the selection holds
+  ## exactly one closed group and things outside every closed group (0 if not).
+  let (units, loose) = a.selectedUnits
+  if units.len == 1 and loose: units[0] else: 0'i32
+
+proc joinSelectedGroup*(a: App) =
+  ## Groups > Join selection to group: the loose things selected become
+  ## members of the one group selected with them (Join to group, the group
+  ## taken from the selection rather than from under the right click).
+  let gid = a.joinTarget
+  if gid != 0: a.addSelectionToGroup(gid, join = true)
+
 proc mergeSelectedGroups*(a: App, into: int32) =
   ## TrenchBroom's Merge Groups: the other selected groups' contents go into one.
   let (units, _) = a.selectedUnits
@@ -988,6 +1001,60 @@ proc mergeSelectedGroups*(a: App, into: int32) =
   if changed: a.geo.bump()
   a.push a.groupCmd("Merge Groups", geoBefore)
   a.selectGroup(into)
+
+proc canDropIntoGroup*(a: App, units: openArray[int32], target: int32): bool =
+  ## Whether the groups in units can go into group target: not into one of them
+  ## or a group inside one.
+  for u in units:
+    if target != 0 and a.inside(target, u): return false
+  true
+
+proc dropIntoGroup*(a: App, units: openArray[int32], objs: openArray[LevelObject],
+                    pieces: openArray[int32], target: int32): bool =
+  ## The Map panel's drag and drop: the groups in units go into group target
+  ## (0: into none), with what they hold, and the objects and pieces become its
+  ## direct members, whether or not a group is open. Then the open groups are
+  ## the target and those around it, as a click on a row there opens them, so
+  ## what was dragged in can stay selected. No undo step: pushRegroup makes it.
+  ## False when nothing changed.
+  if target != 0 and a.groupAt(target) < 0: return false
+  if not a.canDropIntoGroup(units, target): return false
+  for u in units:
+    let i = a.groupAt(u)
+    if i >= 0 and a.groups[i].parent != target:
+      a.groups[i].parent = target
+      result = true
+  for o in objs:
+    if a.objGroup(o) != target:
+      a.addToGroup(o, target)
+      result = true
+  if a.geo != nil and pieces.len > 0:
+    var changed = false
+    let world = a.worldPieceSet
+    for pc in pieces:
+      if pc >= 0 and pc < world.len and world[pc] and a.geo.pieces[pc].group != target:
+        a.geo.pieces[pc].group = target
+        changed = true
+    if changed:
+      a.geo.bump()
+      result = true
+  if not result: return
+  var path: seq[int32]
+  var g = target
+  while g != 0 and a.groupAt(g) >= 0 and path.len < 1000:
+    path.insert(g, 0)
+    g = a.groups[a.groupAt(g)].parent
+  a.openGroups = path
+  a.refreshOpenSet()
+
+proc pushRegroup*(a: App, label: string, geoBefore: Geometry, visBefore: VisState) =
+  ## One undo step for a Map panel drop that changed groups (dropIntoGroup),
+  ## collections too if it moved things between them.
+  var c = a.groupCmd(label, geoBefore)
+  let after = a.visState
+  if not sameVis(visBefore, after):
+    c.extra.add Cmd(label: label, kind: ckVisibility, visBefore: visBefore, visAfter: after)
+  a.push c
 
 proc groupPoints(a: App, gid: int32, ix: GroupIndex): seq[Vec3] =
   ## Where a group's contents are, in the order replaceContents copies them:

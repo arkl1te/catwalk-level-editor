@@ -1044,6 +1044,29 @@ proc cutFace*(g: Geometry, fi: int, pl: Plane): int =
   g.pieces[f.piece].brush = false
   result = g.faces.high
 
+proc areaOf(poly: seq[Vec3]): float32 =
+  if poly.len < 3: return 0
+  var s = vec3(0, 0, 0)
+  for k in 1 ..< poly.len - 1: s += (poly[k] - poly[0]).cross(poly[k + 1] - poly[0])
+  s.length / 2
+
+proc brushOpen*(g: Geometry, faces: seq[int]): bool =
+  ## A brush piece that lost a face (deleted before removeFaces un-brushed such
+  ## pieces, 2026-12-11): its planes enclose nothing, or a solid with far more
+  ## surface than its faces (the gone face's plane cut a corner off). A side
+  ## split into several faces adds up the same. Brushes a rebuild only trims a
+  ## little (slivers of imported pieces) aren't open.
+  var have = 0'f32
+  for fi in faces:
+    var poly: seq[Vec3]
+    for v in g.faces[fi].verts: poly.add g.points[v]
+    have += areaOf(poly)
+  let polys = solidFromPlanes(g.brushPlanes(faces)[0])
+  if polys.len < 4: return true
+  var want = 0'f32
+  for (_, poly) in polys: want += areaOf(poly)
+  want > have * 1.25 + 1
+
 proc isConvexClosed*(g: Geometry, faces: seq[int]): bool =
   ## Every corner lies behind every face plane.
   if faces.len < 4: return false
@@ -1065,8 +1088,21 @@ proc removePieces*(g: Geometry, pieces: HashSet[int32]) =
   g.faces = keep
   g.compact()
 
+proc partialPieces*(g: Geometry, faces: HashSet[int]): HashSet[int32] =
+  ## The pieces with some of their faces among faces, and some not. A brush
+  ## split that way doesn't close on either side: its planes would enclose
+  ## nothing, or fill the gap back in, so neither part is a brush.
+  var (inSet, outSet) = (initHashSet[int32](), initHashSet[int32]())
+  for i, f in g.faces:
+    if f.piece < 0 or f.piece >= g.pieces.len: continue
+    if i in faces: inSet.incl f.piece
+    else: outSet.incl f.piece
+  inSet * outSet
+
 proc removeFaces*(g: Geometry, faces: HashSet[int]) =
+  ## A brush left with some of its faces stops being one (partialPieces).
   var keep: seq[Face]
+  for pc in g.partialPieces(faces): g.pieces[pc].brush = false
   for i, f in g.faces:
     if i notin faces: keep.add f
   g.faces = keep
@@ -1150,13 +1186,15 @@ proc reverseWinding*(g: Geometry, faces: HashSet[int]) =
 
 proc duplicateFaces*(g: Geometry, faces: seq[int], offset: Vec3): seq[int] =
   ## Copies the faces (with their own points) into new pieces. Returns the new faces.
+  ## A copy of only some of a brush's faces isn't a brush (partialPieces).
   var pieceMap: Table[int32, int32]
   var pointMap: Table[int32, int32]
+  let partial = g.partialPieces(faces.toHashSet)
   for fi in faces:
     var f = g.faces[fi]
     if f.piece notin pieceMap:
       pieceMap[f.piece] = g.pieces.len.int32
-      g.pieces.add Piece(brush: g.pieces[f.piece].brush, group: g.pieces[f.piece].group,
+      g.pieces.add Piece(brush: g.pieces[f.piece].brush and f.piece notin partial, group: g.pieces[f.piece].group,
                         coll: g.pieces[f.piece].coll)
     f.piece = pieceMap[f.piece]
     f.objectId = -1
@@ -1377,12 +1415,6 @@ proc clipPoints(poly: seq[Vec3], pl: Plane, keepFront: bool): seq[Vec3] =
     if da <= Eps: result.add a
     if (da < -Eps and db > Eps) or (da > Eps and db < -Eps):
       result.add a + (b - a) * (da / (da - db))
-
-proc areaOf(poly: seq[Vec3]): float32 =
-  if poly.len < 3: return 0
-  var s = vec3(0, 0, 0)
-  for k in 1 ..< poly.len - 1: s += (poly[k] - poly[0]).cross(poly[k + 1] - poly[0])
-  s.length / 2
 
 proc centerOf(poly: seq[Vec3]): Vec3 =
   for p in poly: result += p
@@ -2417,6 +2449,333 @@ proc joinEnds*(g: Geometry, a, b: seq[int]): string =
       if v in remap: v = remap[v]
   g.compact()
   ""
+
+# --- bridging edge loops (Blender's Bridge Edge Loops) ---------------------------------------------
+
+type
+  PosKey = (int32, int32, int32)
+
+  BridgeLoop = object
+    ## A closed loop of corners, running the way the faces kept along it run
+    ## (so a new face along an edge runs the other way, as their neighbor).
+    pts: seq[int32]
+    owner: seq[int]    ## Per edge pts[i] -> pts[i+1]: the face kept along it, -1 = none...
+    taken: seq[int]    ## ...and the face removed along it, -1 = none: the look when none is kept.
+
+proc posKey(p: Vec3): PosKey =
+  ## A corner by where it is (faces needn't share their points).
+  (int32(round(p.x * 64)), int32(round(p.y * 64)), int32(round(p.z * 64)))
+
+proc outlineLoops(g: Geometry, faces: seq[int]): seq[(seq[int32], seq[int])] =
+  ## The outline of faces: their edges no other of them runs back along (by
+  ## position), chained into closed loops, each edge the way its face runs it,
+  ## with that face.
+  var have: HashSet[(PosKey, PosKey)]
+  for fi in faces:
+    let f = g.faces[fi]
+    for k in 0 ..< f.verts.len:
+      have.incl (posKey(g.points[f.verts[k]]), posKey(g.points[f.verts[(k + 1) mod f.verts.len]]))
+  type E = tuple[u: int32, ku, kv: PosKey, face: int]
+  var edges: seq[E]
+  var fromKey: Table[PosKey, seq[int]]
+  for fi in faces:
+    let f = g.faces[fi]
+    for k in 0 ..< f.verts.len:
+      let u = f.verts[k]
+      let ku = posKey(g.points[u])
+      let kv = posKey(g.points[f.verts[(k + 1) mod f.verts.len]])
+      if ku == kv or (kv, ku) in have: continue
+      fromKey.mgetOrPut(ku, @[]).add edges.len
+      edges.add (u, ku, kv, fi)
+  var used = newSeq[bool](edges.len)
+  for e0 in 0 ..< edges.len:
+    if used[e0]: continue
+    var pts: seq[int32]
+    var fs: seq[int]
+    var e = e0
+    var closed = false
+    while true:
+      used[e] = true
+      pts.add edges[e].u
+      fs.add edges[e].face
+      if edges[e].kv == edges[e0].ku:
+        closed = true
+        break
+      var next = -1
+      for c in fromKey.getOrDefault(edges[e].kv):
+        if not used[c]:
+          next = c
+          break
+      if next < 0: break
+      e = next
+    if closed and pts.len >= 3: result.add (pts, fs)
+
+proc loopCenter(g: Geometry, pts: seq[int32]): Vec3 =
+  for v in pts: result += g.points[v]
+  result /= pts.len.float32
+
+proc loopLength(g: Geometry, pts: seq[int32]): float32 =
+  for i in 0 ..< pts.len: result += (g.points[pts[(i + 1) mod pts.len]] - g.points[pts[i]]).length
+
+proc meshEndLoop(g: Geometry, fs: seq[int], d: Vec3): (BridgeLoop, seq[int]) =
+  ## The open end of a mesh that faces along d (its outline loop farthest that
+  ## way, past the mesh's middle). A closed mesh is opened there first: the
+  ## faces on its far half facing along d are removed (returned). No loop: none.
+  var (lo, hi) = (Inf.float32, -Inf.float32)
+  for fi in fs:
+    for v in g.faces[fi].verts:
+      lo = min(lo, g.points[v].dot(d))
+      hi = max(hi, g.points[v].dot(d))
+  let mid = (lo + hi) / 2
+  proc farthest(g: Geometry, loops: seq[(seq[int32], seq[int])]): int =
+    result = -1
+    var best = mid - Eps
+    for k, (pts, _) in loops:
+      let c = g.loopCenter(pts).dot(d)
+      if c >= best:
+        best = c
+        result = k
+  var loops = g.outlineLoops(fs)
+  var k = g.farthest(loops)
+  var caps: seq[int]
+  if k < 0:
+    for fi in fs:
+      let f = g.faces[fi]
+      if g.normal(f).dot(d) > 0.5 and g.center(f).dot(d) > mid: caps.add fi
+    if caps.len == 0: return
+    let capSet = caps.toHashSet
+    loops = g.outlineLoops(fs.filterIt(it notin capSet))
+    k = g.farthest(loops)
+    if k < 0: return
+  let (pts, owners) = loops[k]
+  (BridgeLoop(pts: pts, owner: owners, taken: newSeqWith(pts.len, -1)), caps)
+
+proc bridgeFacesOf(g: Geometry, la, lb: BridgeLoop, piece: int32): seq[Face] =
+  ## The faces joining loop la to loop lb, one per pair of edges: quads when
+  ## the loops have as many corners (a bent one as two triangles), else
+  ## triangles spread along both by length. They look like the face along
+  ## la's edge (lb's when la has none), its texture folded on across that
+  ## edge, and take each side's corner colors.
+  let n = la.pts.len
+  let m = lb.pts.len
+  # lb the other way round (B'), so both loops turn the same way: the edge
+  # B'k -> B'k+1 is lb's edge m-2-k reversed.
+  var bp = newSeq[int32](m)
+  var bOwner, bTaken, bCorner = newSeq[int](m)
+  for k in 0 ..< m:
+    bp[k] = lb.pts[m - 1 - k]
+    let e = (2 * m - 2 - k) mod m
+    bOwner[k] = lb.owner[e]
+    bTaken[k] = lb.taken[e]
+    bCorner[k] = (m - 1 - k)   # lb's edge starting at that corner.
+  let ca = g.loopCenter(la.pts)
+  let cb = g.loopCenter(bp)
+  # Line the loops up: the turn of B' that sits best on A (each around its center).
+  var shift = 0
+  if n == m:
+    var best = Inf.float32
+    for s in 0 ..< m:
+      var sum = 0'f32
+      for i in 0 ..< n:
+        sum += ((g.points[la.pts[i]] - ca) - (g.points[bp[(i + s) mod m]] - cb)).lengthSq
+      if sum < best:
+        best = sum
+        shift = s
+  else:
+    var best = Inf.float32
+    for s in 0 ..< m:
+      let dd = ((g.points[la.pts[0]] - ca) - (g.points[bp[s]] - cb)).lengthSq
+      if dd < best:
+        best = dd
+        shift = s
+  proc bIdx(k: int): int = (k + shift) mod m
+  proc lookA(i: int): int =
+    let i = i mod n
+    if la.owner[i] >= 0: la.owner[i] elif la.taken[i] >= 0: la.taken[i] else: -1
+  proc lookB(k: int): int =
+    let k = bIdx(k)
+    if bOwner[k] >= 0: bOwner[k] elif bTaken[k] >= 0: bTaken[k] else: -1
+  proc colorSource(isA: bool, i: int): int =
+    if isA:
+      let i = i mod n
+      if la.owner[i] >= 0: la.owner[i] else: la.taken[i]
+    else:
+      let e = lb.owner[bCorner[bIdx(i)]]
+      if e >= 0: e else: lb.taken[bCorner[bIdx(i)]]
+  type Corner = tuple[v: int32, isA: bool, i: int]
+  proc make(g: Geometry, cs: seq[Corner], segA: int, segB: int): Face =
+    var src = lookA(segA)
+    if src < 0: src = lookB(segB)
+    let s = g.faces[src]
+    result = Face(texture: s.texture, flags: s.flags, scriptId: s.scriptId, untint: s.untint,
+                  light: s.light, model: s.model, objectId: -1, piece: piece)
+    for c in cs: result.verts.add c.v
+    let pl = plane(g.normal(result), g.center(result))
+    let uvm = wrapUVMap(g.uvMapOf(s), g.facePlane(s), pl)
+    for c in cs:
+      result.uvs.add uvm.mapUV(g.points[c.v])
+      let cf = colorSource(c.isA, c.i)
+      result.colors.add(if cf >= 0: g.uvMapOf(g.faces[cf]).colorAt(g.points[c.v]) else: attrOf(s).color)
+  proc area(g: Geometry, cs: seq[Corner]): float32 =
+    for k in 1 ..< cs.len - 1:
+      result += (g.points[cs[k].v] - g.points[cs[0].v]).cross(g.points[cs[k + 1].v] - g.points[cs[0].v]).length / 2
+  proc addTri(g: Geometry, res: var seq[Face], cs: seq[Corner], segA, segB: int) =
+    if g.area(cs) > 1e-4: res.add g.make(cs, segA, segB)
+  proc a(i: int): Corner = (la.pts[i mod n], true, i mod n)
+  proc b(k: int): Corner = (bp[bIdx(k)], false, k mod m)
+  if n == m:
+    for i in 0 ..< n:
+      let quad = @[a(i + 1), a(i), b(i), b(i + 1)]
+      let pq = quad.mapIt(g.points[it.v])
+      let nq = (pq[1] - pq[0]).cross(pq[2] - pq[0]) + (pq[2] - pq[0]).cross(pq[3] - pq[0])
+      let flat = nq.length > 1e-6 and abs((pq[3] - pq[0]).dot(nq.normalize)) <= Eps
+      if flat and g.area(quad) > 1e-4: result.add g.make(quad, i, i)
+      else:
+        g.addTri(result, @[a(i + 1), a(i), b(i)], i, i)
+        g.addTri(result, @[a(i + 1), b(i), b(i + 1)], i, i)
+  else:
+    # Walk both loops by the share of their length reached, a triangle a step.
+    proc fractions(g: Geometry, pts: seq[int32], start: int): seq[float32] =
+      let total = max(g.loopLength(pts), 1e-6)
+      result.add 0
+      var s = 0'f32
+      for k in 0 ..< pts.len:
+        let p = g.points[pts[(start + k) mod pts.len]]
+        let q = g.points[pts[(start + k + 1) mod pts.len]]
+        s += (q - p).length
+        result.add s / total
+    let ta = g.fractions(la.pts, 0)
+    let tb = g.fractions(bp, shift)
+    var (i, j) = (0, 0)
+    while i < n or j < m:
+      if j == m or (i < n and ta[i + 1] <= tb[j + 1]):
+        g.addTri(result, @[a(i + 1), a(i), b(j)], i, j)
+        inc i
+      else:
+        g.addTri(result, @[a(i), b(j), b(j + 1)], i, j)
+        inc j
+
+proc finishBridge(g: Geometry, pairs: seq[(BridgeLoop, BridgeLoop)], remove: HashSet[int]): (string, seq[int]) =
+  ## Removes the faces in remove and adds the faces bridging each pair, each
+  ## pair's as a new piece of its own, in the group of its look. Returns the
+  ## new faces.
+  for (la, lb) in pairs:
+    var ka: HashSet[PosKey]
+    for v in la.pts: ka.incl posKey(g.points[v])
+    for v in lb.pts:
+      if posKey(g.points[v]) in ka: return ("they're already joined", @[])
+  let piecesBefore = g.pieces.len
+  var made: seq[Face]
+  for (la, lb) in pairs:
+    var lookFace = -1
+    for f in la.owner & la.taken & lb.owner & lb.taken:
+      if f >= 0:
+        lookFace = f
+        break
+    let from0 = if lookFace >= 0: g.faces[lookFace].piece else: -1'i32
+    g.pieces.add(if from0 >= 0 and from0 < piecesBefore:
+                   Piece(group: g.pieces[from0].group, coll: g.pieces[from0].coll) else: Piece())
+    let fs = g.bridgeFacesOf(la, lb, g.pieces.high.int32)
+    if fs.len == 0:
+      g.pieces.setLen(piecesBefore)
+      return ("two of the loops are on top of each other", @[])
+    made.add fs
+  for pc in g.partialPieces(remove): g.pieces[pc].brush = false
+  var faces: seq[Face]
+  for i, f in g.faces:
+    if i notin remove: faces.add f
+  let first = faces.len
+  faces.add made
+  g.faces = faces
+  g.compact(keepPieces = true)
+  ("", toSeq(first ..< g.faces.len))
+
+proc bridgeMeshes*(g: Geometry, a, b: seq[int]): (string, seq[int]) =
+  ## Bridge loop on two meshes: each one's open end facing the other (a closed
+  ## mesh's end is opened first: its faces there facing the other go) joined
+  ## to the other's by new faces. Nothing moves. Returns why it can't, or ""
+  ## and the new faces.
+  proc mid(g: Geometry, fs: seq[int]): Vec3 =
+    var lo = vec3(Inf.float32)
+    var hi = vec3(-Inf.float32)
+    for fi in fs:
+      for v in g.faces[fi].verts:
+        lo = min(lo, g.points[v])
+        hi = max(hi, g.points[v])
+    (lo + hi) / 2
+  var d = g.mid(b) - g.mid(a)
+  if d.length < Eps: return ("the two have the same center", @[])
+  d = d.normalize
+  let (la, capsA) = g.meshEndLoop(a, d)
+  let (lb, capsB) = g.meshEndLoop(b, -d)
+  if la.pts.len < 3 or lb.pts.len < 3: return ("one of them has no end facing the other", @[])
+  g.finishBridge(@[(la, lb)], (capsA & capsB).toHashSet)
+
+proc bridgeFaces*(g: Geometry, faces: seq[int]): (string, seq[int]) =
+  ## Bridge loop on the selected faces, each its own loop: every face is paired
+  ## with the selected face facing it (opposite ways, each in front of the
+  ## other, the one most straight across first), both are removed and new faces
+  ## join their outlines, quads when they have as many corners. Faces next to
+  ## each other give walls next to each other, so each pair is a segment of
+  ## its own (a new piece). Returns why it can't, or "" and the new faces.
+  if faces.len < 2 or faces.len mod 2 != 0:
+    return ("select faces in pairs that face each other (" & $faces.len & " selected)", @[])
+  let remove = faces.toHashSet
+  var ns, cs: seq[Vec3]
+  for fi in faces:
+    ns.add g.normal(g.faces[fi])
+    cs.add g.center(g.faces[fi])
+  # Every pair that faces each other, by how far off straight across it is.
+  var cands: seq[(float32, int, int)]
+  for i in 0 ..< faces.len:
+    for j in i + 1 ..< faces.len:
+      if ns[i].dot(ns[j]) > -0.5: continue
+      let d = cs[j] - cs[i]
+      let along = d.dot(ns[i])
+      if along <= Eps or -d.dot(ns[j]) <= Eps: continue
+      let off = (d - ns[i] * along).length
+      let corners = abs(g.faces[faces[i]].verts.len - g.faces[faces[j]].verts.len).float32
+      cands.add (off + corners * 1000 + along * 1e-3'f32, i, j)
+  cands.sort(proc(x, y: (float32, int, int)): int = cmp(x[0], y[0]))
+  var partner = newSeqWith(faces.len, -1)
+  for (_, i, j) in cands:
+    if partner[i] < 0 and partner[j] < 0:
+      partner[i] = j
+      partner[j] = i
+  let alone = partner.countIt(it < 0)
+  if alone > 0:
+    return ($alone & " of the selected faces have no selected face facing them", @[])
+  # The faces kept, by their edges: a new face along an outline edge is their neighbor.
+  var keptEdge: Table[(PosKey, PosKey), int]
+  for i, f in g.faces:
+    if i in remove: continue
+    for c in 0 ..< f.verts.len:
+      keptEdge[(posKey(g.points[f.verts[c]]), posKey(g.points[f.verts[(c + 1) mod f.verts.len]]))] = i
+  proc loopOf(g: Geometry, fi: int): BridgeLoop =
+    ## The face's outline turned round: the way the faces kept beside it run.
+    let f = g.faces[fi]
+    let n = f.verts.len
+    result = BridgeLoop(pts: newSeq[int32](n), owner: newSeq[int](n), taken: newSeqWith(n, fi))
+    for k in 0 ..< n: result.pts[k] = f.verts[n - 1 - k]
+    for k in 0 ..< n:
+      let e = (posKey(g.points[result.pts[k]]), posKey(g.points[result.pts[(k + 1) mod n]]))
+      result.owner[k] = keptEdge.getOrDefault(e, -1)
+    # Use the kept faces' own points, so the new faces stay joined to them.
+    for k in 0 ..< n:
+      let key = posKey(g.points[result.pts[k]])
+      block found:
+        for o in [result.owner[k], result.owner[(k + n - 1) mod n]]:
+          if o < 0: continue
+          for v in g.faces[o].verts:
+            if posKey(g.points[v]) == key:
+              result.pts[k] = v
+              break found
+  var pairs: seq[(BridgeLoop, BridgeLoop)]
+  for i in 0 ..< faces.len:
+    if i < partner[i]:
+      # The lower-numbered face's side leads (its look comes first).
+      pairs.add (g.loopOf(faces[i]), g.loopOf(faces[partner[i]]))
+  g.finishBridge(pairs, remove)
 
 proc extendFace*(g: Geometry, fi: int, p, q, along: Vec3): int =
   ## A new face on fi's plane, from fi's edge p..q (corners in fi's order) out

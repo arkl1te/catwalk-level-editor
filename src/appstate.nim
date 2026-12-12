@@ -27,6 +27,8 @@ const
   StartFlySpeed* = DefaultFlySpeed / (FlyWheelStep * FlyWheelStep * FlyWheelStep * FlyWheelStep *
                    FlyWheelStep * FlyWheelStep * FlyWheelStep)
     ## The fly speed to begin with: factor 0.21 (seven wheel notches below 1).
+  WheelMoveShare* = 0.2'f32        ## 3D wheel: share of the distance to what's aimed at, per notch.
+  WheelMinStep* = 1'f32            ## 3D wheel: smallest move per notch, so it still gets through.
   MinTexThumb* = 32'f32            ## Texture browser tile sizes Ctrl+wheel zooms between.
   MaxTexThumb* = 256'f32
   DefaultTexThumb* = 56'f32
@@ -51,6 +53,7 @@ type
     toolFace = "Face"
     toolClip = "Clip"
     toolSpin = "Spin extrude" ## Turns the selected faces around an anchor into brushes (spinextrude.nim).
+    toolArray = "Array"       ## Copies the selection in a row out to an end point (arraySelection).
     toolRotate = "Rotate"
     toolScale = "Scale"
 
@@ -87,7 +90,7 @@ type
     dkNone, dkMove, dkBox, dkLook, dkOrbit, dkPan, dkDraw, dkHandles, dkExtrude, dkRotate,
     dkScale, dkClipPoint, dkPaint, dkPaintFaces, dkSlide, dkSplit, dkStamp, dkRotateCenter,
     dkClipNew, dkAssembleRect, dkAssembleDup, dkPlace, dkPaintTexture, dkGizmo, dkBoxFace, dkSelRect, dkCut, dkIgnore,
-    dkScaleObj, dkSpinAnchor
+    dkScaleObj, dkSpinAnchor, dkArrayEnd
 
   Press* = object
     ## A left button press in a map view: a click until it moves 2 pixels,
@@ -171,7 +174,7 @@ type
                                        ## on startWorld + axis*s nearest the mouse ray (TrenchBroom).
     vertical*: bool
     moved*: bool
-    anchorWasSet*: bool                ## Spin anchor drag: an anchor was there before (Esc puts it back).
+    anchorWasSet*: bool                ## Spin anchor or array end drag: one was there before (Esc puts it back).
     objs*: seq[LevelObject]
     startPose*: seq[(Vec3, Vec3)]
     startScales*: seq[Vec3]            ## Furniture scale gizmo: each of objs' scale at the start.
@@ -544,6 +547,7 @@ type
     collsPicked*: HashSet[int32]    ## Collections selected on the Map panel.
     collRename*: int32              ## The collection being renamed on the Map panel (0 = none).
     selPieces*: HashSet[int32]
+    selOrder*: seq[int32]           ## selPieces in the order they were selected (syncSelOrder), for Extrude subtract.
     selFaces*: HashSet[int]         ## Face selection (Shift+click).
     lastFace*: int                  ## Face clicked last; the Face tab shows it.
     selHandles*: HashSet[string]    ## Vertex/edge/face tool handles (by position key).
@@ -551,6 +555,8 @@ type
     clipPoints*: seq[ClipPoint]
     clipFace*: seq[Vec3]            ## Clip along a double-clicked face: its corners (else empty).
     clipSide*: Side
+    clipAxisLock*: array[3, bool]   ## Clip X/Y/Z toggles: the cut plane's tilt along that world axis flattened.
+    clipAtEnd*: bool                ## With Lock tilt: the straightened cut goes through the end edge (the default), else the start edge.
     dock*: DockNode                 ## The panel layout (dock.nim).
     dockPress*: tuple[on: bool, kind: PanelKind, at: Vec2]  ## A press on a panel's tab.
     dockDragging*: bool             ## That tab is being dragged to another place.
@@ -705,6 +711,7 @@ type
     toolBarDragButton*: int         ## and its buttons' side.
     toolBarDragStep*: float32       ## Its columns' spacing when that drag began: the mouse picks columns by it.
     toolRowW*: float32              ## The floating tool options row's width, as its controls measured last frame.
+    toolHintW*: float32             ## The tool hint row's width under it, as measured last frame (0: no hint).
     floatSpan*: (int, int)          ## The UI vertices of the tool bar and that row: raised over the views' overlays.
     shape*: ShapeKind
     shapeSides*: float
@@ -724,8 +731,19 @@ type
     spinAngle*: float               ## ...how far they turn (degrees, 1..360),
     spinSegments*: float            ## ...in how many brushes,
     spinRings*: float               ## ...each face first cut into this many rings out from the axis,
+    spinRise*: float                ## ...each segment raised this much more along the axis (stairs),
+    spinCarve*: bool                ## ...or taken out of the brushes it goes into, along its cuts (not saved),
     spinInner*: bool                ## ...the faces nobody sees then made Invisible (layout.json),
     spinHover*: tuple[ok: bool, pos: Vec3, view: int]  ## ...and where a click would put the anchor.
+    arrayEnd*: Vec3                 ## Array: where the last copy's base goes (selectionBase)...
+    arrayEndSet*: bool              ## ...once one is placed (clicked, dragged or typed),
+    arrayEndText*: string           ## ...as its field shows it,
+    arrayCopies*: float             ## ...how many copies (the selection not counted),
+    arraySnap*: bool                ## ...each copy's offset on the grid (layout.json),
+    arraySnapEnds*: bool            ## ...and with it, the start and end bases on grid points (layout.json),
+    arrayFixed*: bool               ## ...or each copy arrayCells grid cells past the one before (layout.json),
+    arrayCells*: float              ## ...that many (not saved),
+    arrayHover*: tuple[ok: bool, pos: Vec3, view: int]  ## ...and where a click would put the end.
     splitX*, splitY*: float32       ## Map view dividers (fractions).
     entityBrowserH*: float32        ## Classes page: the class list's height.
     classListFolded*: bool          ## Classes page: the class list is down to its title.
@@ -755,6 +773,7 @@ type
     scriptBslPreview*: bool         ## Scripts panel: a .bslx shows the .bsl Build makes of it beside it.
     scriptSoundVolume*: float       ## Scripts panel's sound player volume (Oni's 0..1, as a script's volume argument).
     showObjectNames*: bool
+    showPolyCount*: bool            ## View > Poly count: the view's top right corner counts the selection's and the built level's geometry.
     browserPress*: (int, Vec2)      ## Entity browser: preset pressed (-1 = none) and where.
     presets*: seq[Preset]           ## Entity browser: built in, then the library's.
     catalog*: Catalog               ## Entity tab: values each field accepts.
@@ -866,6 +885,8 @@ type
                                     ## box, 2: the one selected object.
     rescaleCorner*: array[3, bool]  ## The corner: the high side of X, Y and Z.
     rescaleError*: string
+    joinOpen*: bool                 ## Edit > Join... is up: which join, Enter to confirm.
+    joinMode*: int                  ## 0: the default join (ends meet halfway), 1: bridge loop.
     inwardOpen*: bool               ## Run > Add-Ons > Inward Faces is up.
     inwardTarget*: int              ## 0: the whole level, 1: the selection.
     inwardAction*: int              ## 0: the Invisible flag, 1: remove (InwardAction; shared with
@@ -1001,7 +1022,7 @@ proc defaultFov*(a: App): float32 =
 
 proc setupOpen*(a: App): bool = a.setupWin != nil and a.setupWin.visible
 
-proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen or a.modelImportOpen or a.tbMapOpen or a.rescaleOpen or a.inwardOpen
+proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen or a.modelImportOpen or a.tbMapOpen or a.rescaleOpen or a.inwardOpen or a.joinOpen
 
 proc toggleRealtime*(a: App) =
   ## Realtime preview: Sound objects play (panels.updateRealtime) and the
@@ -1073,6 +1094,24 @@ proc selection*(a: App): seq[LevelObject] =
 
 proc hasSelection*(a: App): bool =
   a.selPieces.len > 0 or a.selFaces.len > 0 or a.selection.len > 0
+
+proc syncSelOrder*(a: App) =
+  ## Brings selOrder up to selPieces: pieces no longer selected leave it,
+  ## newly selected ones join its end (several at once in piece order). Run
+  ## every frame, so a piece clicked before another stays ahead of it.
+  var keep: seq[int32]
+  var seen: HashSet[int32]
+  for pc in a.selOrder:
+    if pc in a.selPieces and pc notin seen:
+      keep.add pc
+      seen.incl pc
+  if keep.len != a.selPieces.len:
+    var fresh: seq[int32]
+    for pc in a.selPieces:
+      if pc notin seen: fresh.add pc
+    fresh.sort
+    keep.add fresh
+  a.selOrder = keep
 
 proc clearSelection*(a: App) =
   for o in a.objects: o.selected = false
@@ -2577,6 +2616,7 @@ proc loadLayout*(a: App) =
     if parts != {}: a.previewParts = parts
   a.showGizmos = j{"gizmos"}.getBool(a.showGizmos)
   a.opts.decalsUnlit = j{"decalsUnlit"}.getBool(a.opts.decalsUnlit)
+  a.showPolyCount = j{"polyCount"}.getBool(a.showPolyCount)
   if j{"ratioLocks"} != nil and j["ratioLocks"].kind == JArray:
     a.ratioLocks.clear()
     for n in j["ratioLocks"]: a.ratioLocks.incl n.getStr
@@ -2586,6 +2626,9 @@ proc loadLayout*(a: App) =
   a.uvLock = j{"uvLock"}.getBool(a.uvLock)
   a.shapeGroup = j{"groupShapes"}.getBool(a.shapeGroup)
   a.spinInner = j{"spinInnerInvisible"}.getBool(a.spinInner)
+  a.arraySnap = j{"arraySnap"}.getBool(a.arraySnap)
+  a.arraySnapEnds = j{"arraySnapEnds"}.getBool(a.arraySnapEnds)
+  a.arrayFixed = j{"arrayFixed"}.getBool(a.arrayFixed)
   a.gizmoLocal = j{"gizmoLocal"}.getBool(a.gizmoLocal)
   a.multiSnap = j{"multisurfaceSnap"}.getBool(a.multiSnap)
   a.uvView.height = clamp(j{"uvViewHeight"}.getFloat(a.uvView.height), MinUvViewH, MaxUvViewH).float32
@@ -2635,8 +2678,8 @@ proc saveLayout*(a: App) =
       "flySpeed": a.flySpeed, "renderMode": $a.opts.mode,
       "realtimePreview": a.previewParts.toSeq.mapIt($it),
       "gizmos": a.showGizmos, "gizmosHidden": a.gizmoHidden.toSeq.sorted, "ratioLocks": a.ratioLocks.toSeq.sorted,
-      "toolBarColumns": a.toolBarColumns, "toolBarHidden": a.toolBarHidden, "toolBarButton": a.toolBarButton, "decalsUnlit": a.opts.decalsUnlit,
-      "uvLock": a.uvLock, "groupShapes": a.shapeGroup, "spinInnerInvisible": a.spinInner, "gizmoLocal": a.gizmoLocal, "multisurfaceSnap": a.multiSnap, "uvViewHeight": a.uvView.height, "uvGrid": a.uvView.grid,
+      "toolBarColumns": a.toolBarColumns, "toolBarHidden": a.toolBarHidden, "toolBarButton": a.toolBarButton, "decalsUnlit": a.opts.decalsUnlit, "polyCount": a.showPolyCount,
+      "uvLock": a.uvLock, "groupShapes": a.shapeGroup, "spinInnerInvisible": a.spinInner, "arraySnap": a.arraySnap, "arraySnapEnds": a.arraySnapEnds, "arrayFixed": a.arrayFixed, "gizmoLocal": a.gizmoLocal, "multisurfaceSnap": a.multiSnap, "uvViewHeight": a.uvView.height, "uvGrid": a.uvView.grid,
       "editorOnly": a.showEditorOnly, "editorOnlyParts": a.editorOnlyParts.toSeq.mapIt($it),
       "notesRange": a.notesRange, "photoKonokoGeneric": not a.photoNoKonoko,
       "realtimeSoundVolume": a.previewSoundVolume, "realtimeMusicVolume": a.previewMusicVolume, "window": {"x": a.winPos.x, "y": a.winPos.y,
@@ -3759,6 +3802,188 @@ proc moveSelection*(a: App, d: Vec3, label = "Move") =
     a.releaseTextures(hold)
   a.transformSelectedGroups(affineOf(proc(p: Vec3): Vec3 = p + d))
   a.push editCmd(label, sel, before, geoBefore, a.geo)
+
+# --- array -------------------------------------------------------------------------------------
+
+const
+  MaxArrayCopies* = 256
+  MaxArrayCells* = 4096.0
+
+type ArrayPlan* = object
+  ## Where Array's copies go (arrayPlan).
+  start*: Vec3                ## The selection's base (selectionBase).
+  shift*: Vec3                ## Snap ends: how far the selection moves to put that base on the grid.
+  offsets*: seq[Vec3]         ## Each copy's offset from where the selection is now (shift included).
+  err*: string                ## Why there's nothing to make ("" = offsets are ready).
+
+proc selectionMedian*(a: App): (bool, Vec3) =
+  ## Blender's Median Point for whole things: the average of each selected
+  ## thing's own middle, an object's origin, a piece's corners averaged, a
+  ## face that's selected on its own its corners averaged. A big piece counts
+  ## as much as a small one.
+  var sum = vec3(0, 0, 0)
+  var n = 0
+  for o in a.selection:
+    sum += o.pos
+    inc n
+  if a.geo != nil:
+    proc middle(a: App, faces: openArray[int]): (bool, Vec3) =
+      var seen: HashSet[int32]
+      var c = vec3(0, 0, 0)
+      for fi in faces:
+        for v in a.geo.faces[fi].verts:
+          if not seen.containsOrIncl(v): c += a.geo.points[v]
+      if seen.len > 0: result = (true, c / seen.len.float32)
+    for pc in a.selPieces:
+      let (ok, c) = a.middle(a.facesOfPiece(pc))
+      if ok:
+        sum += c
+        inc n
+    for fi in a.selFaces:
+      if fi notin 0 ..< a.geo.faces.len or a.geo.faces[fi].piece in a.selPieces: continue
+      let (ok, c) = a.middle([fi])
+      if ok:
+        sum += c
+        inc n
+  if n > 0: result = (true, sum / n.float32)
+
+proc selectionBase*(a: App): (bool, Vec3) =
+  ## Array's pivot: the bottom of the selection (its lowest point, Y is up)
+  ## under its median point, so an end point clicked on a floor stands the
+  ## last copy on it.
+  let (ok, m) = a.selectionMedian
+  let (bok, lo, _) = a.selectionBounds
+  if ok and bok: result = (true, vec3(m.x, lo.y, m.z))
+  elif ok: result = (true, m)
+
+proc arrayPlan*(a: App): ArrayPlan =
+  ## Array: copies spread evenly from the selection's base to the end point,
+  ## the last one's base on the end; with Fixed distance, each copy
+  ## arrayCells grid cells past the one before, toward the end point and on
+  ## past it (the end only gives the way). Snap to grid moves each copy the
+  ## least it takes, on each axis, to put its nearest edge (of its bounds) on
+  ## a grid line, never its middle. Snap ends first does that to the
+  ## selection itself (it moves there) and puts the end point on the grid.
+  let geoSel = a.geo != nil and (a.selPieces.len > 0 or a.selFaces.len > 0)
+  if a.selection.len == 0 and not geoSel:
+    result.err = "Select what to copy (Ctrl+click adds or removes)"
+    return
+  let (ok, s) = a.selectionBase
+  if not ok:
+    result.err = "Select what to copy (Ctrl+click adds or removes)"
+    return
+  result.start = s
+  if not a.arrayEndSet:
+    result.err = "Click where the last copy's base goes"
+    return
+  let n = clamp(a.arrayCopies.int, 1, MaxArrayCopies)
+  let g = a.grid
+  let (_, lo, hi) = a.selectionBounds
+  proc edgeSnapped(off: Vec3): Vec3 =
+    # The selection's bounds moved by off, then on each axis by whichever is
+    # less: its low edge onto the nearest grid line or its high edge.
+    result = off
+    for i in 0 .. 2:
+      let l = lo[i] + off[i]
+      let h = hi[i] + off[i]
+      let dl = snapTo(l, g) - l
+      let dh = snapTo(h, g) - h
+      result[i] = result[i] + (if abs(dl) <= abs(dh): dl else: dh)
+  var e = a.arrayEnd
+  var s0 = s
+  if a.arraySnap and a.arraySnapEnds:
+    result.shift = edgeSnapped(vec3(0, 0, 0))
+    s0 = s + result.shift
+    e = vec3(snapTo(e.x, g), snapTo(e.y, g), snapTo(e.z, g))
+  var dir = e - s0
+  if a.arrayFixed:
+    if dir.length < 1e-4:
+      result.err = "The end point is on the selection's base: it gives no way to go"
+      return
+    dir = dir.normalize * (clamp(a.arrayCells, 1, MaxArrayCells).float32 * g)
+  for k in 1 .. n:
+    let d = if a.arrayFixed: dir * k.float32 else: dir * (k.float32 / n.float32)
+    let off = s0 + d - s
+    result.offsets.add(if a.arraySnap: edgeSnapped(off) else: off)
+  let sh = result.shift
+  if result.offsets.allIt((it - sh).length < 1e-4):
+    result.err = "The end is on the selection's base: every copy would be in the same place"
+
+proc arraySelection*(a: App): bool =
+  ## Array's Apply: the copies arrayPlan says, as Ctrl+D makes them (groups
+  ## copied as groups, a group's members stay in its open group, UV lock
+  ## followed), and with Snap ends the selection's move onto the grid, all in
+  ## one undo step. The selection stays selected and its copies join it.
+  a.expandGroupSelection()
+  let plan = a.arrayPlan
+  if plan.err.len > 0:
+    a.say("Could not make the array: " & plan.err, true)
+    return
+  let sel = a.selection
+  let geoSel = a.geo != nil and (a.selPieces.len > 0 or a.selFaces.len > 0)
+  let geoBefore = if a.geo != nil: a.geo.clone else: nil
+  var c = Cmd(label: "Array", kind: ckAdd, geoBefore: geoBefore)
+  if plan.shift.length >= 1e-6:
+    # Snap ends: the selection itself onto the grid first (moveSelection's
+    # work, its objects' change kept as a step inside this one).
+    let before = snapshotObjects(sel)
+    for o in sel: a.setPose(o, o.pos + plan.shift, o.rot)
+    if geoSel:
+      let faces = a.selectedFaceSet
+      let hold = a.holdTextures(faces)
+      a.geo.detachPoints(faces)
+      a.geo.movePoints(a.geo.pointsOf(faces), plan.shift)
+      a.releaseTextures(hold)
+    let d = plan.shift
+    a.transformSelectedGroups(affineOf(proc(p: Vec3): Vec3 = p + d))
+    if sel.len > 0:
+      var m = Cmd(label: "Array", kind: ckEdit, objs: sel, before: before)
+      for o in sel: m.after.add o.snapshot
+      c.extra.add m
+  let src = if geoSel: a.selectedFaceSet.toSeq.sorted else: @[]
+  var id = a.objects.nextId
+  var madeObjs: seq[LevelObject]
+  var madePieces: seq[int32]
+  for off in plan.offsets:
+    let d = off - plan.shift          # from where the selection is now
+    let groupMap = a.copySelectedGroups(d, false)
+    for o in sel:
+      let dup = o.duplicate(id)
+      let og = a.objGroup(o)
+      a.addToGroup(dup, groupMap.getOrDefault(og, og))
+      inc id
+      if a.geo != nil and o.objectCode != -1:
+        let faces = a.geo.objectFaces(o.objectCode)
+        let added = a.geo.duplicateFaces(faces, vec3(0, 0, 0))
+        for fi in added: a.geo.faces[fi].objectId = dup.objectCode
+      a.setPose(dup, dup.pos + d, dup.rot)
+      a.objects.add dup
+      a.ensureVisible(dup)
+      c.objs.add dup
+      c.indices.add dup.file.list.findChild(dup.node)
+      madeObjs.add dup
+    if geoSel:
+      var hold = a.holdTextures(src.toHashSet)
+      let added = a.geo.duplicateFaces(src, d)
+      # Each copy keeps its original's mapping (added is in src's order).
+      for h in hold.mitems: h.face = added[src.binarySearch(h.face)]
+      a.releaseTextures(hold)
+      var seen: HashSet[int32]
+      for fi in added:
+        let pc = a.geo.faces[fi].piece
+        if seen.containsOrIncl(pc): continue
+        madePieces.add pc
+        a.geo.pieces[pc].group = groupMap.getOrDefault(a.geo.pieces[pc].group, a.geo.pieces[pc].group)
+  if a.geo != nil: c.geoAfter = a.geo.clone
+  a.push c
+  # The originals stay selected (the geometry undo puts back clears pieces,
+  # so this is the state after it) and the copies join them.
+  for o in madeObjs: o.selected = true
+  for pc in madePieces: a.selPieces.incl pc
+  let n = plan.offsets.len
+  a.say &"Array: {n} cop" & (if n == 1: "y" else: "ies") &
+        (if plan.shift.length >= 1e-6: ", the selection moved onto the grid" else: "")
+  true
 
 proc rotateSelection*(a: App, axis: Vec3, deg: float32, label = "Rotate") =
   ## Rotates the selection about its center (objects also turn in place).

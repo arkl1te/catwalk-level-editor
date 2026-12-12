@@ -606,6 +606,34 @@ proc blocked(b: ptr Bvh, o, target: Vec3): bool =
   d /= len
   blockedAlong(b, o, d, len)
 
+proc blockedPast(b: ptr Bvh, o, target: Vec3, fa, fb: int32, skip: seq[bool]): bool =
+  ## Whether a triangle lies between o and target, those of faces fa and fb
+  ## and of the faces skip marks left out.
+  if b.nodes.len == 0: return false
+  var d = target - o
+  let len = d.length
+  if len < 1e-6: return false
+  d /= len
+  let inv = invDir(d)
+  var stack: array[BvhStack, int32]
+  var sp = 1
+  stack[0] = 0
+  while sp > 0:
+    dec sp
+    let ni = stack[sp]
+    let nd = b.nodes[ni].addr
+    if nd.enterBox(o, inv, len) < 0: continue
+    if nd.count > 0:
+      for t in nd.first ..< nd.first + nd.count:
+        let f = b.face[t]
+        if f == fa or f == fb or skip[f]: continue
+        let tt = b.tris[t].hitTri(o, d, len)
+        if tt >= 0 and b.tris[t].addr.onTri(o, d, tt): return true
+    else:
+      stack[sp] = nd.first
+      stack[sp + 1] = ni + 1
+      sp += 2
+
 proc nearestHit(b: ptr Bvh, o, d: Vec3, len: float32, u, v: var float32): int32 =
   ## The nearest triangle within len of o along the unit vector d (len may be
   ## infinite), either side, or -1; u, v: where on it (barycentric, toward e1
@@ -665,13 +693,51 @@ proc nearestHit(b: ptr Bvh, o, d: Vec3, len: float32, u, v: var float32): int32 
         stack[sp] = c2
         inc sp
 
+const TouchSlack = 1e-3'f32   ## Hits this close along a ray count as the same spot (faces touching).
+
 proc insideSolid(b: ptr Bvh, o, d: Vec3, len: float32): bool =
   ## Whether the nearest triangle within len of o, along the unit vector d, is
-  ## one seen from behind (of several at the very same distance, the first in
-  ## the geometry's order, as nearestHit takes it).
-  var u, v: float32
-  let ti = nearestHit(b, o, d, len, u, v)
-  ti >= 0 and dot(cross(b.tris[ti].e1, b.tris[ti].e2), d) > 0
+  ## one seen from behind. Where solids touch, the ray leaves one through its
+  ## back face just where it enters the next through a front face: a back face
+  ## at the nearest spot (within TouchSlack) is enough, whichever face comes
+  ## first in the geometry. Taking the first one made a corner covered by a
+  ## piece count as uncovered when an earlier piece touched that piece's far
+  ## side (a group duplicated and flipped against itself: its copy's corners
+  ## under the cover baked dark).
+  if b.nodes.len == 0: return false
+  var front, back = Inf.float32
+  let inv = invDir(d)
+  var stack: array[BvhStack, int32]
+  var sp = 1
+  stack[0] = 0
+  while sp > 0:
+    dec sp
+    let ni = stack[sp]
+    let nd = b.nodes[ni].addr
+    let reach = min(len, min(front, back) + TouchSlack)
+    if nd.enterBox(o, inv, reach) < 0: continue
+    if nd.count > 0:
+      for ti in nd.first ..< nd.first + nd.count:
+        let t = b.tris[ti].addr
+        let p = cross(d, t.e2)
+        let det = dot(t.e1, p)
+        if abs(det) < 1e-9: continue
+        let invDet = 1 / det
+        let s = o - t.a
+        let uu = dot(s, p) * invDet
+        if uu < 0 or uu > 1: continue
+        let q = cross(s, t.e1)
+        let vv = dot(d, q) * invDet
+        if vv < 0 or uu + vv > 1: continue
+        let tt = dot(t.e2, q) * invDet
+        if tt <= 1e-4 or tt > len or not t.onTri(o, d, tt): continue
+        if dot(cross(t.e1, t.e2), d) > 0: back = min(back, tt)
+        else: front = min(front, tt)
+    else:
+      stack[sp] = ni + 1
+      stack[sp + 1] = nd.first
+      sp += 2
+  back <= len and back <= front + TouchSlack
 
 # --- which lights reach where ------------------------------------------------------------
 
@@ -1566,23 +1632,116 @@ type
 # normal; inside the face, against the corners' normals mixed as its colors
 # are. Shadows still come from the faces as they are (rays leave the face
 # itself). Where smoothed faces share a corner, the fit gives them one color.
+#
+# A face pressed flat against a brush's side, back to back with it (where two
+# brushes touch: the two halves of a cylinder cut in two, a half pillar's end
+# on a wall), is no part of the surface: nobody sees it. Smoothed, its normal
+# would bend its neighbours' (a cylinder's cut end is about 80 degrees from the
+# segments beside it, within the default 89) and the fit would give a segment's
+# corner the end's color, the two halves each the other's end: light on one
+# side of the cut, dark on the other. So it isn't smoothed (flushCovered).
 
-proc smoothNormals(g: Geometry, lit: seq[bool]): (seq[int32], seq[Vec3]) =
+const
+  CoverPlaneTol = 0.05'f32  ## A covering side: its plane this close to the face's corners...
+  CoverEdgeTol = 0.01'f32   ## ...which are inside it, or this close outside.
+
+proc flushCovered(g: Geometry, cand: seq[bool]): seq[bool] =
+  ## Per face that cand marks (others: false): whether all of it lies on sides
+  ## of brushes facing the other way, back to back with it. Not a two-sided face
+  ## (seen from behind too). The covering sides: brushes' (closed solids) in
+  ## shown pieces, none that lets what's behind it be seen or can go away
+  ## (Transparent, Ghost, door frame, a script id, an object's), and Invisible
+  ## ones only on a brush with a drawn side (a clip brush Invisible all round
+  ## hides nothing).
+  result = newSeq[bool](g.faces.len)
+  var wanted = false
+  for fi, f in g.faces:
+    if cand[fi] and f.verts.len >= 3 and (f.flags and gfTwoSided) == 0:
+      wanted = true
+      break
+  if not wanted: return
+  proc solidSide(f: Face): bool =
+    f.verts.len >= 3 and f.objectId == -1 and f.scriptId == 0 and
+      (f.flags and (gfTransparent or gfGhost or gfDoorFrame)) == 0 and not f.texture.startsWith("_marker")
+  var drawn = newSeq[bool](g.pieces.len)
+  for f in g.faces:
+    if f.piece >= 0 and f.piece < g.pieces.len and f.solidSide and (f.flags and gfInvisible) == 0:
+      drawn[f.piece] = true
+  # The planes by their normal and distance, rounded off the steps level
+  # coordinates fall on (halves, 1/32ths); a side is filed under its back's
+  # plane, which is the plane of the faces it covers.
+  proc nKey(x: float32): int32 = int32(floor(x * 512 + 0.3183))
+  proc dKey(d: float32): int32 = int32(floor(d * 8 + 0.3183))
+  var sides = initTable[(int32, int32, int32, int32), seq[int32]]()
+  for fi, f in g.faces:
+    if f.piece < 0 or f.piece >= g.pieces.len or not f.solidSide: continue
+    let pc = g.pieces[f.piece]
+    if not pc.brush or pc.hidden or not drawn[f.piece]: continue
+    let n = -g.normal(f)
+    let d = dot(n, g.center(f))
+    sides.mgetOrPut((nKey(n.x), nKey(n.y), nKey(n.z), dKey(d)), @[]).add fi.int32
+  if sides.len == 0: return
+  proc inside(g: Geometry, s: Face, sn: Vec3, p: Vec3): bool =
+    ## p on side s (normal sn) and within it, give or take the tolerances.
+    if abs(dot(sn, p - g.points[s.verts[0]])) > CoverPlaneTol: return false
+    let m = s.verts.len
+    for k in 0 ..< m:
+      let a = g.points[s.verts[k]]
+      let e = g.points[s.verts[(k + 1) mod m]] - a
+      let l = e.length
+      if l < 1e-6: continue
+      # Inside a side turning counter-clockwise about sn: left of each edge.
+      if dot(cross(e, p - a), sn) / l < -CoverEdgeTol: return false
+    true
+  var near: seq[int32]
+  for fi, f in g.faces:
+    if not cand[fi] or f.verts.len < 3 or (f.flags and gfTwoSided) != 0: continue
+    let n = g.normal(f)
+    let c = g.center(f)
+    let d = dot(n, c)
+    let dk = dKey(d)
+    near.setLen 0
+    for k in dk - 1 .. dk + 1:
+      sides.withValue((nKey(n.x), nKey(n.y), nKey(n.z), k), list):
+        for s in list[]:
+          if g.faces[s].piece != f.piece: near.add s
+    if near.len == 0: continue
+    # Its middle and its corners (pulled in a little) each on one of them.
+    var all = true
+    for i in -1 ..< f.verts.len:
+      let p = if i < 0: c else: g.points[f.verts[i]] + (c - g.points[f.verts[i]]) * 0.05
+      var on = false
+      for s in near:
+        if g.inside(g.faces[s], -n, p):
+          on = true
+          break
+      if not on:
+        all = false
+        break
+    result[fi] = all
+
+proc smoothNormals(g: Geometry, lit: seq[bool]): (seq[int32], seq[Vec3], seq[bool]) =
   ## Per face: where its corners' smooth normals begin in the second list (-1:
-  ## not smoothed).
+  ## not smoothed: Smooth light off, or flush on a brush's side); the third:
+  ## per face, flush on a brush's side with Smooth light on (flushCovered).
   var base = newSeq[int32](g.faces.len)
   var fn = newSeq[Vec3](g.faces.len)
   var spots = initTable[(int32, int32, int32), seq[(int32, int32)]]()
   template keyOf(p: Vec3): (int32, int32, int32) =
     (int32(round(p.x * FitKeyScale)), int32(round(p.y * FitKeyScale)), int32(round(p.z * FitKeyScale)))
+  var smoothed = newSeq[bool](g.faces.len)
+  for fi, f in g.faces: smoothed[fi] = lit[fi] and f.light.smooth > 0 and f.verts.len >= 3
+  let covered = g.flushCovered(smoothed)
+  for fi in 0 ..< g.faces.len:
+    if covered[fi]: smoothed[fi] = false
   for fi, f in g.faces:
     base[fi] = -1
-    if not lit[fi] or f.light.smooth <= 0 or f.verts.len < 3: continue
+    if not smoothed[fi]: continue
     fn[fi] = g.normal(f)
     for k, v in f.verts: spots.mgetOrPut(keyOf(g.points[v]), @[]).add (fi.int32, k.int32)
   var ns: seq[Vec3]
   for fi, f in g.faces:
-    if not lit[fi] or f.light.smooth <= 0 or f.verts.len < 3: continue
+    if not smoothed[fi]: continue
     base[fi] = ns.len.int32
     for k, v in f.verts:
       var sum = vec3(0, 0, 0)
@@ -1600,7 +1759,7 @@ proc smoothNormals(g: Geometry, lit: seq[bool]): (seq[int32], seq[Vec3]) =
           if la < 1e-6 or lb < 1e-6: continue
           sum += fn[fj] * arccos(clamp(dot(a, b) / (la * lb), -1, 1))
       ns.add(if sum.length > 1e-6: sum.normalize else: fn[fi])
-  (base, ns)
+  (base, ns, covered)
 
 proc fittable(f: Face): bool =
   ## A lit face the fit may give samples: all its corners take the lights' light.
@@ -1689,14 +1848,15 @@ proc faceSamples(g: Geometry, f: Face, n: Vec3, pos: var seq[Vec3], samples: var
       samples.add smp
 
 proc fitCorners(g: Geometry, words: seq[uint32], at: seq[(int32, int32)], samples: seq[FitSample],
-                pos, nrm: seq[Vec3], scos: seq[float32], two, covered: seq[bool],
+                pos, nrm: seq[Vec3], scos: seq[float32], two, covered, flush: seq[bool],
                 direct: var seq[Vec3], anim: var seq[float32], slots: int) =
   ## Sets the lights' light (and the animated lights' amounts) at every corner
   ## entry of at to the fit of its faces' samples (see above). Entries: at[i]
   ## = (face, corner), or (face, -1 - its sample in samples); a face's corner
   ## entries come before its samples. words: the faces' record (FaceSigs), to
   ## tell whether fitCache is still theirs. scos: per entry, the cosine of its
-  ## face's Smooth light angle (2: not smoothed).
+  ## face's Smooth light angle (2: not smoothed). flush: per face, Smooth
+  ## light on and flush on a brush's side (smoothNormals).
   let n = at.len
   let bvh = addr bvhCache
   let chans = 3 + slots
@@ -1727,10 +1887,22 @@ proc fitCorners(g: Geometry, words: seq[uint32], at: seq[(int32, int32)], sample
           let r = rep[u]
           # (the same plane, or smoothed faces within both their angles)
           let d = dot(nrm[r], nrm[i])
-          if two[r] == two[i] and (d > FitSamePlane or (scos[r] <= 1 and scos[i] <= 1 and
-              d >= max(scos[r], scos[i]) - 1e-6)) and not blocked(bvh, lift(r), lift(i)):
-            found = u
-            break
+          if two[r] != two[i]: continue
+          if d > FitSamePlane:
+            if not blocked(bvh, lift(r), lift(i)):
+              found = u
+              break
+          elif scos[r] <= 1 and scos[i] <= 1 and d >= max(scos[r], scos[i]) - 1e-6:
+            # Two faces at an angle: at an outer corner, the line between
+            # their lifted corners cuts behind them (by CornerInset times the
+            # sine of half the angle: more than RayLift past about 11.5
+            # degrees, a cylinder's segments) into the solid, through the two
+            # faces and any brush sides touching inside it (where it's split
+            # into brushes). Those don't stand between the corners; anything
+            # else does (a wall ending at the spot).
+            if not blockedPast(bvh, lift(r), lift(i), at[r][0], fi, flush):
+              found = u
+              break
       if found < 0:
         found = rep.len.int32
         rep.add i.int32
@@ -2076,7 +2248,7 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
   var faceTwo = newSeq[bool](g.faces.len)
   var litOf = newSeq[bool](g.faces.len)
   for fi, f in g.faces: litOf[fi] = f.isLit and not g.inHiddenPiece(f)
-  let (smoothBase, smoothN) = g.smoothNormals(litOf)
+  let (smoothBase, smoothN, flushOf) = g.smoothNormals(litOf)
   var shadeNrm: seq[Vec3]               # each entry's smooth normal (its face's when not smoothed)
   var scos: seq[float32]                # each entry's face's Smooth light angle's cosine (2: off)
   for fi, f in g.faces:
@@ -2325,7 +2497,7 @@ proc bakeLighting*(g: Geometry, lights: seq[Light], ambient: Vec3, soft = 0'f32,
                      sigs: sigs, animSigs: animSigs, direct: direct, dark: dark, covered: covered,
                      anim: outAnim, fit: fit)
   if fit:
-    g.fitCorners(faces.words, at, samples, pos, nrm, scos, two, covered, direct, outAnim, slots)
+    g.fitCorners(faces.words, at, samples, pos, nrm, scos, two, covered, flushOf, direct, outAnim, slots)
   if samples.len > 0:
     # From here on, only the corners.
     var keep = 0

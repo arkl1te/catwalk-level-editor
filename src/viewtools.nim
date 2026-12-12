@@ -17,7 +17,8 @@ import silky, vmath, bumpy, pixie
 import theme, ui, menutree
 import levelobjects, camera, render, geometry, geomops, appstate, presets, library, objtemplates, sky, project
 import screenshot
-import spinextrude, texfilter
+import spinextrude, extrudesub, texfilter
+from inwardfaces import inwardCheck, isInward
 from music import hasSoundCache
 from particlesim import hasParticleCache
 
@@ -100,6 +101,30 @@ proc toScreen(a: App, vi: int, p: Vec3): (bool, Vec2) =
   let b = v.viewBody
   let (ok, q) = v.cam.project(p, b.w, b.h)
   (ok, q + b.xy)
+
+proc segToScreen(a: App, vi: int, p, q: Vec3): (bool, Vec2, Vec2) =
+  ## A world segment to screen, cut at the 3D camera's near plane and then to
+  ## its view (8 px over each side, so a thick line's ends stay hidden): the
+  ## part that shows, false when none does. Its middle is the shown part's.
+  let v = a.views[vi]
+  let b = v.viewBody
+  let (ok, p0, q0) = v.cam.projectSegment(p, q, b.w, b.h)
+  if not ok: return
+  let (s, e) = (p0 + b.xy, q0 + b.xy)
+  # Liang–Barsky against the view, grown by 8.
+  let d = e - s
+  var (t0, t1) = (0'f32, 1'f32)
+  for (dk, lo, hi, sk) in [(d.x, b.x - 8, b.x + b.w + 8, s.x), (d.y, b.y - 8, b.y + b.h + 8, s.y)]:
+    if abs(dk) < 1e-9:
+      if sk < lo or sk > hi: return
+    else:
+      var ta = (lo - sk) / dk
+      var tb = (hi - sk) / dk
+      if ta > tb: swap(ta, tb)
+      t0 = max(t0, ta)
+      t1 = min(t1, tb)
+  if not (t0 < t1): return   # (NaN too)
+  (true, s + d * t0, s + d * t1)
 
 proc axisName(v: Vec3): string =
   if abs(v.x) > 0.5: "X" elif abs(v.y) > 0.5: "Y" else: "Z"
@@ -410,10 +435,9 @@ proc clipThirdPoint(a: App): (bool, Vec3) =
   if colinear(a.clipPoints[0].pos, a.clipPoints[1].pos, p): return
   (true, p)
 
-proc clipPlane*(a: App): (bool, Plane) =
-  ## The plane to cut along. Its normal points to what Keep front keeps:
-  ## TrenchBroom's front brushes, which lie behind its clip face (for a
-  ## double-clicked face, behind that face).
+proc rawClipPlane(a: App): (bool, Plane, seq[Vec3]) =
+  ## The plane the points or the double-clicked face give, before the Lock
+  ## tilt toggles, and the corners (or points) it was made from.
   if a.clipFace.len >= 3:
     var n = vec3(0, 0, 0)
     var c = vec3(0, 0, 0)
@@ -424,15 +448,76 @@ proc clipPlane*(a: App): (bool, Plane) =
       n.z += (p.x - q.x) * (p.y + q.y)
       c += p
     if n.length < 1e-6: return
-    return (true, plane(-n.normalize, c / a.clipFace.len.float32))
+    return (true, plane(-n.normalize, c / a.clipFace.len.float32), a.clipFace)
   var pts: seq[Vec3]
   for p in a.clipPoints: pts.add p.pos
+  let given = pts
   let (ok3, p3) = a.clipThirdPoint
   if ok3: pts.add p3
   if pts.len < 3: return
   let n = (pts[1] - pts[0]).cross(pts[2] - pts[0])
   if n.length < 1e-6: return
-  (true, plane(n.normalize, pts[0]))
+  (true, plane(n.normalize, pts[0]), given)
+
+proc clipLockedNormal(a: App, n: Vec3): (bool, Vec3) =
+  ## n with its part along each Lock tilt axis dropped.
+  var m = n
+  for k in 0 .. 2:
+    if a.clipAxisLock[k]: m[k] = 0
+  if m.length < 1e-4: return
+  (true, m.normalize)
+
+proc clipEndWay(m: Vec3): Vec3 =
+  ## The way from the start edge to the end edge: the straightened normal,
+  ## turned so its largest part is positive (start = the lower X, Y or Z end),
+  ## whichever side Keep front is on.
+  let k = axisIndex(m)
+  if m[k] < 0: -m else: m
+
+proc clipPivot(a: App, m: Vec3, pts: seq[Vec3]): int =
+  ## The corner (or point) the straightened cut goes through: the farthest
+  ## toward the start or the end edge, so the whole face lies on one side.
+  let w = clipEndWay(m)
+  result = 0
+  for i, p in pts:
+    let (d, best) = (w.dot(p), w.dot(pts[result]))
+    if (a.clipAtEnd and d > best) or (not a.clipAtEnd and d < best): result = i
+
+proc clipPlane*(a: App): (bool, Plane) =
+  ## The plane to cut along. Its normal points to what Keep front keeps:
+  ## TrenchBroom's front brushes, which lie behind its clip face (for a
+  ## double-clicked face, behind that face). The Lock tilt X/Y/Z toggles drop
+  ## the normal's part along each toggled world axis, so the cut runs
+  ## parallel to it (Y alone = an upright cut, X and Z = a level one), through
+  ## the start or end edge of the face or points (clipEndWay).
+  let (ok, pl, pts) = a.rawClipPlane
+  if not ok: return
+  if not a.clipAxisLock.anyIt(it): return (true, pl)
+  let (okm, m) = a.clipLockedNormal(pl.n)
+  if not okm: return
+  (true, plane(m, pts[a.clipPivot(m, pts)]))
+
+proc clipPivotEdge*(a: App): (bool, Vec3, Vec3) =
+  ## With Lock tilt on, the edge the straightened cut goes through, to draw:
+  ## the face's edge farthest toward the chosen end (a lone point for points).
+  if not a.clipAxisLock.anyIt(it): return
+  let (ok, pl, pts) = a.rawClipPlane
+  if not ok: return
+  let (okm, m) = a.clipLockedNormal(pl.n)
+  if not okm: return
+  let k = a.clipPivot(m, pts)
+  if a.clipFace.len < 3: return (true, pts[k], pts[k])
+  # Of the pivot corner's two edges, the one that runs least toward the other
+  # end, i.e. along the end itself.
+  let w = clipEndWay(m)
+  let (prev, next) = (pts[(k + pts.len - 1) mod pts.len], pts[(k + 1) mod pts.len])
+  let o = if abs(w.dot(prev - pts[k])) <= abs(w.dot(next - pts[k])): prev else: next
+  (true, pts[k], o)
+
+proc clipLockedFlat*(a: App): bool =
+  ## There is a plane, but the toggles leave nothing of it: its normal runs
+  ## only along toggled axes (a level face with Y on).
+  a.rawClipPlane[0] and not a.clipPlane[0]
 
 proc resetClip*(a: App) =
   a.clipPoints.setLen 0
@@ -1217,7 +1302,7 @@ proc clipPreview(a: App): ClipPreview =
   let (ok, pl) = a.clipPlane
   if not ok or (a.selPieces.len == 0 and a.selFaces.len == 0) or a.geo == nil: return
   let faces = toSeq(a.selFaces).sorted
-  let key = &"{a.geo.version}|{a.clipPoints}|{a.clipFace}|{a.clipSide}|{toSeq(a.selPieces).sorted}|{faces}"
+  let key = &"{a.geo.version}|{a.clipPoints}|{a.clipFace}|{a.clipSide}|{a.clipAxisLock}|{a.clipAtEnd}|{toSeq(a.selPieces).sorted}|{faces}"
   if key == clipCache.key: return clipCache.preview
   proc part(side: Side): Geometry =
     result = a.geo.clone
@@ -1245,8 +1330,11 @@ proc drawExtent(a: App): (Vec3, Vec3) = a.drag.extent
 
 proc spinPreview*(a: App): tuple[geo: Geometry, err: string]
 proc spinPreviewKey(a: App): string
+proc spinCarvePreview*(a: App): tuple[carved: Geometry, targets: int]
 proc spinFaceList*(a: App): seq[int]
+proc spinShown(a: App): tuple[spun, carved: Geometry]
 proc spinAxisVec*(a: App): Vec3
+proc arrayPreviewGeo(a: App): tuple[key: string, geo: Geometry]
 
 proc updatePreview(a: App) =
   ## The brushes being drawn or assembled, textured as they will be once
@@ -1272,9 +1360,13 @@ proc updatePreview(a: App) =
         g = Geometry()
         discard g.addHull(s.pts, attr, a.densityFn)
   elif a.geo != nil and a.tool == toolSpin:
-    # As applySpin makes them, textured.
+    # As applySpin makes them, textured (without the faces Inner faces
+    # invisible would hide). Carve: the brushes cutting.
     key = a.spinPreviewKey
-    if key.len > 0 and key != a.rend.previewKey: g = a.spinPreview.geo
+    if key.len > 0 and key != a.rend.previewKey: g = a.spinShown.spun
+  elif a.geo != nil and a.tool == toolArray:
+    # The copies as applyArray makes them, textured.
+    (key, g) = a.arrayPreviewGeo
   if key != a.rend.previewKey:
     let app = a
     a.rend.setPreview(key, g, proc(n: string): string = app.textureFile(n))
@@ -1333,6 +1425,7 @@ proc buildOverlays*(a: App) =
   let r = a.rend
   r.lines.setLen 0
   r.tris.setLen 0
+  r.faceTris.setLen 0
   r.overlayTris.setLen 0
   r.overlayLines.setLen 0
   r.modelInstances.setLen 0
@@ -1460,7 +1553,7 @@ proc buildOverlays*(a: App) =
           for i in [0, 1, 2, 0, 2, 3]: r.tris.add FlatVert(pos: q[i], col: [col[0], col[1], col[2], 45'u8])
     if o.selected and a.geo != nil and o.objectCode != -1:
       for fi in a.ownedFaces(o):
-        r.tris.faceFill(a.geo, a.geo.faces[fi], rgba(255, 60, 60, 60))
+        r.faceTris.faceFill(a.geo, a.geo.faces[fi], rgba(255, 60, 60, 60))
   # Spots the views were sent to with no object there (a level particle a
   # script names): a particle-colored box pulsing on top, fading out.
   let markAge = epochTime() - a.spotMarksAt
@@ -1479,13 +1572,13 @@ proc buildOverlays*(a: App) =
       for p in a.selPieces:
         for i in a.facesOfPiece(p):
           let f = a.geo.faces[i]
-          r.tris.faceFill(a.geo, f, rgba(255, 60, 60, 60))
+          r.faceTris.faceFill(a.geo, f, rgba(255, 60, 60, 60))
           r.overlayLines.faceOutline(a.geo, f, sel(rgba(255, 70, 70)))
       for i in a.selFaces:
         if i notin 0 ..< a.geo.faces.len: continue
         let f = a.geo.faces[i]
         if f.piece in a.selPieces: continue
-        r.tris.faceFill(a.geo, f, rgba(255, 60, 60, 110))
+        r.faceTris.faceFill(a.geo, f, rgba(255, 60, 60, 110))
         r.overlayLines.faceOutline(a.geo, f, sel(rgba(255, 110, 110)))
     for fi in a.extrudeHoverFaces:
       if fi < a.geo.faces.len:
@@ -1543,11 +1636,11 @@ proc buildOverlays*(a: App) =
     for k, p in a.clipFace:
       r.overlayLines.line(p, a.clipFace[(k + 1) mod a.clipFace.len], rgba(255, 150, 40))
     for k in 1 ..< a.clipFace.len - 1:
-      for c in [0, k, k + 1]: r.tris.add FlatVert(pos: a.clipFace[c], col: rgba(255, 150, 40, 70))
+      for c in [0, k, k + 1]: r.faceTris.add FlatVert(pos: a.clipFace[c], col: rgba(255, 150, 40, 70))
     let pv = a.clipPreview
     if pv.kept != nil:
       for f in pv.kept.faces:
-        r.tris.faceFill(pv.kept, f, rgba(255, 60, 60, 60))
+        r.faceTris.faceFill(pv.kept, f, rgba(255, 60, 60, 60))
         r.overlayLines.faceOutline(pv.kept, f, rgba(255, 70, 70))
     if pv.cut != nil:
       for f in pv.cut.faces: r.lines.faceOutline(pv.cut, f, rgba(200, 200, 200, 110))
@@ -1577,9 +1670,40 @@ proc buildOverlays*(a: App) =
         for v in a.geo.faces[fi].verts: reach = max(reach, (a.geo.points[v] - a.spinAnchor).length + 32)
       let ax = a.spinAxisVec
       r.overlayLines.line(a.spinAnchor - ax * reach, a.spinAnchor + ax * reach, axisColor(a.spinAxis))
-    let pv = a.spinPreview.geo
+    # The edges in front bright, the ones behind faces dim (as TrenchBroom
+    # draws selected brushes' occluded edges), so each brush's boundaries read
+    # through the others. Faces Inner faces invisible would hide aren't
+    # outlined: what's left are the edges that will show.
+    let (pv, cv) = a.spinShown
     if pv != nil:
-      for f in pv.faces: r.overlayLines.faceOutline(pv, f, rgba(255, 70, 70))
+      for f in pv.faces:
+        r.lines.faceOutline(pv, f, rgba(255, 70, 70))
+        r.overlayLines.faceOutline(pv, f, rgba(255, 70, 70, if cv != nil: 110 else: 70))
+    # Carve: the pieces the brushes it goes into become, their edges where they show.
+    if cv != nil:
+      for f in cv.faces: r.lines.faceOutline(cv, f, rgba(255, 150, 40, 220))
+  if a.tool == toolArray:
+    # The way from the selection's base to the end, the copies' edges
+    # (their faces are the textured preview) and the selected objects'
+    # copies as boxes.
+    let plan = a.arrayPlan
+    if plan.offsets.len > 0:
+      # Snapping can leave the last copy short of the end: that bit dim.
+      let last = plan.start + plan.offsets[^1]
+      r.overlayLines.line(plan.start + plan.shift, last, rgba(255, 220, 40, 200))
+      if (last - a.arrayEnd).length > 1e-3: r.overlayLines.line(last, a.arrayEnd, rgba(255, 220, 40, 90))
+    if plan.err.len == 0:
+      let (_, pv) = a.arrayPreviewGeo
+      if pv != nil and pv.faces.len <= 60000:
+        for f in pv.faces:
+          r.lines.faceOutline(pv, f, rgba(80, 200, 255))
+          r.overlayLines.faceOutline(pv, f, rgba(80, 200, 255, 70))
+      var shown = plan.offsets
+      if plan.shift.length >= 1e-6: shown.add plan.shift
+      for o in a.selection:
+        let (lo, hi) = o.pickBox
+        for off in shown:
+          r.overlayLines.wireBox(boxCorners((lo + hi) / 2 + off, (hi - lo) / 2, 0), rgba(80, 200, 255))
   a.updatePreview()
 
 proc buildGrid(a: App, vi: int, body: Rect) =
@@ -1626,6 +1750,7 @@ let filterEpoch = epochTime()   ## The texture filters' clock starts with Catwal
 proc drawViews*(a: App) =
   let s = a.sk.uiScale
   let fb = a.window.size
+  a.rend.pixelSize = s   # Solid's curvature steps this many pixels, as Blender's U.pixelsize.
   if a.geometryStale: a.refreshGeometry()
   if a.geo != nil: a.rend.setLiveColors(a.geo, float32(epochTime() - a.realtimeStart),
                                          a.realtime and ppLights in a.previewParts)
@@ -1726,6 +1851,12 @@ proc chip*(ui: Ui, s: string, at: Vec2, bg = pm(20, 22, 26, 225), fg = colText) 
   let r = rect((at - sz / 2).floor, sz)
   ui.rect(r, bg)
   ui.text(s, r.xy + vec2(5, 1), fg, FontSmall)
+
+proc rotateSnap*(a: App): float =
+  ## The step drags turn in: the rotate tool's angle either way round
+  ## (-15 snaps like 15), 0.5 included; 0 turns freely.
+  result = abs(a.rotateAngle)
+  if result < 0.001: result = 0
 
 proc fmtNum*(v: float32): string =
   var s = formatFloat(v, ffDecimal, 2)
@@ -1906,7 +2037,7 @@ proc drawViewHeader(a: App, vi: int, h: Rect, hot: bool) =
       of rmDynamicLight: "Dynamic Light: textures lit by the vertex lighting"
       of rmUnlit: "Unlit: textures at full brightness"
       of rmLighting: "Lighting: the vertex lighting alone, no textures. " &
-                     "Press again for Solid: plain faces, brighter the more they face the view, with cavity"
+                     "Press again for Solid: plain gray faces, lit as in Blender's Solid view"
       else: "Wireframe: edges only. Press again for Lit Wireframe: edges in their vertex lighting colors"
     if a.headerButton(next(), (if isAlt: altIcon else: icon), mode in [m, alt], tip, isAlt):
       a.opts.mode = if mode == m: alt elif mode == alt: m else: m
@@ -1969,7 +2100,7 @@ proc drawViewHeader(a: App, vi: int, h: Rect, hot: bool) =
   let ov = next()
   let ovOpen = a.overlaysOpen and a.overlaysView == vi
   if a.headerButton(ov, "overlays", ovOpen, "Overlays: the grid's color, opacity and thickness, " &
-                    "and entity directions"):
+                    "entity directions, the 3D camera's FOV and near clip, and the poly count"):
     a.overlaysOpen = not ovOpen
     a.overlaysView = vi
   if a.overlaysOpen and a.overlaysView == vi:
@@ -2160,6 +2291,29 @@ proc drawViewOverlays*(a: App) =
           ui.uiCircle(c, 9, axisColor(a.spinAxis).toUi, 2)
           ui.uiCircle(c, 5, pm(255, 220, 40), filled = true)
           if dragging and a.drag.view == i: ui.chip(fmtVec(a.spinAnchor), c + vec2(0, -22))
+    # Array: each copy's base, the end point, and where a click would put it.
+    if a.tool == toolArray:
+      let dragging = a.drag.kind == dkArrayEnd
+      if hot and not dragging and a.drag.kind == dkNone and a.arrayHover.ok and a.arrayHover.view == i and
+         not (a.arrayEndSet and (a.arrayHover.pos - a.arrayEnd).length < 1e-4):
+        let (ok, q) = a.toScreen(i, a.arrayHover.pos)
+        if ok:
+          ui.uiCircle(q, 6, pm(255, 220, 40, 220), 1.5)
+          ui.chip(fmtVec(a.arrayHover.pos), q + vec2(0, -20))
+      let plan = a.arrayPlan
+      if plan.err.len == 0:
+        for off in plan.offsets:
+          let (ok, q) = a.toScreen(i, plan.start + off)
+          if ok: ui.uiCircle(q, 3, pm(80, 200, 255), filled = true)
+        if plan.shift.length >= 1e-6:
+          let (ok, q) = a.toScreen(i, plan.start + plan.shift)
+          if ok: ui.uiCircle(q, 4, pm(80, 200, 255), 1.5)
+      if a.arrayEndSet:
+        let (ok, c) = a.toScreen(i, a.arrayEnd)
+        if ok:
+          ui.uiCircle(c, 9, pm(80, 200, 255), 2)
+          ui.uiCircle(c, 5, pm(255, 220, 40), filled = true)
+          if dragging and a.drag.view == i: ui.chip(fmtVec(a.arrayEnd), c + vec2(0, -22))
     # Furniture scale gizmo.
     if a.objScaleShown:
       let dragging = a.drag.kind == dkScaleObj
@@ -2266,6 +2420,22 @@ proc drawViewOverlays*(a: App) =
         ui.uiCircle(q, 4, pm(255, 150, 40, 255), filled = true)
         if k == hotPoint: ui.uiCircle(q, 7, colWhite, 2)
         ui.chip(fmtVec(p.pos), q + vec2(0, -16), pm(200, 110, 20, 235), colWhite)
+      # The start or end edge the Lock tilt cut goes through, thick and named.
+      let (pok, pe0, pe1) = a.clipPivotEdge
+      if pok:
+        # Only the part in front of the camera and in the view: a long edge
+        # running behind the camera still shows (segToScreen).
+        let col = pm(90, 230, 255, 255)
+        var (sok, q0, q1) = (false, vec2(0, 0), vec2(0, 0))
+        if pe0 == pe1:
+          let (ok, q) = a.toScreen(i, pe0)
+          (sok, q0, q1) = (ok, q, q)
+        else: (sok, q0, q1) = a.segToScreen(i, pe0, pe1)
+        if sok:
+          if pe0 == pe1: ui.uiCircle(q0, 5, col, filled = true)
+          else: ui.uiLine(q0, q1, col, 4)
+          ui.chip(if a.clipAtEnd: "End edge" else: "Start edge", (q0 + q1) / 2 + vec2(0, 18),
+                  pm(30, 120, 150, 235), colWhite)
       if hot and not dragging and a.drag.kind == dkNone and hotPoint < 0 and ui.mouse.inside(b):
         let (ok, cp) = a.clipPointAt(i, ui.mouse, help = false)
         if ok and a.canAddClipPoint(cp.pos):
@@ -2356,9 +2526,10 @@ const
 proc toolBarLines(n, cols: int): int = (n + cols - 1) div cols
 
 proc toolBarLineCount(cols: int): int =
-  ## Its lines of buttons: four rows of three, one blank row after the third
-  ## and the fourth, a row of four toggles and the grid size's own row.
-  4 * toolBarLines(3, cols) + toolBarLines(4, cols) + 3
+  ## Its lines of buttons: two rows of three, the four building tools, a blank
+  ## row, three more, a blank row, a row of four toggles and the grid size's
+  ## own row.
+  3 * toolBarLines(3, cols) + 2 * toolBarLines(4, cols) + 3
 
 proc toolBarSize*(cols, button: int): Vec2 =
   ## The views' tool bar with cols buttons a row of side button (panels.nim
@@ -2371,35 +2542,6 @@ proc toolBarButtonFor*(cols: int, height: float32): int =
   ## The button side whose bar is height tall (its bottom edge dragged there).
   let step = (height - 2 * ToolBarPad + ToolBarGap - ToolBarSepH) / toolBarLineCount(cols).float32
   clamp(int(round(step - ToolBarGap)), ToolBarMinButton, ToolBarMaxButton)
-
-const ToolRowH* = 32'f32   ## The floating tool options row (panels.nim drawToolOptions).
-
-proc toolRowBody*(a: App): Rect =
-  ## The view the tool options row floats in: the top-right one showing.
-  if a.proj == nil: return
-  var best = -1
-  for i in 0 .. 3:
-    let v = a.views[i].rect
-    if v.w < 2: continue
-    if best < 0: best = i
-    else:
-      let b = a.views[best].rect
-      if v.y < b.y - 1 or (v.y < b.y + 1 and v.x + v.w > b.x + b.w): best = i
-  if best >= 0: result = a.views[best].viewBody
-
-proc toolRowMaxW*(a: App): float32 =
-  ## The widest it may be: its view, 8 in from each side (the tool bar moves
-  ## down out of its way: toolBarTop).
-  let b = a.toolRowBody
-  if b.w > 0: result = max(0'f32, b.w - 16)
-
-proc toolRowRect*(a: App): Rect =
-  ## Anchored to its view's top-right corner, as wide as its controls were
-  ## last frame (no wider than toolRowMaxW).
-  let b = a.toolRowBody
-  if b.w <= 0: return
-  let w = min(if a.toolRowW > 0: a.toolRowW else: 480, a.toolRowMaxW)
-  rect(b.x + b.w - 8 - w, b.y + 8, w, ToolRowH)
 
 proc toolBarBody*(a: App): Rect =
   ## The view the tool bar floats in: the first one showing.
@@ -2415,16 +2557,9 @@ proc toolBarCols*(a: App): int =
   else: a.toolBarColumns
 
 proc toolBarTop*(a: App): float32 =
-  ## Where the tool bar (or its arrow) starts: 8 under its view's top, or 8
-  ## under the tool options row when that reaches over it.
-  let b = a.toolBarBody
-  result = b.y + 8
-  let row = a.toolRowRect
-  if b.w <= 0 or row.w <= 0: return
-  let cols = a.toolBarCols
-  let want = if a.splitDrag in ["toolbar.bottom", "toolbar.corner"]: a.toolBarDragButton else: a.toolBarButton
-  let right = if cols > 0: b.x + 8 + toolBarSize(cols, want).x else: b.x + 16
-  if row.x < right + 8 and row.y < b.y + b.h and row.y + row.h > b.y: result = row.y + row.h + 8
+  ## Where the tool bar (or its arrow) starts: 8 under its view's top (the
+  ## tool options row sits beside it).
+  a.toolBarBody.y + 8
 
 proc toolBarButtonSide*(a: App): int =
   ## Its buttons' side as drawn: the set one (the dragged one while its
@@ -2460,6 +2595,41 @@ proc toolBarArea*(a: App): Rect =
   ## What the views leave to the tool bar: it, its edge's grip, or its arrow.
   let r = a.toolBarRect
   if r.w > 0: rect(r.x, r.y, r.w + ToolBarGrip, r.h + ToolBarGrip) else: a.toolBarRestoreRect
+
+const ToolRowH* = 32'f32   ## The floating tool options row (panels.nim drawToolOptions).
+
+proc toolRowLeft(a: App): float32 =
+  ## Where it starts: 8 right of the tool bar, or of its arrow while hidden.
+  let r = a.toolBarRect
+  if r.w > 0: return r.x + r.w + 8
+  let arrow = a.toolBarRestoreRect
+  if arrow.w > 0: return arrow.x + arrow.w + 8
+  a.toolBarBody.x + 8
+
+proc toolRowMaxW*(a: App): float32 =
+  ## The widest it may be: from its left to 8 in from its view's right.
+  let b = a.toolBarBody
+  if b.w > 0: result = max(0'f32, b.x + b.w - 8 - a.toolRowLeft)
+
+proc toolRowRect*(a: App): Rect =
+  ## In the tool bar's view, at its top, right of the tool bar; as wide as
+  ## its controls were last frame (no wider than toolRowMaxW).
+  let b = a.toolBarBody
+  if b.w <= 0: return
+  let w = min(if a.toolRowW > 0: a.toolRowW else: 480, a.toolRowMaxW)
+  if w <= 0: return
+  rect(a.toolRowLeft, b.y + 8, w, ToolRowH)
+
+const ToolHintH* = 24'f32   ## The tool hint row under the options row.
+
+proc toolHintRect*(a: App): Rect =
+  ## The tool's hint, in a row of its own under the options row (so a hint
+  ## that changes never moves the controls), left-aligned with it.
+  let b = a.toolBarBody
+  if b.w <= 0 or a.toolHintW <= 0: return
+  let w = min(a.toolHintW, a.toolRowMaxW)
+  if w <= 0: return
+  rect(a.toolRowLeft, b.y + 8 + ToolRowH + 4, w, ToolHintH)
 
 proc drawParticlePanel*(a: App) =
   ## The selected Particle objects' Play, Stop and Loop.
@@ -2610,21 +2780,111 @@ proc spinAnchorAt*(a: App, vi: int, m: Vec2): (bool, Vec3) =
     depth = c / n.float32
   result = (true, a.snapV(a.pointOnView(vi, m, depth)))
 
-var spinCache: tuple[key: string, geo: Geometry, err: string]
+var spinCache: tuple[key: string, geo: Geometry, err: string, carved: Geometry, targets: int,
+                     shown, carvedShown: Geometry]
+  ## shown, carvedShown: geo and carved without the faces Inner faces
+  ## invisible would make Invisible (spinInnerFaces).
+
+proc spinInnerFaces(a: App, add: Geometry, drop: openArray[int32] = []): HashSet[int] =
+  ## Of add's faces (brushes Apply would put in the level, in place of drop's
+  ## pieces), the ones Inner faces invisible would make Invisible: Inward
+  ## Faces' check (inwardfaces.nim, as hideInnerFaces runs it) on them and the
+  ## level's pieces around them. Linked group copies aren't weighed (a face
+  ## inward in one copy only is left alone by Apply).
+  if a.geo == nil or add == nil or add.faces.len == 0: return
+  var lo = vec3(Inf.float32)
+  var hi = vec3(-Inf.float32)
+  for f in add.faces:
+    for v in f.verts:
+      lo = min(lo, add.points[v])
+      hi = max(hi, add.points[v])
+  lo -= vec3(1)
+  hi += vec3(1)
+  let g = a.geo
+  let dropped = toHashSet(drop)
+  var near: HashSet[int32]
+  for f in g.faces:
+    if f.piece < 0 or f.verts.len < 3 or f.piece in near or f.piece in dropped: continue
+    var flo = g.points[f.verts[0]]
+    var fhi = flo
+    for v in f.verts:
+      flo = min(flo, g.points[v])
+      fhi = max(fhi, g.points[v])
+    if flo.x <= hi.x and flo.y <= hi.y and flo.z <= hi.z and fhi.x >= lo.x and fhi.y >= lo.y and fhi.z >= lo.z:
+      near.incl f.piece
+  # Whole pieces, so the brushes there stay brushes.
+  let local = Geometry(points: g.points, pieces: g.pieces)
+  for f in g.faces:
+    if f.piece in near: local.faces.add f
+  let base = local.faces.len
+  let (pOff, vOff) = (local.pieces.len.int32, local.points.len.int32)
+  local.points.add add.points
+  local.pieces.add add.pieces
+  for f in add.faces:
+    var h = f
+    h.piece += pOff
+    for v in h.verts.mitems: v += vOff
+    local.faces.add h
+  let check = inwardCheck(local)
+  for i in 0 ..< add.faces.len:
+    if check.isInward(base + i): result.incl i
+
+proc withoutFaces(g: Geometry, gone: HashSet[int]): Geometry =
+  ## g without the faces gone (the same points and pieces).
+  if g == nil or gone.len == 0: return g
+  result = Geometry(points: g.points, pieces: g.pieces, version: g.version)
+  for i, f in g.faces:
+    if i notin gone: result.faces.add f
+
+proc spinCarveRun(a: App, faces: seq[int], spun: Geometry, segs: seq[SpinSeg],
+                  into: Geometry): tuple[made, targets: seq[int32], wedges: int, err: string] =
+  result = a.geo.spinCarve(faces, a.spinAnchor, a.spinAxisVec, a.spinAngle, a.spinSegments.int,
+                           spun, segs, a.densityFn, into)
+  if result.err.len == 0 and result.targets.len == 0:
+    result.err = "Carve: the spin goes into no brush (hidden and locked ones, and the spun faces' own, are left alone)"
 
 proc spinPreview*(a: App): tuple[geo: Geometry, err: string] =
-  ## The brushes Apply would make, in a geometry of their own, or why it can't.
+  ## The brushes Apply would make, in a geometry of their own, or why it
+  ## can't. With Carve, what they take out of the brushes they go into (and
+  ## spinCache.carved the pieces those become).
   if a.geo == nil or a.tool != toolSpin: return
   let faces = a.spinFaceList
   if faces.len == 0: return (nil, "Select the faces to spin (Shift+click)")
   if not a.spinAnchorSet: return (nil, "Click a corner or a face to place the anchor")
-  let key = &"{cast[uint](a.geo)} {a.geo.version} {faces} {a.spinAnchor} {a.spinAxis} {a.spinAngle} {a.spinSegments} {a.spinRings}"
+  let key = &"{cast[uint](a.geo)} {a.geo.version} {faces} {a.spinAnchor} {a.spinAxis} {a.spinAngle} {a.spinSegments} {a.spinRings} {a.spinRise} {a.spinCarve} {a.spinInner}"
   if key != spinCache.key:
-    let g = Geometry()
-    let (_, err) = a.geo.spinFaces(faces, a.spinAnchor, a.spinAxisVec, a.spinAngle,
-                                   a.spinSegments.int, a.densityFn, g, a.spinRings.int)
-    spinCache = (key, (if err.len == 0: g else: nil), err)
+    var g = Geometry()
+    var segs: seq[SpinSeg]
+    var (_, err) = a.geo.spinFacesSegs(faces, a.spinAnchor, a.spinAxisVec, a.spinAngle,
+                                       a.spinSegments.int, a.densityFn, g, a.spinRings.int,
+                                       a.spinRise, segs)
+    var carved: Geometry = nil
+    var targets = 0
+    var inner, carvedInner: HashSet[int]
+    if err.len == 0 and a.spinCarve:
+      carved = Geometry()
+      let c = a.spinCarveRun(faces, g, segs, carved)
+      err = c.err
+      targets = c.targets.len
+      if err.len == 0 and a.spinInner: carvedInner = a.spinInnerFaces(carved, c.targets)
+    elif err.len == 0 and a.spinInner:
+      inner = a.spinInnerFaces(g)
+    if err.len > 0:
+      g = nil
+      carved = nil
+    spinCache = (key, g, err, carved, targets, g.withoutFaces(inner), carved.withoutFaces(carvedInner))
   (spinCache.geo, spinCache.err)
+
+proc spinCarvePreview*(a: App): tuple[carved: Geometry, targets: int] =
+  ## With Carve on: the pieces Apply would leave of the brushes it carves, and how many brushes.
+  if a.spinPreview.geo == nil: return
+  (spinCache.carved, spinCache.targets)
+
+proc spinShown(a: App): tuple[spun, carved: Geometry] =
+  ## spinPreview's brushes and spinCarvePreview's pieces as they'll show:
+  ## without the faces Inner faces invisible would make Invisible.
+  if a.spinPreview.geo == nil: return
+  (spinCache.shown, spinCache.carvedShown)
 
 proc spinPreviewKey(a: App): string =
   if a.spinPreview.geo != nil: "spin " & spinCache.key else: ""
@@ -2638,20 +2898,45 @@ proc applySpin*(a: App) =
   ## get the Invisible flag in the same step (appstate.hideInnerFaces).
   let (pv, err) = a.spinPreview
   if pv == nil:
-    if err.len > 0: a.say("Could not spin extrude: " & err, true)
+    if err.len > 0: a.say((if a.spinCarve: "Could not spin carve: " else: "Could not spin extrude: ") & err, true)
     return
   let faces = a.spinFaceList
   let before = a.geo.clone
-  let (made, err2) = a.geo.spinFaces(faces, a.spinAnchor, a.spinAxisVec, a.spinAngle,
-                                     a.spinSegments.int, a.densityFn, a.geo, a.spinRings.int)
-  if err2.len > 0:
-    a.say("Could not spin extrude: " & err2, true)
-    return
+  var made: seq[int32]
+  var carveNote = ""
+  if a.spinCarve:
+    # The spun brushes only show where to carve: the pieces left are what's made.
+    let spun = Geometry()
+    var segs: seq[SpinSeg]
+    var (_, err2) = a.geo.spinFacesSegs(faces, a.spinAnchor, a.spinAxisVec, a.spinAngle,
+                                        a.spinSegments.int, a.densityFn, spun, a.spinRings.int,
+                                        a.spinRise, segs)
+    var c: tuple[made, targets: seq[int32], wedges: int, err: string]
+    if err2.len == 0:
+      c = a.spinCarveRun(faces, spun, segs, a.geo)
+      err2 = c.err
+    if err2.len > 0:
+      a.geo = before
+      a.say("Could not spin carve: " & err2, true)
+      return
+    a.geo.removePieces(toHashSet(c.targets))
+    # Removing keeps the order: the new pieces are the last ones.
+    for k in a.geo.pieces.len - c.made.len ..< a.geo.pieces.len: made.add k.int32
+    carveNote = (if c.targets.len == 1: "1 brush" else: &"{c.targets.len} brushes") &
+                &" carved into {made.len} piece(s) in {c.wedges} wedge(s)"
+  else:
+    let (m, err2) = a.geo.spinFaces(faces, a.spinAnchor, a.spinAxisVec, a.spinAngle,
+                                    a.spinSegments.int, a.densityFn, a.geo, a.spinRings.int,
+                                    a.spinRise)
+    if err2.len > 0:
+      a.say("Could not spin extrude: " & err2, true)
+      return
+    made = m
   var grouped = false
   if a.shapeGroup and made.len > 1 and made.allIt(a.geo.pieces[it].group == 0):
-    a.groupNewPieces(made, "Spin extrude")
+    a.groupNewPieces(made, if a.spinCarve: "Spin carve" else: "Spin extrude")
     grouped = a.proj != nil
-  a.push geoCmd("Spin extrude", before, a.geo)
+  a.push geoCmd(if a.spinCarve: "Spin carve" else: "Spin extrude", before, a.geo)
   var inner = ""
   if a.spinInner:
     let (hid, left) = a.hideInnerFaces(made)
@@ -2660,9 +2945,123 @@ proc applySpin*(a: App) =
   a.clearSelection()
   for pc in made: a.selPieces.incl pc
   let axis = ["X", "Y", "Z"][clamp(a.spinAxis, 0, 2)]
+  if a.spinCarve:
+    a.say &"Spin carve: {faces.len} face(s) turned {fmtNum(a.spinAngle.float32)}° about {axis} " &
+          &"in {a.spinSegments.int} segment(s), {carveNote}" & (if grouped: " (grouped)" else: "") & inner
+    return
   a.say &"Spin extrude: {faces.len} face(s) turned {fmtNum(a.spinAngle.float32)}° about {axis} " &
         &"in {a.spinSegments.int} segment(s)" & (if a.spinRings.int > 1: &" and {a.spinRings.int} rings" else: "") &
+        (if a.spinRise != 0: &", each {fmtNum(abs(a.spinRise).float32)} " & (if a.spinRise > 0: "higher" else: "lower") &
+         " than the one before" else: "") &
         &", {made.len} brush(es)" & (if grouped: " (grouped)" else: "") & inner
+
+# --- array -------------------------------------------------------------------------------------
+
+const ArraySnapFaces = 4000  ## Most selected faces whose corners the end point snaps to.
+
+proc setArrayEnd*(a: App, p: Vec3) =
+  a.arrayEnd = p
+  a.arrayEndSet = true
+  a.arrayEndText = fmtVec(p)
+
+proc arrayEndAt*(a: App, vi: int, m: Vec2): (bool, Vec3) =
+  ## Where a click puts Array's end point: the corner nearest the mouse within
+  ## SpinSnapPx, of the selection and of the piece under the mouse; else in 3D
+  ## on the face under the mouse, snapped to the grid on its plane, or in 2D
+  ## on the view plane through the selection's base, snapped.
+  if a.geo != nil:
+    let g = a.geo
+    let (hit, hp) = a.faceUnder(vi, m)
+    var cands: seq[int]
+    let sel = a.selectedFaceSet
+    if sel.len <= ArraySnapFaces:
+      for fi in sel: cands.add fi
+    if hit >= 0:
+      cands.add hit
+      if g.faces[hit].piece >= 0: cands.add a.facesOfPiece(g.faces[hit].piece)
+    var best = SpinSnapPx
+    var seen: HashSet[int32]
+    for fi in cands:
+      for v in g.faces[fi].verts:
+        if seen.containsOrIncl(v): continue
+        let (ok, s) = a.toScreen(vi, g.points[v])
+        if ok and (s - m).length <= best:
+          best = (s - m).length
+          result = (true, g.points[v])
+    if result[0]: return
+    if a.is3D(vi):
+      if hit < 0: return
+      return (true, a.snapOnFace(hp, hit))
+  if a.is3D(vi): return
+  let (ok, med) = a.selectionBase
+  let depth = if ok: med else: a.focus2D
+  result = (true, a.snapV(a.pointOnView(vi, m, depth)))
+
+var arrayCache: tuple[key: string, geo: Geometry]
+
+proc arrayPreviewKey(a: App, plan: ArrayPlan, faces: seq[int]): string =
+  &"array {cast[uint](a.geo)} {a.geo.version} {hash(faces)} {faces.len} {plan.offsets} {plan.shift} {a.uvLock}"
+
+proc arrayPreviewGeo(a: App): tuple[key: string, geo: Geometry] =
+  ## The selected geometry's copies as Apply makes them, in a geometry of
+  ## their own (textures as UV lock has them), and with Snap ends the
+  ## selection where it moves to. Objects are drawn as boxes (drawArray).
+  if a.geo == nil or a.tool != toolArray: return
+  let plan = a.arrayPlan
+  if plan.err.len > 0: return
+  let src = a.selectedFaceSet.toSeq.sorted
+  if src.len == 0: return
+  let key = a.arrayPreviewKey(plan, src)
+  if key == arrayCache.key: return (key, arrayCache.geo)
+  # The selected faces with points and pieces of their own...
+  let base = Geometry()
+  var pointMap: Table[int32, int32]
+  var pieceMap: Table[int32, int32]
+  for fi in src:
+    var f = a.geo.faces[fi]
+    if f.piece notin pieceMap:
+      pieceMap[f.piece] = base.pieces.len.int32
+      base.pieces.add Piece(brush: f.piece >= 0 and a.geo.pieces[f.piece].brush)
+    f.piece = pieceMap[f.piece]
+    f.objectId = -1
+    for v in f.verts.mitems:
+      if v notin pointMap:
+        pointMap[v] = base.points.len.int32
+        base.points.add a.geo.points[v]
+      v = pointMap[v]
+    base.faces.add f
+  # ...copied to each offset, keeping their textures in the world with UV
+  # lock off as Duplicate does (appstate.holdTextures).
+  var held: seq[TexFrame]
+  if not a.uvLock:
+    for f in base.faces: held.add base.texFrame(f, a.density(f.texture))
+  let g = Geometry()
+  let all = toSeq(0 ..< base.faces.len)
+  var shown = plan.offsets
+  if plan.shift.length >= 1e-6: shown.add plan.shift
+  for off in shown:
+    let first = base.faces.len
+    discard base.duplicateFaces(all, off)
+    for i in 0 ..< all.len:
+      let fi = first + i
+      if held.len > 0 and held[i].ok:
+        let cur = base.texFrame(fi, a.density(base.faces[fi].texture))
+        if cur.ok: discard base.setTexFrame(fi, cur, held[i])
+  var gone: HashSet[int]
+  for i in all: gone.incl i
+  g.points = base.points
+  g.pieces = base.pieces
+  for i, f in base.faces:
+    if i notin gone: g.faces.add f
+  arrayCache = (key, g)
+  (key, g)
+
+proc applyArray*(a: App) =
+  ## Apply (Enter): the copies, one undo step. The end point is cleared, so
+  ## another Enter doesn't copy the copies.
+  if a.arraySelection():
+    a.arrayEndSet = false
+    a.arrayEndText = ""
 
 proc startGeometryDrag(a: App, kind: DragKind, vi: int, mouse: Vec2, world: Vec3,
                        points: HashSet[int32]) =
@@ -2791,6 +3190,10 @@ proc cancelDrag*(a: App) =
     a.spinAnchor = d.startWorld
     a.spinAnchorSet = d.anchorWasSet
     a.spinAnchorText = if d.anchorWasSet: fmtVec(d.startWorld) else: ""
+  of dkArrayEnd:
+    a.arrayEnd = d.startWorld
+    a.arrayEndSet = d.anchorWasSet
+    a.arrayEndText = if d.anchorWasSet: fmtVec(d.startWorld) else: ""
   of dkClipNew, dkClipPoint: a.clipPoints = d.clipBefore
   of dkBox: a.selHandles = d.handlesBefore
   else:
@@ -2858,7 +3261,9 @@ proc applyClip*(a: App) =
   ## kept, which is selected; the points are reset.
   if a.geo == nil or a.drag.kind in {dkClipNew, dkClipPoint}: return
   let (ok, pl) = a.clipPlane
-  if not ok: return
+  if not ok:
+    if a.clipLockedFlat: a.say("Clip: the X/Y/Z toggles leave no plane for this cut", true)
+    return
   let pieces = a.selPieces
   if pieces.len == 0 and a.selFaces.len > 0:
     let before = a.geo.clone
@@ -2955,30 +3360,81 @@ proc separateSelection*(a: App) =
   for pc in made: a.selPieces.incl pc
   a.say &"Separated into {made.len} piece(s)"
 
-proc joinSelection*(a: App) =
-  ## Joins two selected meshes (pieces, or objects that own geometry such as
-  ## furniture) end to end; see joinEnds.
-  if a.geo == nil: return
-  var parts: seq[seq[int]]
+proc joinParts(a: App): seq[seq[int]] =
+  ## The meshes Join works on: the selected pieces, and the selected objects
+  ## that own geometry (furniture...), each as its faces.
   let byPiece = a.geo.pieceFaces
   var pieces = toSeq(a.selPieces)
   pieces.sort
-  for pc in pieces: parts.add byPiece[pc]
+  for pc in pieces: result.add byPiece[pc]
   for o in a.selection:
     if not a.hasGeometry(o): continue
     let fs = a.geo.objectFaces(o.objectCode)
-    if a.geo.faces[fs[0]].piece notin a.selPieces: parts.add fs
+    if a.geo.faces[fs[0]].piece notin a.selPieces: result.add fs
+
+proc joinFacesOnly*(a: App): bool =
+  ## Only faces are selected: Join can only bridge them.
+  a.selFaces.len > 0 and a.selPieces.len == 0 and a.selection.len == 0
+
+proc joinSelection*(a: App) =
+  ## Edit > Join... (Ctrl+Shift+J): asks which join, the default one or a
+  ## bridge loop (drawJoinPrompt); Enter does it.
+  if a.geo == nil: return
+  if a.joinFacesOnly:
+    if a.selFaces.len < 2:
+      a.say("Join: select faces in pairs that face each other, or two pieces or objects with geometry", true)
+      return
+  elif a.joinParts.len != 2:
+    a.say("Join: select two pieces or objects with geometry, or faces in pairs that face each other", true)
+    return
+  a.joinOpen = true
+  a.ui.navId = ""
+  a.ui.focusId = ""
+
+proc applyJoin*(a: App, mode: int) =
+  ## mode 0: the default join, the two meshes' facing ends meet halfway
+  ## (joinEnds). mode 1: bridge loop, new faces join their facing ends, or each
+  ## selected face to the one facing it, both of which go (bridgeMeshes,
+  ## bridgeFaces). The new faces are left selected.
+  if a.geo == nil: return
+  let before = a.geo.clone
+  if a.joinFacesOnly:
+    if mode == 0:
+      a.say("Join: the default join takes two pieces or objects; for faces pick Bridge loop", true)
+      return
+    let sel = toSeq(a.selFaces).sorted
+    let (err, made) = a.geo.bridgeFaces(sel)
+    if err.len > 0:
+      a.geo = before
+      a.say("Bridge loop: " & err, true)
+      return
+    a.push geoCmd("Bridge loop", before, a.geo)
+    a.clearSelection()
+    for fi in made: a.selFaces.incl fi
+    a.say &"Bridged {sel.len div 2} pair(s) of faces: {made.len} new face(s)"
+    return
+  let parts = a.joinParts
   if parts.len != 2:
     a.say("Join: select two pieces or objects with geometry", true)
     return
-  let before = a.geo.clone
-  let err = a.geo.joinEnds(parts[0], parts[1])
-  if err.len > 0:
-    a.geo = before
-    a.say("Join: " & err, true)
-    return
-  a.push geoCmd("Join", before, a.geo)
-  a.say "Joined"
+  if mode == 0:
+    let err = a.geo.joinEnds(parts[0], parts[1])
+    if err.len > 0:
+      a.geo = before
+      a.say("Join: " & err, true)
+      return
+    a.push geoCmd("Join", before, a.geo)
+    a.say "Joined"
+  else:
+    let (err, made) = a.geo.bridgeMeshes(parts[0], parts[1])
+    if err.len > 0:
+      a.geo = before
+      a.say("Bridge loop: " & err, true)
+      return
+    a.push geoCmd("Bridge loop", before, a.geo)
+    a.clearSelection()
+    for fi in made: a.selFaces.incl fi
+    a.say &"Bridged: {made.len} new face(s)"
 
 proc csg*(a: App, op: string) =
   if a.geo == nil: return
@@ -3068,6 +3524,38 @@ proc csg*(a: App, op: string) =
   a.selPieces.clear()
   for pc in kept ..< tail: a.selPieces.incl pc.int32
   a.say "CSG " & op & cutNote
+
+proc extrudeSubtractCmd*(a: App) =
+  ## CSG: Extrude subtract (extrudesub.nim): the brush selected first cuts
+  ## every other selected brush it goes into and stays; the cut brushes'
+  ## pieces are selected after, one undo step.
+  if a.geo == nil: return
+  a.syncSelOrder()
+  if a.selOrder.len < 2:
+    a.say("Extrude subtract: select the cutter first, then the brushes to cut (Shift+click)", true)
+    return
+  if a.closedGroupSelected:
+    a.say("Extrude subtract: open the group first, it can't take a closed group", true)
+    return
+  let cutter = a.selOrder[0]
+  let targets = a.selOrder[1 .. ^1]
+  let before = a.geo.clone
+  let r = a.geo.extrudeSubtract(cutter, targets, a.densityFn, a.geo)
+  if r.err.len > 0:
+    a.geo = before
+    a.say("Extrude subtract: " & r.err, true)
+    return
+  a.geo.removePieces(toHashSet(r.carved))
+  # Removing keeps the order: the new pieces are the last ones.
+  let first = a.geo.pieces.len - r.made.len
+  let tail = a.geo.pieces.len
+  a.push geoCmd("CSG Extrude subtract", before, a.geo)
+  a.clearSelection()
+  for pc in first ..< tail: a.selPieces.incl pc.int32
+  let left = targets.len - r.carved.len
+  a.say &"Extrude subtract: {r.carved.len} brush(es) cut into {r.made.len} piece(s) by piece {cutter}" &
+        (if r.mitered: " (mitered: the cutter has no straight sides all round)" else: "") &
+        (if left > 0: &"; {left} it doesn't go into left alone" else: "")
 
 proc addShapeBrushes(a: App, parts: ShapeParts, attr: FaceAttr): seq[int32] =
   ## The shape's brushes and faces, textured as attr; grouped when there are
@@ -3633,6 +4121,12 @@ proc click(a: App, vi: int, m: Vec2) =
       let (ok, p) = a.spinAnchorAt(vi, m)
       if ok: a.setSpinAnchor(p)
       return
+  of toolArray:
+    # A plain click places the end; Ctrl+click picks what's copied.
+    if md.none:
+      let (ok, p) = a.arrayEndAt(vi, m)
+      if ok: a.setArrayEnd(p)
+      return
   of toolVertex, toolEdge, toolFace:
     if a.tool == toolVertex and md.only(s = true, al = true) and a.selHandles.len == 1:
       # Snap the selected corner onto the clicked one.
@@ -3664,7 +4158,8 @@ proc click(a: App, vi: int, m: Vec2) =
         return
   of toolBrush:
     if md.none and a.is3D(vi):
-      let (fi, p) = a.faceUnder(vi, m)
+      # Any visible face, locked ones too (outside the open group), as in TrenchBroom.
+      let (fi, p) = a.faceUnder(vi, m, locked = true)
       if fi >= 0:
         a.assemblePoints.add a.snapOnFace(p, fi)
         return
@@ -3793,7 +4288,9 @@ proc startDraw(a: App, vi: int, m: Vec2) =
   let cam = a.views[vi].cam
   var start: Vec3
   if cam.kind == vk3D:
-    let (fi, p) = a.faceUnder(vi, m)
+    # TrenchBroom starts on the first visible brush hit, locked ones too
+    # (outside the open group): drawing doesn't go through them.
+    let (fi, p) = a.faceUnder(vi, m, locked = true)
     if fi >= 0: start = p
     else:
       let r = a.viewRay(vi, m)
@@ -3906,7 +4403,9 @@ proc beginExtrude(a: App, vi: int, m: Vec2, pick: ExtrudePick, kind: DragKind) =
   for pc in order:
     let ids = a.geo.pieceFaceIds(pc)
     var e = DragPiece(piece: pc, planeIndex: -1, maps: a.geo.pieceUVMaps(ids))
-    if a.geo.pieces[pc].brush:
+    # A brush with a face deleted before removeFaces un-brushed such pieces
+    # (2026-12-11) moves point by point: its planes enclose nothing.
+    if a.geo.pieces[pc].brush and not a.geo.brushOpen(ids):
       let (planes, _) = a.geo.brushPlanes(ids)
       e.planes = planes
       e.planeIndex = a.geo.planeOfFace(planes, byPiece[pc][0])
@@ -4176,6 +4675,14 @@ proc startLeftDrag(a: App, vi: int, pressPos: Vec2) =
                     startTime: epochTime(), face: -1, piece: -1, anchorWasSet: a.spinAnchorSet)
       let (ok, p) = a.spinAnchorAt(vi, pressPos)
       if ok: a.setSpinAnchor(p)
+      return
+  of toolArray:
+    if md.none:
+      # The end follows the mouse (onto corners, faces, the grid) until release.
+      a.drag = Drag(kind: dkArrayEnd, view: vi, startMouse: pressPos, startWorld: a.arrayEnd,
+                    startTime: epochTime(), face: -1, piece: -1, anchorWasSet: a.arrayEndSet)
+      let (ok, p) = a.arrayEndAt(vi, pressPos)
+      if ok: a.setArrayEnd(p)
       return
   of toolVertex, toolEdge, toolFace:
     let h = a.handleAt(vi, pressPos)
@@ -4687,8 +5194,8 @@ proc updateDrag(a: App, m: Vec2) =
     var deg = -(a1 - a0).radToDeg
     while deg > 180: deg -= 360
     while deg < -180: deg += 360
-    let step = max(a.rotateAngle, 1)
-    deg = round(deg / step) * step
+    let step = a.rotateSnap
+    if step > 0: deg = round(deg / step) * step
     if abs(deg) > 0.01: a.drag.moved = true
     a.drag.angle = deg
     let axis = a.drag.axis
@@ -4704,6 +5211,9 @@ proc updateDrag(a: App, m: Vec2) =
   of dkSpinAnchor:
     let (ok, p) = a.spinAnchorAt(a.drag.view, m)
     if ok: a.setSpinAnchor(p)
+  of dkArrayEnd:
+    let (ok, p) = a.arrayEndAt(a.drag.view, m)
+    if ok: a.setArrayEnd(p)
   of dkRotateCenter:
     var d = a.dragDelta(m, md.s)
     if a.snap: d = a.snapV(d)
@@ -4870,8 +5380,8 @@ proc updateDrag(a: App, m: Vec2) =
           if dir.lengthSq > 1e-10:
             dir = dir.normalize
             var deg = arctan2(dot(cross(d.placeUp, dir), d.placeN), dot(d.placeUp, dir)).radToDeg
-            let step = max(a.rotateAngle, 1)
-            a.drag.placeTurn = round(deg / step) * step
+            let step = a.rotateSnap
+            a.drag.placeTurn = if step > 0: round(deg / step) * step else: deg
         let up = turnAbout(d.placeUp, d.placeN, a.drag.placeTurn)
         let rot = objectRotation(cross(d.placeN, up), d.placeN, up)
         if d.placeAt != o.pos or rot != o.rot: a.setPose(o, d.placeAt, rot)
@@ -5004,7 +5514,8 @@ proc handleViews*(a: App, dt: float32) =
   let w = a.window
   let m = ui.mouse
   let blocked = ui.captured or a.modalOpen or a.menuSys.isOpen or a.splitDrag.len > 0 or
-                m.inside(a.particlePanelRect) or m.inside(a.toolBarArea) or m.inside(a.toolRowRect)
+                m.inside(a.particlePanelRect) or m.inside(a.toolBarArea) or m.inside(a.toolRowRect) or
+                m.inside(a.toolHintRect)
   a.hoverView = if blocked: -1 else: a.viewAt(m)
   if a.drag.kind == dkPlace: a.hoverView = if blocked and a.menuSys.contextOpen: -1 else: a.viewAt(m)
   elif a.drag.kind != dkNone: a.hoverView = a.drag.view
@@ -5197,6 +5708,9 @@ proc handleViews*(a: App, dt: float32) =
     of toolSpin:
       let (ok, p) = a.spinAnchorAt(vi, m)
       a.spinHover = (ok, p, vi)
+    of toolArray:
+      let (ok, p) = a.arrayEndAt(vi, m)
+      a.arrayHover = (ok, p, vi)
     of toolSelect:
       let bh = a.boxHandleAt(vi, m)
       a.hoverHandle = if bh >= 0: "box" & $bh else: a.gizmoAt(vi, m)
@@ -5224,9 +5738,27 @@ proc handleViews*(a: App, dt: float32) =
         # Shift+wheel: zoom (field of view); Ctrl+Alt+Z resets it.
         cam.fovY = clamp(cam.fovY * pow(1.1'f32, notches), 10'f32.degToRad, 120'f32.degToRad)
       else:
-        # Toward the cursor or straight ahead (Settings > Mouse).
-        let dir = if a.cfg.moveTowardCursor: a.viewRay(vi, m).dir else: cam[].forward
-        cam.pos -= dir * (a.wheelSign * notches * 64 * (a.cfg.moveSpeed / 0.5).float32)
+        # Toward the cursor or straight ahead (Settings > Mouse), by a share
+        # of the distance to what is there, so steps shrink near it; 64 units
+        # a notch into the void.
+        let aim = if a.cfg.moveTowardCursor: m else: vec2(b.x + b.w / 2, b.y + b.h / 2)
+        let r = a.viewRay(vi, aim)
+        let dir = if a.cfg.moveTowardCursor: r.dir.normalize else: cam[].forward
+        let speed = (a.cfg.moveSpeed / 0.5).float32
+        let s = a.wheelSign * notches
+        var dist = Inf.float32
+        let hit = a.pickAt(vi, aim, geometryToo = false)
+        if hit.kind != hkNone: dist = (hit.point - r.origin).length
+        let (fi, fp) = a.faceUnder(vi, aim, locked = true)
+        if fi >= 0: dist = min(dist, (fp - r.origin).length)
+        var step: float32
+        if dist < Inf:
+          let share = clamp(WheelMoveShare * speed, 0.02, 0.6)
+          step = dist - dist * pow(1 - share, -s)
+          if abs(step) < WheelMinStep * abs(s): step = -WheelMinStep * s
+        else:
+          step = -s * 64 * speed
+        cam.pos += dir * step
     else:
       let before = cam[].pixelToPlane(m.x - b.x, m.y - b.y, b.w, b.h)
       a.zoom2D = clamp(a.zoom2D * pow(1.2'f32, -a.wheelSign * notches), 0.005, 80)
@@ -5370,7 +5902,11 @@ proc setTool*(a: App, t: Tool) =
   if next == toolSpin:
     a.spinAnchorSet = false
     a.spinAnchorText = ""
+  if next == toolArray:
+    a.arrayEndSet = false
+    a.arrayEndText = ""
   a.spinHover.ok = false
+  a.arrayHover.ok = false
   a.resetClip()
   if next != toolBrush: a.assemblePoints.setLen 0
 
@@ -5431,6 +5967,11 @@ proc cancel*(a: App) =
     if a.spinAnchorSet:
       a.spinAnchorSet = false
       a.spinAnchorText = ""
+    else: a.setTool(toolSelect)
+  of toolArray:
+    if a.arrayEndSet:
+      a.arrayEndSet = false
+      a.arrayEndText = ""
     else: a.setTool(toolSelect)
   of toolRotate, toolScale: a.setTool(toolSelect)
   of toolSelect:
@@ -5603,6 +6144,7 @@ proc handleKeys*(a: App, menuAction: proc(label: string): bool) =
     if a.tool == toolClip: a.applyClip()
     elif a.tool == toolBrush: a.createAssembled()
     elif a.tool == toolSpin: a.applySpin()
+    elif a.tool == toolArray: a.applyArray()
   elif pressed(KeyDelete) or pressed(KeyBackspace):
     if a.tool == toolClip and a.clipPoints.len > 0: a.clipPoints.setLen(a.clipPoints.len - 1)
     elif a.tool == toolClip and a.clipFace.len > 0: a.clipFace.setLen 0
@@ -5632,6 +6174,9 @@ proc handleKeys*(a: App, menuAction: proc(label: string): bool) =
       if a.tool == toolSpin and a.spinAnchorSet and not c and not al:
         # The anchor, a grid step (faces stay selected, so not their textures).
         a.setSpinAnchor(a.spinAnchor + dir * a.grid)
+      elif a.tool == toolArray and a.arrayEndSet and not c and not al:
+        # The end, a grid step (the selection stays where it is).
+        a.setArrayEnd(a.arrayEnd + dir * a.grid)
       elif faceMode and not al:
         case k
         of KeyLeft: a.moveTextures(vec2(-step, 0), 0)

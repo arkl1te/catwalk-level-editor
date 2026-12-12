@@ -61,6 +61,7 @@ const iconPaths = {
   "scissors": (24, "M6 2.5a3.5 3.5 0 110 7 3.5 3.5 0 010-7zm0 2a1.5 1.5 0 100 3 1.5 1.5 0 000-3zm0 10a3.5 3.5 0 110 7 3.5 3.5 0 010-7zm0 2a1.5 1.5 0 100 3 1.5 1.5 0 000-3zM8.7 8.2L21 19.4V21h-1.4L7.4 9.7zm0 7.6l3.6-3.3 1.4 1.4-3.6 3.3zm5-5.4L19.6 5H21v1.6l-5.9 5.2z"),
   "rotate": (24, "M12 3a9 9 0 108.5 6h-2.2A7 7 0 1112 5v3l4-4-4-4z"),
   "spinextrude": (24, "M11.00 20.24L20.49 19.91L18.51 12.52L10.12 16.98zM9.86 16.53L17.92 11.49L12.51 6.08L7.47 14.14zM7.02 13.88L11.48 5.49L4.09 3.51L3.76 13.00zM2 19h3v3H2z"),
+  "array": (24, "M1 6h6v6H1zM9 6h6v6H9zm1.5 1.5v3h3v-3zM17 6h6v6h-6zm1.5 1.5v3h3v-3zM1 16h17v-2l4 2.75-4 2.75v-2H1z"),
   "scale": (24, "M3 3h8v2H6.4l5.3 5.3-1.4 1.4L5 6.4V11H3zm18 18h-8v-2h4.6l-5.3-5.3 1.4-1.4 5.3 5.3V13h2z"),
   "fliph": (24, "M11 2h2v20h-2zM9 6.5v11L2.5 12zm6 0l6.5 5.5L15 17.5z"),
   "flipv": (24, "M2 11h20v2H2zM6.5 9h11L12 2.5zm0 6h11L12 21.5z"),
@@ -136,6 +137,38 @@ proc circleModeIcon(size: int, mode: string): Image =
                   "M16 13v3h-3l1-1-2-2v-1h1l2 2z", "M11 16h-3v-3l1 1 2-2h1v1l-2 2z"]:
       result.fillPath(parsePath(arrow), color(1, 1, 1, 1), t)
 
+proc shapeKindIcon(size: int, kind: string): Image =
+  ## The shape tool's shapes, drawn as the circle modes are: faces faintly
+  ## filled, outlines white, edges out of sight dimmer.
+  result = newImage(size, size)
+  let k = size.float32 / 24
+  let t = scale(vec2(k, k))
+  let fill = color(1, 1, 1, 0.25)
+  let line = color(1, 1, 1, 1)
+  let dim = color(1, 1, 1, 0.55)
+  case kind
+  of "cuboid":
+    let outline = "M3.5 8.5l5-5h12v12l-5 5h-12z"
+    result.fillPath(parsePath(outline), fill, t)
+    result.strokePath(parsePath("M3.5 8.5h12v12M15.5 8.5l5-5"), line, t, strokeWidth = 1.5)
+    result.strokePath(parsePath(outline), line, t, strokeWidth = 1.5)
+  of "cylinder":
+    let body = "M4.5 6.5a7.5 3 0 0 1 15 0v11a7.5 3 0 0 1-15 0z"
+    result.fillPath(parsePath(body), fill, t)
+    result.strokePath(parsePath("M4.5 17.5a7.5 3 0 0 1 15 0"), dim, t, strokeWidth = 1.2)
+    result.strokePath(parsePath("M4.5 6.5a7.5 3 0 0 0 15 0"), line, t, strokeWidth = 1.5)
+    result.strokePath(parsePath(body), line, t, strokeWidth = 1.5)
+  of "cone":
+    let body = "M12 3L20.5 18a8.5 3 0 0 1-17 0z"
+    result.fillPath(parsePath(body), fill, t)
+    result.strokePath(parsePath("M3.5 18a8.5 3 0 0 1 17 0"), dim, t, strokeWidth = 1.2)
+    result.strokePath(parsePath(body), line, t, strokeWidth = 1.5, lineJoin = RoundJoin)
+  else:
+    # Three steps seen from the side, going up to the right.
+    let body = "M3.5 20.5v-5h5.5v-5.5h5.5v-5.5h6v16z"
+    result.fillPath(parsePath(body), fill, t)
+    result.strokePath(parsePath(body), line, t, strokeWidth = 1.5)
+
 proc tri(path: Path, a, b, c: Vec2) =
   path.moveTo(a); path.lineTo(b); path.lineTo(c); path.closePath()
 
@@ -199,7 +232,7 @@ const mouseIcons* = {
 }
 
 const
-  ToolBarIcons = ["cursor", "rotate", "scale", "vertex", "edge", "face", "cube", "scissors", "spinextrude",
+  ToolBarIcons = ["cursor", "rotate", "scale", "vertex", "edge", "face", "cube", "scissors", "spinextrude", "array",
                   "duplicate", "fliph", "flipv", "uvlock", "localaxes", "magnet", "multisnap"]
   ToolBarIconSizes* = [16, 20, 24, 28, 32, 40, 48]   ## The views' tool bar's icons, for its button sizes.
 
@@ -225,6 +258,9 @@ proc addIcons*(builder: AtlasBuilder, scale = 1'f32) =
   for mode in ["edge", "vertex", "scalable"]:
     for size in [16, 20, 24, 32]:
       discard builder.addImage("circle" & mode & $size, circleModeIcon(px(size), mode))
+  for kind in ["cuboid", "cylinder", "cone", "stairs"]:
+    for size in [16, 20, 24, 32]:
+      discard builder.addImage("shape" & kind & $size, shapeKindIcon(px(size), kind))
   # The point of a breadcrumb arrow, and the notch at its tail (see drawClassTrail).
   let tip = newImage(px(10), px(24))
   tip.fillPath(parsePath("M0 0L" & $tip.width & " " & $(tip.height / 2) & "L0 " & $tip.height & "z"), color(1, 1, 1, 1))

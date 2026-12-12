@@ -73,13 +73,15 @@ proc toPlane*(kind: ViewKind, p: Vec3): Vec2 =
 
 const
   Depth2D = 100000'f32
-  Near3D* = 2'f32
+  DefaultNear3D* = 2'f32   ## Oni's own near plane (ONcMotoko_NearPlane).
   Far3D* = 40000'f32
+
+var near3D* = DefaultNear3D   ## The 3D views' near clip (Overlays > Camera, cfg.nearClip).
 
 proc matrix*(c: Camera, w, h: float32): M4 =
   ## Projection * view for a viewport of w x h pixels.
   if c.kind == vk3D:
-    mul(perspectiveM(c.fovY, w / max(h, 1), Near3D, Far3D), viewM(c.pos, c.forward, vec3(0, 1, 0)))
+    mul(perspectiveM(c.fovY, w / max(h, 1), near3D, Far3D), viewM(c.pos, c.forward, vec3(0, 1, 0)))
   else:
     let a = c.kind.axes
     let hw = w / 2 / c.zoom
@@ -165,3 +167,21 @@ proc project*(c: Camera, p: Vec3, w, h: float32): (bool, Vec2) =
   let wc = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
   if wc <= 1e-4: return (false, vec2(0, 0))
   (true, vec2((x / wc * 0.5 + 0.5) * w, (0.5 - y / wc * 0.5) * h))
+
+proc projectSegment*(c: Camera, p, q: Vec3, w, h: float32): (bool, Vec2, Vec2) =
+  ## A world segment to viewport pixels, cut at the near plane first (as GL
+  ## clips its lines), so one running behind the 3D camera still shows the
+  ## part in front instead of nothing. False when none of it is in front.
+  if c.kind != vk3D:
+    let (o1, a) = c.project(p, w, h)
+    let (o2, b) = c.project(q, w, h)
+    return (o1 and o2, a, b)
+  let f = c.forward
+  let (dp, dq) = ((p - c.pos).dot(f), (q - c.pos).dot(f))
+  if dp < near3D and dq < near3D: return
+  var (p2, q2) = (p, q)
+  if dp < near3D: p2 = p + (q - p) * ((near3D - dp) / (dq - dp))
+  elif dq < near3D: q2 = q + (p - q) * ((near3D - dq) / (dp - dq))
+  let (o1, a) = c.project(p2, w, h)
+  let (o2, b) = c.project(q2, w, h)
+  (o1 and o2, a, b)

@@ -71,7 +71,9 @@ type
     uLevelLocked: GLint
     uLevelFog, uLevelFogColor, uLevelFogParams, uSpriteFog, uSpriteFogColor, uSpriteFogParams: GLint
     uSpriteGain: GLint
-    uLevelFacing, uLevelViewDir: GLint
+    uLevelSolid, uLevelViewRight, uLevelViewUp, uLevelCamPos: GLint
+    uLevelNormalPass, uLevelObjectId, uLevelNormals, uLevelNormOrigin, uLevelNormPixel: GLint
+    uLevelNormStep, uLevelCurvature, uModelSpace, uModelMat: GLint
     uOniLit, uNormalMat, uOniDir, uOniColor, uOniAmbient: GLint
     uFlatMvp: GLint
     layers: array[Layer, MeshLayer]
@@ -86,6 +88,9 @@ type
     dynVao, dynVbo: GLuint
     lines*: seq[FlatVert]          ## Depth-tested lines (object boxes).
     tris*: seq[FlatVert]           ## Translucent fills (selection), no depth write.
+    faceTris*: seq[FlatVert]
+      ## Fills of the level's own faces (selected pieces and faces): drawn on
+      ## their faces' depth, so only what's seen of them is tinted.
     overlayTris*: seq[FlatVert]    ## Fills drawn on top (tool feedback), under overlayLines.
     overlayLines*: seq[FlatVert]   ## Drawn on top (selection outlines, tool feedback).
     gridLines*: seq[FlatVert]      ## Per 2D view, as triangles (lines with a width); drawn behind everything.
@@ -121,11 +126,14 @@ type
     particleTris*: seq[ParticleTri]  ## Per frame: their contrails and models.
     clampedTextures: HashSet[GLuint]
     arrows*: seq[DirArrow]         ## Per frame: where entities point.
-    facing: bool                   ## Faces darken as they turn from the view (Solid; viewDir).
-    viewDir: Vec3
-    cavityProg, cavityVao, cavityFbo, cavityDepth: GLuint
-    cavitySize: (int32, int32)     ## cavityDepth's size.
-    uCavityDepth, uCavityOrigin, uCavityPixel, uCavityProj, uCavityNearFar: GLint
+    solid: bool                    ## Solid mode's draws: Blender's studio lighting (levelFs).
+    normalPass: bool               ## Draws go into normalTex (normalsPass), not the view.
+    viewRight, viewUp: Vec3        ## The view being drawn's camera axes (Solid's lights).
+    normalFbo, normalTex, normalDepth: GLuint
+    normalSize: (int32, int32)     ## normalTex's size.
+    normalOrigin: (int32, int32)   ## The view's corner in the window, as glViewport has it.
+    normalsReady: bool             ## normalTex holds this view's normals (Solid's curvature).
+    pixelSize*: float32            ## The UI scale: Solid's curvature looks this many pixels away.
     uvProg, uvVao, uvVbo: GLuint   ## The Face tab's UV view (drawUvTexture); made on first use.
     uUvTex, uUvBrightness, uUvBack: GLint
     texNames: Table[GLuint, string]   ## Each loaded texture's and animation frame's name, lowercase:
@@ -150,7 +158,7 @@ type
     rmDynamicLight = "Dynamic Light"   ## Textures lit by the vertex colors.
     rmUnlit = "Unlit"                  ## Textures at full brightness.
     rmLighting = "Lighting"            ## The vertex colors only.
-    rmSolid = "Solid"                  ## Plain faces shaded by their angle to the view, with cavity.
+    rmSolid = "Solid"                  ## Plain gray faces as Blender's Solid shading draws them.
     rmWireframe = "Wireframe"
     rmLitWireframe = "Lit Wireframe"   ## Edges in their vertex colors.
 
@@ -200,6 +208,13 @@ const
   FaceDepthBias = 1e-4
     ## The level's faces are drawn this much farther back in the depth range
     ## (TrenchBroom's EdgeOffset): what's drawn later on the same surface wins.
+    ## In world units that's 0.0001 of the distance to the camera.
+  EditorFaceDepthBias = 2 * FaceDepthBias
+    ## Invisible and marker faces: a hair behind the level's faces (0.0002 of
+    ## the distance), so a surface they're buried in or flush with hides them.
+    ## Not moved back along the view rays by 12 pixels' angles (~2 % of the
+    ## distance): ones a few units in front of a floor or wall vanished from a
+    ## few hundred units away.
   InvisibleTint = vec4(0.55, 0.95, 1.0, 0.30)
     ## Invisible faces: light cyan, drawn even with marker faces hidden so a
     ## brush that's invisible on every side can still be seen and clicked
@@ -220,6 +235,8 @@ uniform mat3 uNormalMat;    // Their normals to world space.
 uniform vec3 uOniDir[2];    // Toward each light.
 uniform float uOniColor[2];
 uniform float uOniAmbient;
+uniform int uModelSpace;    // 1: a model's draws (uModelMat, uNormalMat to world space).
+uniform mat4 uModelMat;
 out vec2 vUv;
 out vec4 vCol;
 out vec3 vTint;
@@ -229,7 +246,16 @@ out float vDepth;
 // flat: interpolating a 45-degree face's normal flips the grid's plane
 // choice (a.x vs a.z) from pixel to pixel.
 flat out vec3 vNrm;
+out vec3 vWorld;            // Solid mode: the world position and normal (smooth on models).
+out vec3 vWorldNrm;
 void main() {
+  if (uModelSpace == 1) {
+    vWorld = (uModelMat * vec4(aPos, 1.0)).xyz;
+    vWorldNrm = uNormalMat * aNrm;
+  } else {
+    vWorld = aPos;
+    vWorldNrm = aNrm;
+  }
   gl_Position = uMvp * vec4(aPos, 1.0);
   vDepth = gl_Position.w;   // Distance along the view (perspective w).
   vUv = aUv;
@@ -271,8 +297,19 @@ uniform vec3 uGridColor;
 uniform float uGridAlpha;   // TrenchBroom's render/Grid/Alpha (default 0.5).
 uniform float uGridThickness; // Line width in pixels.
 uniform float uBrightness;  // TrenchBroom's render/Brightness.
-uniform int uFacing;        // Solid mode: each face's brightness follows its angle to the view.
-uniform vec3 uViewDir;
+in vec3 vWorld;
+in vec3 vWorldNrm;
+uniform int uSolid;         // Solid mode: Blender's Workbench studio lighting (studioLight).
+uniform vec3 uViewRight;    // The camera's axes in the world (Blender's view space x and y).
+uniform vec3 uViewUp;
+uniform vec3 uCamPos;
+uniform int uNormalPass;    // Solid's prepass: the facing normal and the object's id, unlit.
+uniform float uObjectId;    // 1 the level, 2 and up a model instance (Blender's object ids).
+uniform int uCurvature;     // uNormals holds this view's prepass (Blender's curvature).
+uniform sampler2D uNormals;
+uniform vec2 uNormOrigin;   // The view's corner in the window, in pixels.
+uniform vec2 uNormPixel;    // Size of a pixel in uNormals' UV.
+uniform float uNormStep;    // Pixels the curvature looks away (Blender's U.pixelsize).
 uniform int uSkyBlend;      // The sky's blend mode (skygrade.nim), -1 for anything else.
 uniform vec3 uSkyTint;
 uniform float uSkyGain;
@@ -362,14 +399,131 @@ vec3 skyGrade(vec3 c) {
   return b;
 }
 
+// Solid mode: Blender 5.1's Workbench in its default Solid shading (Studio
+// lighting, "Default" studio light, specular on, World Space Lighting off), from
+// workbench_world_light_lib.glsl. Its four lights are the factory solid lights
+// (Preferences > Lights), in view space: x right, y up, z toward the viewer.
+// The material is Blender's default: 0.8 gray, metallic 0, roughness 0.4, which
+// Material::pack_data square-roots ("Disney" roughness) and the prepass packs in
+// 5 bits: int(sqrt(0.4) * 31) / 31 = 19 / 31. Checked against Workbench renders of
+// a plane at 12 angles (tmp/solidview): within 1/255 everywhere.
+const vec3 SolidLightDir[4] = vec3[4](
+  vec3(-0.352546, 0.170931, -0.920051), vec3(-0.408163, 0.346939, 0.844415),
+  vec3(0.521739, 0.826087, 0.212999), vec3(0.624519, -0.562067, -0.542269));
+const vec4 SolidLightWrap = vec4(0.526620, 0.0, 0.478261, 0.2);   // Each light's Smooth.
+const vec3 SolidLightDiffuse[4] = vec3[4](
+  vec3(0.033103), vec3(0.521083, 0.538226, 0.538226),
+  vec3(0.038403, 0.034357, 0.049530), vec3(0.090838, 0.082080, 0.072255));
+const vec3 SolidLightSpecular[4] = vec3[4](
+  vec3(0.266761), vec3(0.599030),
+  vec3(0.106102, 0.125981, 0.158523), vec3(0.106535, 0.084771, 0.066080));
+const vec3 SolidBase = vec3(0.8);         // Linear, as Blender's colors are.
+const float SolidRoughness = 19.0 / 31.0;
+
+vec4 fastRcp(vec4 v) {
+  // Blender's fast_rcp: an approximate 1/v, as its wrapped lighting uses it.
+  return intBitsToFloat(0x7eef370b - floatBitsToInt(v));
+}
+
+vec4 wrappedLighting(vec4 nl, vec4 w) {
+  vec4 w1 = w + 1.0;
+  return clamp((nl + w) * fastRcp(w1 * w1), 0.0, 1.0);
+}
+
+vec3 viewLight(int i) {
+  // A light's direction from view space to the world (the view's axes are orthonormal).
+  vec3 d = SolidLightDir[i];
+  return d.x * uViewRight + d.y * uViewUp + d.z * cross(uViewRight, uViewUp);
+}
+
+vec3 studioLight(vec3 base, vec3 N, vec3 I) {
+  // get_world_lighting, roughness SolidRoughness, metallic 0, specular on, no ambient.
+  float roughness = SolidRoughness;
+  vec4 wrap = SolidLightWrap;
+  vec3 R = -reflect(I, N);
+  vec4 specAngle, specNL, wrapNL, diffNL;
+  for (int i = 0; i < 4; i++) {
+    vec3 L = viewLight(i);
+    wrapNL[i] = dot(L, R);
+    specAngle[i] = clamp(dot(normalize(L + I), N), 0.0, 1.0);
+    specNL[i] = clamp(dot(L, N), 0.0, 1.0);
+    diffNL[i] = dot(L, N);
+  }
+  vec4 gloss = vec4(1.0 - roughness) * (1.0 - wrap);
+  vec4 shininess = exp2(10.0 * gloss + 1.0);
+  vec4 specLight = pow(specAngle, shininess) * specNL * (shininess * 0.125 + 1.0);
+  vec4 envLight = wrappedLighting(wrapNL, mix(wrap, vec4(1.0), roughness));
+  specLight = mix(specLight, envLight, wrap * wrap);
+  vec3 specular = vec3(0.0);
+  vec3 diffuse = vec3(0.0);
+  vec4 diffLight = wrappedLighting(diffNL, wrap);
+  for (int i = 0; i < 4; i++) {
+    specular += specLight[i] * SolidLightSpecular[i];
+    diffuse += diffLight[i] * SolidLightDiffuse[i];
+  }
+  float NV = clamp(dot(N, I), 0.0, 1.0);
+  vec3 specColor = mix(vec3(0.05), vec3(1.0), exp2(-8.35 * NV) * (1.0 - roughness));
+  specular *= specColor;
+  float specEnergy = dot(specColor, vec3(0.33333));
+  return diffuse * base * (1.0 - specEnergy) + specular;
+}
+
+vec3 facingNormal() {
+  // The shading normal turned to the side the view sees (Blender's normal_encode
+  // with gl_FrontFacing). By the triangle's own plane, not its winding: models
+  // can be mirrored, and two-sided faces show both sides.
+  vec3 n = normalize(vWorldNrm);
+  vec3 g = cross(dFdx(vWorld), dFdy(vWorld));
+  if (dot(g, uCamPos - vWorld) < 0.0) g = -g;
+  return dot(n, g) < 0.0 ? -n : n;
+}
+
+float softClamp(float curvature, float control) {
+  if (curvature < 0.5 / control) return curvature * (1.0 - curvature * control);
+  return 0.25 / control;
+}
+
+float curvature() {
+  // Blender's Screen Space cavity (workbench_curvature.bsl.hh) at its defaults
+  // (Ridge 1, Valley 1): how the view's normals turn across this pixel. No
+  // occlusion: that is its World Space cavity, which Solid leaves off.
+  if (uCurvature != 1) return 0.0;
+  vec2 uv = (gl_FragCoord.xy - uNormOrigin) * uNormPixel;
+  vec2 o = uNormPixel * uNormStep;
+  vec4 up = texture(uNormals, uv + vec2(0.0, o.y));
+  vec4 down = texture(uNormals, uv - vec2(0.0, o.y));
+  vec4 right = texture(uNormals, uv + vec2(o.x, 0.0));
+  vec4 left = texture(uNormals, uv - vec2(o.x, 0.0));
+  if (up.a != down.a || right.a != left.a) return 0.0;   // Object outlines.
+  if (up.a == right.a && right.a == 0.0) return 0.0;     // The background.
+  float diff = (dot(up.xyz, uViewUp) - dot(down.xyz, uViewUp)) +
+               (dot(right.xyz, uViewRight) - dot(left.xyz, uViewRight));
+  // curvature_ridge = 0.5 / ridge^2, curvature_valley = 0.7 / valley^2.
+  if (diff < 0.0) return -2.0 * softClamp(-diff, 0.7);
+  return 2.0 * softClamp(diff, 0.5);
+}
+
+vec3 linearToSrgb(vec3 c) {
+  // Blender's Standard view transform (Solid mode skips Filmic/AgX).
+  c = clamp(c, 0.0, 1.0);
+  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+
 void main() {
+  if (uNormalPass == 1) {
+    fragColor = vec4(facingNormal(), uObjectId);
+    return;
+  }
   vec4 t = uUseTex == 1 ? texture(uTex, vUv) : vec4(1.0);
   if (uAlphaTest == 1 && t.a < 0.5) discard;
   vec3 lit = mix(vCol.rgb, uShowTint == 1 ? vTint : vec3(1.0), uLight);
   fragColor = vec4(min(t.rgb * lit * uBrightness, vec3(1.0)), uBlend == 1 ? t.a : 1.0) * uTint;
   if (uSkyBlend >= 0) fragColor.rgb = skyGrade(fragColor.rgb);
-  if (uFacing == 1)
-    fragColor.rgb *= mix(0.3, 0.9, abs(dot(vNrm, uViewDir)));
+  if (uSolid == 1) {
+    vec3 c = studioLight(SolidBase, facingNormal(), normalize(uCamPos - vWorld));
+    c *= clamp(1.0 + curvature(), 0.0, 4.0);
+    fragColor.rgb = min(linearToSrgb(c) * uBrightness, vec3(1.0)) * uTint.rgb;
+  }
   if (uFog == 1) fragColor.rgb = mix(uFogColor, fragColor.rgb, oniFog(vDepth));
   if (uGrid == 1)
     fragColor.rgb = mix(fragColor.rgb, uGridColor, grid(vPos, vNrm) * uGridAlpha);
@@ -422,83 +576,6 @@ void main() {
   // As fixed-function fog: the color only. Additive textures are never fogged
   // (drawSprites turns it off for them, as Oni does).
   if (uFog == 1) fragColor.rgb = mix(uFogColor, fragColor.rgb, oniFog(vDepth));
-}
-"""
-  cavityVs = """
-#version 410 core
-void main() {
-  vec2 p = vec2((gl_VertexID & 1) * 4 - 1, (gl_VertexID & 2) * 2 - 1);
-  gl_Position = vec4(p, 0.0, 1.0);
-}
-"""
-  cavityFs = """
-#version 410 core
-// Solid mode's cavity, from the depth buffer alone, as Blender's Workbench does
-// it: screen-space curvature brightens ridges and darkens valleys along edges,
-// and a small ambient occlusion darkens corners. The output multiplies what's
-// drawn, doubled (0.5 = no change).
-uniform sampler2D uDepth;
-uniform vec2 uOrigin;      // The view's corner in the window, in pixels.
-uniform vec2 uPixel;       // Size of a pixel in UV.
-uniform vec2 uProj;        // Projection scale in x and y.
-uniform vec2 uNearFar;
-out vec4 fragColor;
-
-const float Radius = 22.0;     // World units the occlusion reaches.
-const int Samples = 32;
-
-vec3 viewPos(vec2 uv) {
-  float d = texture(uDepth, uv).r * 2.0 - 1.0;
-  float z = 2.0 * uNearFar.x * uNearFar.y / (uNearFar.y + uNearFar.x - d * (uNearFar.y - uNearFar.x));
-  return vec3((uv * 2.0 - 1.0) / uProj * z, -z);
-}
-
-vec3 normalAt(vec2 uv, vec3 c) {
-  // The nearer neighbor on each axis, so silhouettes stay out of the normal.
-  vec3 l = viewPos(uv - vec2(uPixel.x, 0.0)) - c;
-  vec3 r = viewPos(uv + vec2(uPixel.x, 0.0)) - c;
-  vec3 b = viewPos(uv - vec2(0.0, uPixel.y)) - c;
-  vec3 t = viewPos(uv + vec2(0.0, uPixel.y)) - c;
-  vec3 dx = abs(r.z) < abs(l.z) ? r : -l;
-  vec3 dy = abs(t.z) < abs(b.z) ? t : -b;
-  return normalize(cross(dx, dy));
-}
-
-float fold(vec2 uv, vec3 c, vec2 step) {
-  // How much the normal turns across this pixel along a screen axis; + = ridge.
-  vec2 u0 = uv - step, u1 = uv + step;
-  if (texture(uDepth, u0).r >= 1.0 || texture(uDepth, u1).r >= 1.0) return 0.0;
-  vec3 p0 = viewPos(u0), p1 = viewPos(u1);
-  // A jump in depth is a silhouette, not a fold.
-  if (abs(p0.z - c.z) + abs(p1.z - c.z) > 0.004 * -c.z + 1.0) return 0.0;
-  vec3 n0 = normalAt(u0, p0), n1 = normalAt(u1, p1);
-  vec2 s = normalize(step / uPixel);
-  return dot(n1.xy - n0.xy, s);
-}
-
-void main() {
-  vec2 uv = (gl_FragCoord.xy - uOrigin) * uPixel;
-  if (texture(uDepth, uv).r >= 1.0) discard;
-  vec3 c = viewPos(uv);
-  vec3 n = normalAt(uv, c);
-  float curve = fold(uv, c, vec2(uPixel.x, 0.0)) + fold(uv, c, vec2(0.0, uPixel.y));
-  float ridge = clamp(curve, 0.0, 1.0), valley = clamp(-curve, 0.0, 1.0);
-  // Interleaved gradient noise turns the sample spiral per pixel.
-  float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-  float px = clamp(Radius * uProj.y * 0.5 / uPixel.y / -c.z, 3.0, 40.0);
-  float occl = 0.0;
-  for (int i = 0; i < Samples; i++) {
-    float a = (float(i) * 2.4 + noise) * 6.2831853;
-    float r = sqrt((float(i) + 0.5) / float(Samples)) * px;
-    vec3 v = viewPos(uv + r * vec2(cos(a), sin(a)) * uPixel) - c;
-    float d = length(v);
-    if (d < 1e-3) continue;
-    float near = clamp(1.0 - d / (Radius * 1.5), 0.0, 1.0);
-    occl += max(dot(n, v) / d - 0.12, 0.0) * near;
-  }
-  occl = clamp(occl / float(Samples) * 2.2, 0.0, 0.75);
-  float shade = (1.0 - occl) * (1.0 + 0.45 * ridge) * (1.0 - 0.5 * valley);
-  fragColor = vec4(vec3(clamp(shade, 0.0, 2.0) * 0.5), 1.0);
 }
 """
   flatVs = """
@@ -590,7 +667,8 @@ proc wireframe*(m: RenderMode): bool = m in {rmWireframe, rmLitWireframe}
 
 proc newRenderer*(): Renderer =
   result = Renderer(geometryVersion: -1, gridAlpha: 0.5, gridThickness: 1, brightness: 1, linearFilter: true,
-                    showTriangles: true, gridColor: vec3(1, 1, 1), animTicks: -1)
+                    showTriangles: true, gridColor: vec3(1, 1, 1), animTicks: -1,
+                    pixelSize: 1)
   result.levelProg = link(levelVs, levelFs)
   result.uLevelMvp = glGetUniformLocation(result.levelProg, "uMvp")
   result.uLevelTex = glGetUniformLocation(result.levelProg, "uTex")
@@ -609,8 +687,19 @@ proc newRenderer*(): Renderer =
   result.uLevelSkyBlend = glGetUniformLocation(result.levelProg, "uSkyBlend")
   result.uLevelSkyTint = glGetUniformLocation(result.levelProg, "uSkyTint")
   result.uLevelSkyGain = glGetUniformLocation(result.levelProg, "uSkyGain")
-  result.uLevelFacing = glGetUniformLocation(result.levelProg, "uFacing")
-  result.uLevelViewDir = glGetUniformLocation(result.levelProg, "uViewDir")
+  result.uLevelSolid = glGetUniformLocation(result.levelProg, "uSolid")
+  result.uLevelViewRight = glGetUniformLocation(result.levelProg, "uViewRight")
+  result.uLevelViewUp = glGetUniformLocation(result.levelProg, "uViewUp")
+  result.uLevelCamPos = glGetUniformLocation(result.levelProg, "uCamPos")
+  result.uLevelNormalPass = glGetUniformLocation(result.levelProg, "uNormalPass")
+  result.uLevelObjectId = glGetUniformLocation(result.levelProg, "uObjectId")
+  result.uLevelNormals = glGetUniformLocation(result.levelProg, "uNormals")
+  result.uLevelNormOrigin = glGetUniformLocation(result.levelProg, "uNormOrigin")
+  result.uLevelNormPixel = glGetUniformLocation(result.levelProg, "uNormPixel")
+  result.uLevelNormStep = glGetUniformLocation(result.levelProg, "uNormStep")
+  result.uLevelCurvature = glGetUniformLocation(result.levelProg, "uCurvature")
+  result.uModelSpace = glGetUniformLocation(result.levelProg, "uModelSpace")
+  result.uModelMat = glGetUniformLocation(result.levelProg, "uModelMat")
   result.uOniLit = glGetUniformLocation(result.levelProg, "uOniLit")
   result.uNormalMat = glGetUniformLocation(result.levelProg, "uNormalMat")
   result.uOniDir = glGetUniformLocation(result.levelProg, "uOniDir")
@@ -629,13 +718,6 @@ proc newRenderer*(): Renderer =
   result.uSpriteGain = glGetUniformLocation(result.spriteProg, "uGain")
   result.uSpriteFogColor = glGetUniformLocation(result.spriteProg, "uFogColor")
   result.uSpriteFogParams = glGetUniformLocation(result.spriteProg, "uFogParams")
-  result.cavityProg = link(cavityVs, cavityFs)
-  result.uCavityDepth = glGetUniformLocation(result.cavityProg, "uDepth")
-  result.uCavityOrigin = glGetUniformLocation(result.cavityProg, "uOrigin")
-  result.uCavityPixel = glGetUniformLocation(result.cavityProg, "uPixel")
-  result.uCavityProj = glGetUniformLocation(result.cavityProg, "uProj")
-  result.uCavityNearFar = glGetUniformLocation(result.cavityProg, "uNearFar")
-  glGenVertexArrays(1, result.cavityVao.addr)
   glGenVertexArrays(1, result.spriteVao.addr)
   glGenBuffers(1, result.spriteVbo.addr)
   glBindVertexArray(result.spriteVao)
@@ -965,11 +1047,16 @@ proc isInvisibleFace*(f: Face): bool =
   ## An Invisible face that isn't also a marker (those keep the marker color).
   (f.flags and gfInvisible) != 0 and not f.isMarkerFace
 
-proc sharedSides(g: Geometry, faces: seq[int], hidden: proc(fi: int): bool): HashSet[int] =
+proc sharedSides(g: Geometry, faces: seq[int], hidden: proc(fi: int): bool,
+                 solid: seq[bool], seeThrough: HashSet[int32]): HashSet[int] =
   ## Those of faces lying on another piece's face that points the other way:
-  ## the sides where two brushes touch, buried between them. A see-through
-  ## brush (glass) doesn't hide them, so they aren't drawn at all.
+  ## the sides where two brushes touch, buried between them. Both pieces have
+  ## to be solids (geometry.solidPieces): a lone face buries nothing, so one
+  ## lying on it, or a lone face lying on a brush, still shows. A side facing
+  ## into a see-through piece (seeThrough: glass) isn't buried either: it's
+  ## seen through the glass, as where two glass panes meet.
   const (cell, tol) = (0.25'f32, 0.01'f32)
+  proc isSolid(pc: int32): bool = pc in 0'i32 ..< solid.len.int32 and solid[pc]
   proc center(f: Face): Vec3 =
     for v in f.verts: result += g.points[v]
     result /= f.verts.len.float32
@@ -981,6 +1068,7 @@ proc sharedSides(g: Geometry, faces: seq[int], hidden: proc(fi: int): bool): Has
     if f.verts.len >= 3 and not hidden(i): byCell.mgetOrPut(key(f.center), @[]).add i.int32
   for fi in faces:
     let f = g.faces[fi]
+    if not f.piece.isSolid: continue
     let c = f.center
     let n = g.normal(f).normalize
     let k = key(c)
@@ -990,7 +1078,8 @@ proc sharedSides(g: Geometry, faces: seq[int], hidden: proc(fi: int): bool): Has
           for dz in -1'i32 .. 1:
             for j in byCell.getOrDefault((k[0] + dx, k[1] + dy, k[2] + dz)):
               let o = g.faces[j]
-              if j == fi or o.piece == f.piece or o.verts.len != f.verts.len: continue
+              if j == fi or o.piece == f.piece or o.verts.len != f.verts.len or not o.piece.isSolid or
+                 o.piece in seeThrough: continue
               if dist(o.center, c) > tol or dot(g.normal(o).normalize, n) > -0.99: continue
               var all = true
               for v in f.verts:
@@ -1015,7 +1104,16 @@ proc setGeometry*(r: Renderer, g: Geometry, texturePath: proc(name: string): str
     if f.isMarkerFace: marks.add i
     elif f.isInvisibleFace: invis.add i
     else: byTex.mgetOrPut((f.texture, (f.flags and gfTwoSided) != 0), @[]).add i
-  let buried = g.sharedSides(invis, hidden)
+  let solid = g.solidPieces
+  # Pieces with a see-through face (a texture with alpha, drawn in the
+  # blended pass, which writes no depth): what's buried behind it shows.
+  var alphaOf: Table[string, bool]
+  var seeThrough: HashSet[int32]
+  for i, f in g.faces:
+    if f.verts.len < 3 or hidden(i) or f.isMarkerFace or f.isInvisibleFace or f.piece in seeThrough: continue
+    if f.texture notin alphaOf: alphaOf[f.texture] = r.texture(texturePath(f.texture))[1]
+    if alphaOf[f.texture]: seeThrough.incl f.piece
+  let buried = g.sharedSides(invis, hidden, solid, seeThrough)
   if buried.len > 0: invis.keepItIf(it notin buried)
   r.liveVerts.setLen 0
   r.liveShown = false
@@ -1076,7 +1174,6 @@ proc setGeometry*(r: Renderer, g: Geometry, texturePath: proc(name: string): str
   r.liveData[lGeometry] = data
   # Invisible and marker faces: one-sided on solids (geometry.solidPieces),
   # like every other face; a lone face shows from both sides.
-  let solid = g.solidPieces
   proc sided(layer: Layer, faces: seq[int]) =
     var data: seq[LevelVert]
     var draws: seq[DrawRange]
@@ -1283,6 +1380,26 @@ type DrawPass = enum
   dpSolid     ## All but the blended ones (textured).
   dpBlended   ## Only the blended ones, farthest first, as Oni's alpha pass.
 
+proc solidUniforms(r: Renderer, objectId: int) =
+  ## Solid mode's uniforms for levelProg (in use): its lighting, its prepass
+  ## (normalPass: the draws write their normals and objectId) and its curvature.
+  glUniform1i(r.uLevelSolid, (if r.solid and not r.normalPass: 1 else: 0))
+  glUniform1i(r.uLevelNormalPass, (if r.normalPass: 1 else: 0))
+  glUniform1f(r.uLevelObjectId, objectId.float32)
+  glUniform3f(r.uLevelViewRight, r.viewRight.x, r.viewRight.y, r.viewRight.z)
+  glUniform3f(r.uLevelViewUp, r.viewUp.x, r.viewUp.y, r.viewUp.z)
+  glUniform3f(r.uLevelCamPos, r.camPos.x, r.camPos.y, r.camPos.z)
+  let curve = r.solid and not r.normalPass and r.normalsReady
+  glUniform1i(r.uLevelCurvature, (if curve: 1 else: 0))
+  if curve:
+    glActiveTexture(GL_TEXTURE1)
+    glBindTexture(GL_TEXTURE_2D, r.normalTex)
+    glActiveTexture(GL_TEXTURE0)
+    glUniform1i(r.uLevelNormals, 1)
+    glUniform2f(r.uLevelNormOrigin, r.normalOrigin[0].float32, r.normalOrigin[1].float32)
+    glUniform2f(r.uLevelNormPixel, 1 / r.normalSize[0].float32, 1 / r.normalSize[1].float32)
+    glUniform1f(r.uLevelNormStep, r.pixelSize)
+
 proc drawMesh(r: Renderer, m: MeshLayer, mvp: M4, tint: Vec4, textured: bool, lit = true,
               grid = false, pass = dpAll) =
   ## grid: TrenchBroom's 3D grid on the faces (r.grid3D; level geometry only).
@@ -1306,8 +1423,7 @@ proc drawMesh(r: Renderer, m: MeshLayer, mvp: M4, tint: Vec4, textured: bool, li
   glUniform3f(r.uLevelSkyTint, r.skyGrade.tint[0].float32 / 255, r.skyGrade.tint[1].float32 / 255,
               r.skyGrade.tint[2].float32 / 255)
   glUniform1f(r.uLevelSkyGain, r.skyGrade.brightness)
-  glUniform1i(r.uLevelFacing, (if r.facing: 1 else: 0))
-  glUniform3f(r.uLevelViewDir, r.viewDir.x, r.viewDir.y, r.viewDir.z)
+  r.solidUniforms(1)
   r.fogUniforms(r.uLevelFog, r.uLevelFogColor, r.uLevelFogParams, r.fogNow and not r.skyPass)
   glActiveTexture(GL_TEXTURE0)
   glBindVertexArray(m.vao)
@@ -1395,8 +1511,7 @@ proc drawModels(r: Renderer, mvp: M4, is3D, textured: bool) =
   glUniform1f(r.uLevelGridThickness, r.gridThickness)
   glUniform1f(r.uLevelBrightness, r.brightness)
   glUniform1i(r.uLevelSkyBlend, -1)
-  glUniform1i(r.uLevelFacing, (if r.facing: 1 else: 0))
-  glUniform3f(r.uLevelViewDir, r.viewDir.x, r.viewDir.y, r.viewDir.z)
+  r.solidUniforms(1)
   glUniform1i(r.uLevelBlend, 0)
   r.fogUniforms(r.uLevelFog, r.uLevelFogColor, r.uLevelFogParams, r.fogNow)
   # Lit as Oni lights models, in 3D (2D wireframe ignores vertex colors).
@@ -1411,7 +1526,9 @@ proc drawModels(r: Renderer, mvp: M4, is3D, textured: bool) =
   glDisable(GL_CULL_FACE)
   if not is3D: glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
   var lastUseTex, lastAlpha = -1
-  for inst in r.modelInstances:
+  # Solid mode lights them in the world (and the prepass writes their normals).
+  glUniform1i(r.uModelSpace, (if lit: 1 else: 0))
+  for ii, inst in r.modelInstances:
     if r.photo and inst.noPhoto: continue
     let key = r.model(inst.path, inst.base, inst.image)
     let m = r.models[key].addr
@@ -1421,6 +1538,9 @@ proc drawModels(r: Renderer, mvp: M4, is3D, textured: bool) =
     if lit:
       var nm = normalMatrix(inst.transform)
       glUniformMatrix3fv(r.uNormalMat, 1, GL_FALSE, nm[0].addr)
+      var mm = inst.transform
+      glUniformMatrix4fv(r.uModelMat, 1, GL_FALSE, mm[0].addr)
+    if r.normalPass: glUniform1f(r.uLevelObjectId, float32(ii + 2))   # Each its own object.
     if r.photo: glUniform4f(r.uLevelTint, 1, 1, 1, 1)   # not the selected ones' red
     elif is3D: glUniform4f(r.uLevelTint, inst.tint.x, inst.tint.y, inst.tint.z, inst.tint.w)
     else:
@@ -1441,6 +1561,7 @@ proc drawModels(r: Renderer, mvp: M4, is3D, textured: bool) =
       glDrawArrays(GL_TRIANGLES, d.first, d.count)
   if not is3D: glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
   glUniform1i(r.uOniLit, 0)   # The level and the sky share the program.
+  glUniform1i(r.uModelSpace, 0)
   glBindVertexArray(0)
 
 proc drawFlat(r: Renderer, verts: seq[FlatVert], mode: GLenum, mvp: M4) =
@@ -1454,66 +1575,62 @@ proc drawFlat(r: Renderer, verts: seq[FlatVert], mode: GLenum, mvp: M4) =
   glDrawArrays(mode, 0, verts.len.GLsizei)
   glBindVertexArray(0)
 
-proc depthPass(r: Renderer, mvp: M4, w, h: int32): bool =
-  ## Draws the opaque geometry and models into cavityDepth (w x h). Its own
-  ## target, not the window's depth: that may be multisampled and can't be read.
-  ## Leaves the framebuffer bound as it found it, the viewport to the caller.
+proc normalsPass(r: Renderer, mvp: M4, x, glY, w, h: int32, models: bool): bool =
+  ## Solid mode's prepass, as Workbench's: the opaque geometry and models into
+  ## normalTex (w x h), each pixel the world normal its view sees and its
+  ## object's id (0 nothing, 1 the level, 2 and up a model), for the curvature.
+  ## Its own target: the window's may be multisampled and can't be read. Leaves
+  ## the framebuffer bound as it found it, the viewport to the caller.
   var prev: GLint
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, prev.addr)
-  if r.cavitySize != (w, h):
-    if r.cavityDepth == 0:
-      glGenTextures(1, r.cavityDepth.addr)
-      glGenFramebuffers(1, r.cavityFbo.addr)
-    glBindTexture(GL_TEXTURE_2D, r.cavityDepth)
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24.GLint, w, h, 0, GL_DEPTH_COMPONENT,
-                 GL_UNSIGNED_INT, nil)
+  if r.normalSize != (w, h):
+    if r.normalTex == 0:
+      glGenTextures(1, r.normalTex.addr)
+      glGenTextures(1, r.normalDepth.addr)
+      glGenFramebuffers(1, r.normalFbo.addr)
+    # 32-bit floats: the ids stay exact however many models there are.
+    glBindTexture(GL_TEXTURE_2D, r.normalTex)
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F.GLint, w, h, 0, GL_RGBA, cGL_FLOAT, nil)
+    # Nearest, clamped: as Workbench samples its normal buffer.
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.GLint)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.GLint)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE.GLint)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE.GLint)
-    glBindFramebuffer(GL_FRAMEBUFFER, r.cavityFbo)
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, r.cavityDepth, 0)
-    glDrawBuffer(GL_NONE)
+    glBindTexture(GL_TEXTURE_2D, r.normalDepth)
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24.GLint, w, h, 0, GL_DEPTH_COMPONENT,
+                 GL_UNSIGNED_INT, nil)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.GLint)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.GLint)
+    glBindTexture(GL_TEXTURE_2D, 0)
+    glBindFramebuffer(GL_FRAMEBUFFER, r.normalFbo)
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.normalTex, 0)
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, r.normalDepth, 0)
+    glDrawBuffer(GL_COLOR_ATTACHMENT0)
     glReadBuffer(GL_NONE)
-    r.cavitySize = (w, h)
-  glBindFramebuffer(GL_FRAMEBUFFER, r.cavityFbo)
+    r.normalSize = (w, h)
+  glBindFramebuffer(GL_FRAMEBUFFER, r.normalFbo)
   result = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
   if result:
+    var clear: array[4, GLfloat]
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, clear[0].addr)
     glDisable(GL_SCISSOR_TEST)
     glViewport(0, 0, w, h)
+    glEnable(GL_DEPTH_TEST)
+    glDepthFunc(GL_LEQUAL)
     glDepthMask(GL_TRUE)
-    glClear(GL_DEPTH_BUFFER_BIT)
+    glClearColor(0, 0, 0, 0)
+    glClear(GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT)
+    glClearColor(clear[0], clear[1], clear[2], clear[3])
     glDisable(GL_BLEND)
+    r.normalPass = true
     r.cullBack = true
     r.drawLayer(lGeometry, mvp, vec4(1, 1, 1, 1), false)
     r.cullBack = false
-    r.drawModels(mvp, true, false)
+    if models: r.drawModels(mvp, true, false)
+    r.normalPass = false
     glEnable(GL_SCISSOR_TEST)
+    r.normalOrigin = (x, glY)
   glBindFramebuffer(GL_FRAMEBUFFER, prev.GLuint)
-
-proc drawCavity(r: Renderer, cam: Camera, x, glY, w, h: int32) =
-  ## Multiplies the view (the current viewport) by the cavity of cavityDepth.
-  glUseProgram(r.cavityProg)
-  glActiveTexture(GL_TEXTURE0)
-  glBindTexture(GL_TEXTURE_2D, r.cavityDepth)
-  glUniform1i(r.uCavityDepth, 0)
-  glUniform2f(r.uCavityOrigin, x.float32, glY.float32)
-  glUniform2f(r.uCavityPixel, 1 / w.float32, 1 / h.float32)
-  let t = 1 / tan(cam.fovY / 2)
-  glUniform2f(r.uCavityProj, t * h.float32 / max(w, 1).float32, t)
-  glUniform2f(r.uCavityNearFar, Near3D, Far3D)
-  glDisable(GL_DEPTH_TEST)
-  glDepthMask(GL_FALSE)
-  glEnable(GL_BLEND)
-  glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR)
-  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE)
-  glBindVertexArray(r.cavityVao)
-  glDrawArrays(GL_TRIANGLES, 0, 3)
-  glBindVertexArray(0)
-  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE)
-  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-  glDepthMask(GL_TRUE)
-  glEnable(GL_DEPTH_TEST)
 
 proc spriteQuad(sp: SpriteInst, camPos, right, up: Vec3): (bool, array[4, Vec3], array[4, Vec2], float32) =
   ## The particle's corners, their texture coordinates and how much edge
@@ -1787,6 +1904,23 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
   glDepthFunc(GL_LEQUAL)
   glDepthMask(GL_TRUE)
 
+  # Solid: Blender's Workbench lighting, from the camera's axes, and its
+  # curvature from a prepass of the normals (normalsPass) drawn first.
+  r.solid = is3D and mode == rmSolid
+  r.camPos = cam.pos
+  r.viewRight = cam.right
+  r.viewUp = cam.right.cross(cam.forward).normalize
+  r.normalsReady = false
+  if r.solid:
+    r.normalsReady = r.normalsPass(mvp, x, glY, w, h, opts.models)
+    glViewport(x, glY, w, h)
+    glEnable(GL_DEPTH_TEST)
+    glDepthFunc(GL_LEQUAL)
+    glDepthMask(GL_TRUE)
+  defer:
+    r.solid = false
+    r.normalsReady = false
+
   if not wire:
     glDisable(GL_BLEND)
     # A hair farther than what's drawn over it (TrenchBroom's way). Not
@@ -1798,13 +1932,9 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
     # As in Oni (and TrenchBroom): back faces are culled unless Two-sided, so
     # touching brushes' coincident opposite faces don't z-fight.
     r.cullBack = is3D
-    r.facing = mode == rmSolid
-    r.viewDir = cam.forward
-    r.camPos = cam.pos
     r.fogNow = fogged
     r.drawLayer(lGeometry, mvp, vec4(1, 1, 1, 1), textured, grid = true, pass = dpSolid)
     r.fogNow = false
-    r.facing = false
     r.cullBack = false
     glDepthRange(0, 1)
     glEnable(GL_BLEND)
@@ -1835,25 +1965,13 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
     glEnable(GL_BLEND)
     glDepthMask(GL_FALSE)
     glDepthRange(FaceDepthBias, 1)
-    r.facing = mode == rmSolid
-    r.viewDir = cam.forward
     r.fogNow = fogged
     r.drawLayer(lGeometry, mvp, vec4(1, 1, 1, 1), textured, grid = true, pass = dpBlended)
     r.fogNow = false
-    r.facing = false
     glDepthRange(0, 1)
     glDepthMask(GL_TRUE)
-
-  if mode == rmSolid:
-    # After the opaque things, before what's see-through.
-    if r.depthPass(mvp, w, h):
-      glViewport(x, glY, w, h)
-      r.drawCavity(cam, x, glY, w, h)
-    else:
-      glViewport(x, glY, w, h)
-    glEnable(GL_BLEND)
-    glEnable(GL_DEPTH_TEST)
-    glDepthMask(GL_TRUE)
+  # Only the level and the models are lit: what's drawn on them keeps its colors.
+  r.solid = false
 
   if is3D and not wire:
     r.fogNow = fogged
@@ -1875,20 +1993,21 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
   # Solids' Invisible and marker faces are culled from behind (setGeometry),
   # as solid faces are (wireframes show every side).
   r.cullBack = is3D and not wire
-  # Invisible and marker faces go a little back along the view rays (they
-  # stay where they were on screen): one buried in a wall, with an edge on the
+  # Invisible and marker faces go a hair behind the level's faces
+  # (EditorFaceDepthBias): one buried in a wall, with an edge or a side on the
   # wall's or floor's surface (touching brushes' shared sides), stays behind
-  # that surface instead of showing along the edge, down to a ~5 degree slant.
-  let behindMvp = if is3D and not wire: mvp.alongRays(cam, h, 1) else: mvp
+  # that surface, and one in front of a surface shows however far away it is.
   if not wire:
-    r.drawLayer(lInvisible, behindMvp, InvisibleTint, false, lit = false, grid = true)
+    glDepthRange(EditorFaceDepthBias, 1)
+    r.drawLayer(lInvisible, mvp, InvisibleTint, false, lit = false, grid = true)
   else:
     wireLayer(lInvisible, lInvisibleEdges, vec4(InvisibleTint.xyz, 0.7), false)
   if opts.markers:
     if not wire:
-      r.drawLayer(lMarkers, behindMvp, vec4(1.0, 0.55, 0.15, 0.30), false, lit = false, grid = true)
+      r.drawLayer(lMarkers, mvp, vec4(1.0, 0.55, 0.15, 0.30), false, lit = false, grid = true)
     else:
       wireLayer(lMarkers, lMarkerEdges, vec4(1.0, 0.55, 0.15, 0.6), false)
+  glDepthRange(0, 1)
   r.cullBack = false
   if opts.rooms:
     r.drawLayer(lRooms, mvp, vec4(0.3, 0.8, 1.0, 0.16), false, lit = false)
@@ -1897,6 +2016,11 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
   # a little forward along the view rays, so a box's edge on a floor shows
   # over it, down to a ~5 degree slant.
   let frontMvp = if is3D and not wire: mvp.alongRays(cam, h, -1) else: mvp
+  # Not the level's own faces: brought forward, the selection's hidden faces
+  # (its back sides, the sides between two selected brushes) came out along
+  # its edges as wide tinted bands, wider the farther the camera. On their
+  # own depth they win over their faces by FaceDepthBias alone.
+  r.drawFlat(r.faceTris, GL_TRIANGLES, mvp)
   r.drawFlat(r.tris, GL_TRIANGLES, frontMvp)
   glDepthMask(GL_TRUE)
   r.drawFlat(r.lines, GL_LINES, frontMvp)

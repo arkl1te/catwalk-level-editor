@@ -30,7 +30,7 @@ changed later in View > Settings > General.
   buttons, or its corner for both. Dragged all the way left it hides behind a small
   arrow, which brings it back at the size it had. In a view too small for it, its buttons
   shrink until the view grows again.
-- **Tool options row:** floating at the top-right of the views, as wide as what it
+- **Tool options row:** floating at the top of the views, right of the tool bar, as wide as what it
   holds: settings for the current tool (with no tool: the shape new brushes get, and Move
   objects by). Cylinders take TrenchBroom's options: axis, sides, circle shape, hollow
   walls, and Triangle fan (ends made of triangles around the middle). Group joins a

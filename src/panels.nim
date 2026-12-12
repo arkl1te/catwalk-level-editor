@@ -310,7 +310,10 @@ proc copySelection(a: App) =
     a.clipboard.add o.snapshot
   if a.geo != nil and (a.selPieces.len > 0 or a.selFaces.len > 0):
     let g = Geometry(points: a.geo.points, pieces: a.geo.pieces)
-    for fi in a.selectedFaceSet.toSeq.sorted: g.faces.add a.geo.faces[fi]
+    let picked = a.selectedFaceSet
+    # Some of a brush's faces paste as faces, not as a brush (partialPieces).
+    for pc in a.geo.partialPieces(picked): g.pieces[pc].brush = false
+    for fi in picked.toSeq.sorted: g.faces.add a.geo.faces[fi]
     g.compact()
     a.clipboardGeo = g
   # A face selection also copies the look of the face the Face tab shows.
@@ -486,6 +489,7 @@ proc groupItems(a: App): seq[MenuItem] =
   @[item("Group selected objects...", "Ctrl+G", a.canGroup, action = proc() =
       a.askName("Group name", "Unnamed", proc(name: string) = a.groupSelection(name))),
     item("Ungroup selected objects", "Ctrl+Shift+G", units.len > 0, action = proc() = a.ungroupSelection()),
+    item("Join selection to group", "", a.joinTarget != 0, action = proc() = a.joinSelectedGroup()),
     item("Rename selected groups...", "Ctrl+Alt+G", a.onlyGroupsSelected, action = proc() =
       let first = a.selectedUnits[0]
       a.askName("Rename group", a.groupName(first[0]), proc(name: string) = a.renameSelectedGroups(name))),
@@ -780,9 +784,11 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
     sep(),
     item("CSG: Convex merge", "Ctrl+J", geo and (brushes or a.selFaces.len > 1), action = proc() = a.csg("merge")),
     item("CSG: Subtract", "Ctrl+K", geo and brushes, action = proc() = a.csg("subtract")),
+    item("CSG: Extrude subtract", "", geo and brushes and a.selPieces.len > 1,
+         action = proc() = a.extrudeSubtractCmd()),
     item("CSG: Hollow", "Ctrl+Shift+K", geo and brushes, action = proc() = a.csg("hollow")),
     item("CSG: Intersect", "Ctrl+L", geo and brushes and a.selPieces.len > 1, action = proc() = a.csg("intersect")),
-    item("Join ends", "Ctrl+Shift+J", geo and a.selPieces.len + a.selection.len >= 2,
+    item("Join...", "Ctrl+Shift+J", geo and (a.selPieces.len + a.selection.len >= 2 or a.selFaces.len >= 2),
          action = proc() = a.joinSelection()),
     sep(),
     item("Reset texture alignment", "Shift+R", a.selFaces.len > 0 or a.selPieces.len > 0,
@@ -810,6 +816,7 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
     sep(),
     item("Clip tool", "C", geo, a.tool == toolClip, action = proc() = a.setTool(toolClip)),
     item("Spin extrude", "", geo, a.tool == toolSpin, action = proc() = a.setTool(toolSpin)),
+    item("Array", "", true, a.tool == toolArray, action = proc() = a.setTool(toolArray)),
     item("Rotate tool", "R", true, a.tool == toolRotate, action = proc() = a.setTool(toolRotate)),
     item("Scale tool", "T", true, a.tool == toolScale, action = proc() = a.setTool(toolScale))])
   proc gridSize(i: int): MenuItem =
@@ -859,6 +866,8 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
         a.opts.decalsUnlit = not a.opts.decalsUnlit),
       item("Object names in 2D", "", true, a.showObjectNames, action = proc() =
         a.showObjectNames = not a.showObjectNames)]),
+    item("Poly count", "", true, a.showPolyCount, action = proc() =
+      a.showPolyCount = not a.showPolyCount),
     subMenu("Camera", @[
       item("Focus camera on selection", ".", hasProj, action = proc() = a.frameSelection()),
       item("Reset cameras", "Shift+.", hasProj, action = proc() = a.resetCameras()),
@@ -1205,6 +1214,11 @@ proc contextTree(a: App): MenuNode =
       elif hitUnit != 0 and hitUnit notin units and units.len > 0:
         result.item("Add objects to group " & a.groupName(hitUnit), action = proc() =
           a.addSelectionToGroup(hitUnit))
+    elif it.label == "Join selection to group":
+      # One group and loose things selected: the loose things join that group,
+      # wherever the right click was.
+      if it.enabled:
+        result.item("Join to group " & a.groupName(a.joinTarget), it.shortcut, true, it.action)
     elif it.label == "Remove objects from group":
       if it.enabled:
         result.item("Remove objects from group " & a.groupName(a.openGroups[^1]), it.shortcut, true, it.action)
@@ -1804,6 +1818,7 @@ proc drawToolsBar*(a: App) =
     tool(toolBrush, "cube", "Brush tool: build a brush from points (B)", true)
     tool(toolClip, "scissors", "Clip tool (C)", true)
     tool(toolSpin, "spinextrude", "Spin extrude: turn the selected faces around an anchor, in segments", true)
+    tool(toolArray, "array", "Array: copies of the selection in a row out to an end point", false)
     nextRow()
     y += step
     if btn("tb.dup", "duplicate", "Duplicate (Ctrl+D)", a.hasSelection):
@@ -2093,13 +2108,18 @@ proc toolLock(a: App, id, key: string, x: var float32, y: float32) =
   a.ratioLockButton(id, key, rect(x - 4, y, 24, 24))
   x += 24
 
+proc setFov(a: App, degrees: float) =
+  for i in 0 .. 3:
+    if a.views[i].cam.kind == vk3D: a.views[i].cam.fovY = degrees.float32.degToRad
+
 const
   OverlaysColorId = "overlays.gridcolor"
 
 proc drawOverlays(a: App, anchor: Rect) =
   ## Blender's Viewport Overlays popover, under its button in a view header: the grid's look
   ## (the same config values as View > Settings > View > Grid, saved as they
-  ## change) and Entity directions. A click outside it or Esc closes it.
+  ## change), Entity directions, the 3D camera's FOV and near clip, and the Poly count.
+  ## A click outside it or Esc closes it.
   let ui = a.ui
   const
     Pad = 10'f32
@@ -2107,7 +2127,7 @@ proc drawOverlays(a: App, anchor: Rect) =
     ValueW = 46'f32
     RowH = 28'f32
     W = 300'f32
-  let h = Pad + 26 + RowH * 5 + 8 + 26 + RowH + Pad - 6
+  let h = Pad + 26 + RowH * 5 + 8 + 26 + RowH + 8 + 26 + RowH * 2 + 8 + 26 + RowH + Pad - 6
   var box = rect(anchor.x + anchor.w - W, anchor.y + anchor.h + 4, W, h)
   box.x = max(4'f32, box.x)
   let pb = pickerBox()
@@ -2181,6 +2201,26 @@ proc drawOverlays(a: App, anchor: Rect) =
   var dirs = a.showDirections
   if ui.checkbox("overlays.directions", vec2(x, y), "Entity directions", dirs): a.showDirections = dirs
   ui.tip(rect(x, y, iw, 22), "Arrows showing where characters, flags and other entities face")
+  y += RowH + 8
+  ui.groupHeader(vec2(x, y), iw, "Camera")
+  y += 26
+  let fovBefore = c.fov
+  slider("overlays.fov", "FOV", c.fov, 30, 120, 1, $int(c.fov) & "°",
+         "Vertical field of view of the 3D views (View > Settings > View > FOV). " &
+         "Shift+wheel zooms one view; Ctrl+Alt+Z goes back to this")
+  if c.fov != fovBefore: a.setFov(c.fov)
+  let nearShown = if abs(c.nearClip - round(c.nearClip)) < 0.05: $int(round(c.nearClip))
+                  else: &"{c.nearClip:.1f}"
+  slider("overlays.nearclip", "Near clip", c.nearClip, MinNearClip, MaxNearClip, 0.1, nearShown,
+         "How close to the 3D camera things start to show, in world units (Oni's own is 2). " &
+         "Higher sees through walls you're close to; lower can make far faces flicker")
+  y += 8
+  ui.groupHeader(vec2(x, y), iw, "Statistics")
+  y += 26
+  var polys = a.showPolyCount
+  if ui.checkbox("overlays.polycount", vec2(x, y), "Poly count", polys): a.showPolyCount = polys
+  ui.tip(rect(x, y, iw, 22), "Vertices, edges, tris and quads in the view's top right corner: " &
+    "selected / in the level as Build makes it (hidden things left out)")
   discard ui.hitClips.pop()
   ui.sk.popClipRect()
   ui.sk.popLayer()
@@ -2194,10 +2234,47 @@ proc drawOverlays(a: App, anchor: Rect) =
     try: a.cfg.save()
     except CatchableError as e: a.say("Couldn't save the settings: " & e.msg, true)
 
+proc polyCount(a: App): tuple[sel, total: PolyCount]
+
+proc drawPolyCount(a: App) =
+  ## Blender's Statistics overlay, in the top right corner of the 3D view (else
+  ## of the first view showing): "Vertices 8/1,234", then Edges, Tris and Quads,
+  ## selected / in the level as Build makes it. Below the tool options row (and
+  ## its hint) where they'd meet. Only text, so clicks go through to the view.
+  if not a.showPolyCount or a.proj == nil: return
+  var view = -1
+  for i in 0 .. 3:
+    if a.views[i].rect.w < 2: continue
+    if view < 0 or a.views[i].cam.kind == vk3D and a.views[view].cam.kind != vk3D: view = i
+  if view < 0: return
+  let ui = a.ui
+  let b = a.views[view].viewBody
+  let (s, t) = a.polyCount
+  proc n(x: int): string = insertSep($x, ',')
+  let rows = [("Vertices", &"{n(s.verts)}/{n(t.verts)}"), ("Edges", &"{n(s.edges)}/{n(t.edges)}"),
+              ("Tris", &"{n(s.tris)}/{n(t.tris)}"), ("Quads", &"{n(s.quads)}/{n(t.quads)}")]
+  var labelW, valueW: float32
+  for (l, v) in rows:
+    labelW = max(labelW, ui.textSize(l).x)
+    valueW = max(valueW, ui.textSize(v).x)
+  let lineH = ui.textSize("Ag").y + 2
+  let w = labelW + 16 + valueW
+  let right = b.x + b.w - 12
+  var y = b.y + 10
+  for r in [a.toolRowRect, a.toolHintRect]:
+    if r.w > 0 and r.x + r.w > right - w and r.x < right and r.y + r.h + 6 > y: y = r.y + r.h + 6
+  if w + 24 > b.w or y + lineH * rows.len.float32 > b.y + b.h: return
+  for (l, v) in rows:
+    let vw = ui.textSize(v).x
+    for (dx, col) in [(1'f32, colShadow), (0'f32, colText)]:
+      ui.text(l, vec2(right - w + dx, y + dx), col)
+      ui.text(v, vec2(right - vw + dx, y + dx), col)
+    y += lineH
+
 const ToolRowRight = 10'f32   ## Room after the controls, at the row's right end.
 
 proc drawToolOptions*(a: App) =
-  ## The row floating at the views' top-right: settings for the current tool
+  ## The row floating at the top of the tool bar's view, right of it: settings for the current tool
   ## (TrenchBroom's info bar), nothing else. As wide as its controls (measured as they're drawn, used
   ## from the next frame), no wider than its view leaves it.
   let ui = a.ui
@@ -2220,32 +2297,25 @@ proc drawToolOptions*(a: App) =
     x += 6
     ui.rect(rect(x, y + 5, 1, 14), colSeparator)
     x += 13
+  var hintText = ""
   proc hint(s: string) =
-    ## What's left of the row at its widest, cut short with "…" and whole in a
-    ## tip: after the tool's controls, so they always show.
-    let room = r.x + maxW - ToolRowRight - x - 8
-    if room < 40: return
-    var t = s
-    if ui.textSize(t, FontSmall).x > room:
-      ui.tip(rect(x, y, room, 24), s)
-      while t.runeLen > 1 and ui.textSize(t & "…", FontSmall).x > room: t = t.runeSubStr(0, t.runeLen - 1)
-      t &= "…"
-    label t
+    ## Drawn in its own row under this one (after the controls), so a hint
+    ## that changes never moves them.
+    hintText = s
   ui.pushClip(rect(r.x, r.y, max(0'f32, r.w - ToolRowRight), r.h))
   case a.tool
   of toolSelect:
-    label "Shape"
-    var names: seq[string]
-    for s in ShapeKind: names.add $s
-    let pick = a.dropdown("opt.shape", rect(x, y, 110, 24), $a.shape, names)
-    if pick >= 0: a.shape = ShapeKind(pick)
-    x += 118
     proc toggle(id, icon, tip: string, on: bool, size = 20): bool =
       ## A toolbar-style toggle button (TrenchBroom's bitmap toggle buttons).
       let r = rect(x, y, 26, 24)
       if on: ui.rect(r, colAccentDim)
       result = ui.iconButton(id, r, icon & $size, tip, true, on, clickFocus = false)
       x += 28
+    label "Shape"
+    for s in ShapeKind:
+      if toggle("opt.shape." & $s.ord, "shape" & ($s).toLowerAscii, $s, a.shape == s, 24):
+        a.shape = s
+    gap()
     if toggle("opt.shapegroup", "group",
               "Group the created brushes if the shape consists of more than one brush", a.shapeGroup):
       a.toggleShapeGroup()
@@ -2352,23 +2422,57 @@ proc drawToolOptions*(a: App) =
       let (ok, d) = parseVec(a.moveBy)
       if ok: a.moveSelection(d)
   of toolBrush:
-    label &"Brush tool: {a.assemblePoints.len} point(s)."
+    label "Brush tool"
     if button("opt.asmcreate", "Create (Enter)"): a.createAssembled()
     if button("opt.asmclear", "Clear (Esc)"): a.assemblePoints.setLen 0
-    hint "Click faces to place points (on the grid in 2D views), double-click a face for its corners, drag on a face for a rectangle, Shift+drag a polygon to raise it."
+    hint &"{a.assemblePoints.len} point(s). Click faces to place points (on the grid in 2D views), double-click a face for its corners, drag on a face for a rectangle, Shift+drag a polygon to raise it."
   of toolVertex, toolEdge, toolFace:
-    label &"{a.tool} tool: {a.selHandles.len} handle(s) selected."
-    hint "Click or drag handles; drag empty space to lasso (Ctrl toggles); Delete removes corners from brushes."
+    label &"{a.tool} tool"
+    hint &"{a.selHandles.len} handle(s) selected. Click or drag handles; drag empty space to lasso (Ctrl toggles); Delete removes corners from brushes."
   of toolClip:
     for (s, side) in [("Keep front", sideFront), ("Keep both", sideBoth), ("Keep back", sideBack)]:
       if ui.radioButton("opt.clip." & s, vec2(x, y + 1), s, a.clipSide == side): a.clipSide = side
       x += ui.textSize(s).x + 34
+    gap()
+    # One toggle per world axis: the cut's tilt along it flattened, for points
+    # and double-clicked faces alike. All three would leave no plane, so the
+    # last one waits greyed out while two are on.
+    label "Lock tilt"
+    let locked = a.clipAxisLock.countIt(it)
+    for k, n in ["X", "Y", "Z"]:
+      let r = rect(x, y, 24 + ui.textSize(n).x, 24)
+      if locked == 2 and not a.clipAxisLock[k]:
+        let box = rect(x, y + 4, 16, 16)
+        ui.rect(box, colPanelRaised)
+        ui.border(box, colBorder)
+        ui.textIn(n, rect(x + 24, y + 1, r.w, 22), colTextDisabled)
+        ui.tip(r, "Lock tilt: two axes at most, or no plane is left")
+      else:
+        discard ui.checkbox("opt.cliplock." & n, vec2(x, y + 1), n, a.clipAxisLock[k])
+        ui.tip(r, (case k
+          of 0: "Lock tilt along X: the cut runs parallel to the X axis"
+          of 1: "Lock tilt along Y: the cut stands upright (parallel to Y, the up axis)"
+          else: "Lock tilt along Z: the cut runs parallel to the Z axis") &
+          ", through the start or end edge picked next to it")
+      x += r.w + 8
+    # Where the straightened cut goes: through the face's (or points') start
+    # or end edge, drawn in the view. Nothing to pick while no axis is on.
+    for (s, atEnd) in [("Start edge", false), ("End edge", true)]:
+      let rr = rect(x, y, ui.textSize(s).x + 22, 24)
+      if ui.radioButton("opt.clipedge." & s, vec2(x, y + 1), s, a.clipAtEnd == atEnd, enabled = locked > 0):
+        a.clipAtEnd = atEnd
+      ui.tip(rr, if locked == 0: s & ": turn on a Lock tilt axis first"
+                 else: s & ": the straightened cut goes through the face's " &
+                       (if atEnd: "end" else: "start") & " edge (lit blue), so the whole face is on one side")
+      x += ui.textSize(s).x + 34
     if button("opt.clipapply", "Apply (Enter)"): a.applyClip()
     if button("opt.clipreset", "Reset"): a.resetClip()
-    hint "Click 2 or 3 points (on faces in 3D), or drag to place 2; drag points to move them; double-click a face to clip along it."
+    if a.clipLockedFlat: hint "Lock tilt leaves no plane for this cut: turn an axis off."
+    else: hint "Click 2 or 3 points (on faces in 3D), or drag to place 2; drag points to move them; double-click a face to clip along it."
   of toolSpin:
     # Enter in these fields only commits them, not Apply too.
-    if ui.focusId in ["opt.spinanchor", "opt.spinangle#field", "opt.spinsegments#field", "opt.spinrings#field"] and
+    if ui.focusId in ["opt.spinanchor", "opt.spinangle#field", "opt.spinsegments#field", "opt.spinrings#field",
+                      "opt.spinrise#field"] and
        (ui.window.buttonPressed[KeyEnter] or ui.window.buttonPressed[NumpadEnter]):
       ui.navTaken.incl {KeyEnter, NumpadEnter}
     label "Anchor"
@@ -2402,6 +2506,13 @@ proc drawToolOptions*(a: App) =
            "into that many rings: a spun floor gets corners every so far out from the middle, where the " &
            "baked light can show a lamp's pool and shadows instead of streaks along each wedge. 1 = the face whole.")
     x += 64
+    label "Rise"
+    let rsr = rect(x, y, 64, 24)
+    discard ui.numberField("opt.spinrise", rsr, a.spinRise, 1, -4096, 4096, decimals = -1)
+    ui.tip(rsr, "How much higher each segment sits than the one before, along the axis (negative: lower), " &
+           "for spiral or corner staircases: spin a step's face and each segment comes out one step up. " &
+           "0 = all at the same height.")
+    x += 72
     block:
       let r = rect(x, y, 26, 24)
       if a.shapeGroup: ui.rect(r, colAccentDim)
@@ -2419,11 +2530,22 @@ proc drawToolOptions*(a: App) =
         a.spinInner = not a.spinInner
         a.saveLayout()
       x += 32
+    block:
+      let cr = rect(x, y + 1, 22 + ui.textSize("Carve").x, 22)
+      if ui.checkbox("opt.spincarve", vec2(x, y + 1), "Carve", a.spinCarve): discard
+      ui.tip(cr, "Carve the spin out of the brushes it goes into instead of adding it: each is cut into " &
+             "wedges through the axis where the segments meet, and each wedge loses only its own " &
+             "segments, so the cuts match the spin's. Needs the anchor in the spun faces' plane.")
+      x += cr.w + 8
     gap()
     let (pv, err) = a.spinPreview
     if pv != nil:
       if button("opt.spinapply", "Apply (Enter)"): a.applySpin()
-      hint &"{pv.pieces.len} brush(es). Shift+click faces; click or drag the anchor (corners snap), arrows nudge it."
+      let cv = a.spinCarvePreview
+      if cv.carved != nil:
+        hint &"Carves {cv.targets} brush(es) into {cv.carved.pieces.len} piece(s). Shift+click faces; click or drag the anchor."
+      else:
+        hint &"{pv.pieces.len} brush(es). Shift+click faces; click or drag the anchor (corners snap), arrows nudge it."
     else:
       let w = ui.textSize("Apply (Enter)").x + 24
       ui.rect(rect(x, y, w, 24), colPanelRaised)
@@ -2431,6 +2553,84 @@ proc drawToolOptions*(a: App) =
       ui.textIn("Apply (Enter)", rect(x, y, w, 24), colTextDisabled, h = CenterAlign)
       x += w + 6
       if err.len > 0: hint err
+  of toolArray:
+    # Enter in these fields only commits them, not Apply too.
+    if ui.focusId in ["opt.arrayend", "opt.arraycopies#field", "opt.arraycells#field"] and
+       (ui.window.buttonPressed[KeyEnter] or ui.window.buttonPressed[NumpadEnter]):
+      ui.navTaken.incl {KeyEnter, NumpadEnter}
+    label "End point"
+    if ui.focusId != "opt.arrayend":
+      a.arrayEndText = if a.arrayEndSet: fmtVec(a.arrayEnd) else: ""
+    let ev = ui.textField("opt.arrayend", rect(x, y, 140, 24), a.arrayEndText, "click a point")
+    a.vecTextLock("opt.arrayend", "Tool Array end", ev, a.arrayEndText)
+    if eeCommitted in ev:
+      let (ok, c) = parseVec(a.arrayEndText)
+      if ok: a.setArrayEnd(c)
+    x += 148
+    a.toolLock("opt.arrayend", "Tool Array end", x, y)
+    label "Copies"
+    let cr = rect(x, y, 64, 24)
+    discard ui.numberField("opt.arraycopies", cr, a.arrayCopies, 1, 1, MaxArrayCopies.float)
+    ui.tip(cr, "How many copies go towards the end point, the selection not counted: the last " &
+           "one's base (its bottom, under its middle) is on the end point, the others evenly between " &
+           "(with Fixed distance: each one Cells grid cells past the one before)")
+    x += 72
+    block:
+      const s = "Fixed distance"
+      let fr = rect(x, y + 1, 22 + ui.textSize(s).x, 22)
+      if ui.checkbox("opt.arrayfixed", vec2(x, y + 1), s, a.arrayFixed): a.saveLayout()
+      ui.tip(fr, "Each copy a fixed number of grid cells (Cells) past the one before, from the same " &
+             "point of one to the same point of the next, instead of spread out to the end point: the " &
+             "end point only gives the way they go, and they go on past it if they need to")
+      x += fr.w + 8
+    label "Cells"
+    let clr = rect(x, y, 56, 24)
+    if a.arrayFixed:
+      discard ui.numberField("opt.arraycells", clr, a.arrayCells, 1, 1, MaxArrayCells)
+      ui.tip(clr, &"Grid cells from each copy to the next ({fmtNum(a.arrayCells.float32 * a.grid)} units " &
+             &"at grid {fmtNum(a.grid)})")
+    else:
+      ui.rect(clr, colPanelRaised)
+      ui.border(clr, colBorder)
+      ui.textIn($a.arrayCells.int, rect(clr.x + 6, clr.y, clr.w - 6, clr.h), colTextDisabled)
+      ui.tip(clr, "Cells: turn on Fixed distance first")
+    x += 64
+    block:
+      let sr = rect(x, y + 1, 22 + ui.textSize("Snap to grid").x, 22)
+      if ui.checkbox("opt.arraysnap", vec2(x, y + 1), "Snap to grid", a.arraySnap): a.saveLayout()
+      ui.tip(sr, "Each copy moved the least it takes to put its nearest edges on the grid lines " &
+             "(left or right, bottom or top, front or back), not its middle")
+      x += sr.w + 8
+    block:
+      const s = "Force snap start and end to grid"
+      let sr = rect(x, y + 1, 22 + ui.textSize(s).x, 22)
+      if a.arraySnap:
+        if ui.checkbox("opt.arraysnapends", vec2(x, y + 1), s, a.arraySnapEnds): a.saveLayout()
+        ui.tip(sr, "The selection's nearest edges go onto the grid lines too (it moves there in the " &
+               "same step), and the end point onto the nearest grid point")
+      else:
+        let box = rect(x, y + 4, 16, 16)
+        ui.rect(box, colPanelRaised)
+        ui.border(box, colBorder)
+        ui.textIn(s, rect(x + 24, y + 1, sr.w, 22), colTextDisabled)
+        ui.tip(sr, s & ": turn on Snap to grid first")
+      x += sr.w + 8
+    gap()
+    let plan = a.arrayPlan
+    if plan.err.len == 0:
+      if button("opt.arrayapply", "Apply (Enter)"): a.applyArray()
+      let n = plan.offsets.len
+      hint &"{n} cop" & (if n == 1: "y" else: "ies") &
+           (if a.arrayFixed: &", {a.arrayCells.int} cells ({fmtNum(a.arrayCells.float32 * a.grid)} units) apart" else: "") &
+           (if plan.shift.length >= 1e-6: &", the selection moves {fmtVec(plan.shift)} onto the grid" else: "") &
+           ". Click or drag the end point (corners snap), arrows nudge it; Ctrl+click adds or removes what's copied."
+    else:
+      let w = ui.textSize("Apply (Enter)").x + 24
+      ui.rect(rect(x, y, w, 24), colPanelRaised)
+      ui.border(rect(x, y, w, 24), colBorder)
+      ui.textIn("Apply (Enter)", rect(x, y, w, 24), colTextDisabled, h = CenterAlign)
+      x += w + 6
+      hint plan.err
   of toolRotate:
     label "Center"
     if ui.focusId != "opt.rotcenter": a.rotCenterText = fmtVec(a.rotCenter)
@@ -2444,7 +2644,8 @@ proc drawToolOptions*(a: App) =
     if button("opt.rotreset", "Reset"): a.resetRotateCenter()
     gap()
     label "Rotate objects"
-    discard ui.numberField("opt.angle", rect(x, y, 100, 24), a.rotateAngle, 15, 1, 180)
+    # Negative turns the other way; decimals as typed (-1: every place it has).
+    discard ui.numberField("opt.angle", rect(x, y, 100, 24), a.rotateAngle, 15, -360, 360, decimals = -1)
     x += 108
     label "degs about"
     let ax = a.dropdown("opt.rotaxis", rect(x, y, 56, 24), ["X", "Y", "Z"][a.rotAxis], @["X", "Y", "Z"])
@@ -2494,6 +2695,24 @@ proc drawToolOptions*(a: App) =
   if abs(w - a.toolRowW) > 0.5:
     a.toolRowW = w
     a.animUntil = max(a.animUntil, epochTime() + 0.1)   # (a frame or two more, to show it)
+  # The hint row: as wide as its text, at most the view's room, cut short
+  # with "…" there and whole in a tip.
+  let hw = if hintText.len == 0: 0'f32 else: min(ui.textSize(hintText, FontSmall).x + 20, maxW)
+  if abs(hw - a.toolHintW) > 0.5:
+    a.toolHintW = hw
+    a.animUntil = max(a.animUntil, epochTime() + 0.1)
+  let hr = a.toolHintRect
+  if hintText.len > 0 and hr.w > 0:
+    ui.roundedRect(rect(hr.x + 1, hr.y + 3, hr.w, hr.h), colShadow, 6)
+    ui.roundedRect(hr, colPanel, 6)
+    ui.roundedBorder(hr, colBorder, 6)
+    let room = hr.w - 20
+    var t = hintText
+    if ui.textSize(t, FontSmall).x > room:
+      ui.tip(hr, hintText)
+      while t.runeLen > 1 and ui.textSize(t & "…", FontSmall).x > room: t = t.runeSubStr(0, t.runeLen - 1)
+      t &= "…"
+    ui.text(t, vec2(hr.x + 10, hr.y + 5), colTextDim, FontSmall)
 
 # --- dividers ---------------------------------------------------------------------------------
 
@@ -3159,13 +3378,52 @@ proc mapMatch(q, name: string, id: int): bool =
     try: return parseInt(q) == id
     except ValueError: discard
 
+proc mapOwnMatch(a: App, q: string, m: TreeRow): bool =
+  ## A member whose own name (or #id) the Map tab's search q finds.
+  if m.obj != nil: mapMatch(q, m.obj.label, m.obj.id)
+  else: mapMatch(q, "Piece " & $m.piece & (if a.geo.pieces[m.piece].brush: " (brush)" else: ""), -1)
+
+proc mapGroupHits(a: App, q: string): HashSet[int32] =
+  ## The groups whose name holds the Map tab's search q, and the groups inside
+  ## them: such a group shows with everything in it.
+  if q.len == 0: return
+  var low: Table[int32, bool]   # group -> its name holds q
+  for g in a.groups: low[g.id] = q in g.name.toLowerAscii
+  for g in a.groups:
+    var p = g.id
+    var guard = 0
+    while p != 0 and guard < 1000:
+      if low.getOrDefault(p):
+        result.incl g.id
+        break
+      let i = a.groupAt(p)
+      if i < 0: break
+      p = a.groups[i].parent
+      inc guard
+
+proc mapFound(a: App, q: string, m: TreeRow, groupHit: HashSet[int32],
+              objGid: Table[LevelObject, int32]): bool =
+  ## A member the Map tab's search shows (all of them without one): by its own
+  ## name, or as it's in a group whose name the search finds.
+  if q.len == 0: return true
+  if a.mapOwnMatch(q, m): return true
+  if groupHit.len > 0:
+    let g = if m.obj != nil: objGid.getOrDefault(m.obj) else: a.pieceGroup(m.piece)
+    return g in groupHit
+
 var mapToggle: tuple[on: bool, col: int, value: bool, before: VisState, done: HashSet[string], lastY: float32]
   ## A press on a Map row's eye (col 0) or lock (1): rows the mouse goes over while it's
   ## held get the same value; one undo step when it's let go.
+var mapFold: tuple[on, open: bool, done: HashSet[string], lastY: float32]
+  ## A press on a Map row's fold arrow: the arrows of the rows the mouse goes over while
+  ## it's held open (or close) as that first one did.
 var mapDrag: tuple[pressed, moving: bool, key: string, at: Vec2, reselect: proc(),
-                   objs: seq[LevelObject], pieces: seq[int32], colls: seq[int32]]
+                   objs: seq[LevelObject], pieces: seq[int32], colls: seq[int32],
+                   groups: seq[int32], ownObjs: seq[LevelObject], ownPieces: seq[int32]]
   ## A press on a Map row's name: dragged, it carries what the row stands for (or the
-  ## selection, if the row is in it) into a collection. reselect: what a click on a
+  ## selection, if the row is in it) into a collection or a group. objs and pieces:
+  ## everything it carries; groups: the groups carried whole, ownObjs and ownPieces
+  ## the rest, which change group by themselves. reselect: what a click on a
   ## selected row does once let go without dragging (select it alone).
 var collRenameText: string       ## The name being typed for a.collRename.
 var collRenameFresh: bool        ## Its field takes the keyboard when next drawn.
@@ -3313,6 +3571,7 @@ type MapRows = ref object
   layers: seq[(string, string, int, string)]
   rows: seq[TreeRow]
   groupMembers: Table[(string, int32), seq[TreeRow]]
+  groupHit: HashSet[int32]   ## while searching: the groups shown for their name (mapGroupHits)
 
 var mapRowsCache: tuple[key: Hash, rows: MapRows]
 
@@ -3364,11 +3623,8 @@ proc buildMapRows(a: App, query: string, newSearch: bool, objGid: Table[LevelObj
   var tags = toSeq(counts.keys)
   tags.sort(proc(x, y: string): int = cmp(typeName(x), typeName(y)))
   let layerOrder = @[GeometryLayer] & tags
-  proc found(m: TreeRow): bool =
-    ## A member the search shows (all of them without one).
-    if not filtering: true
-    elif m.obj != nil: mapMatch(query, m.obj.label, m.obj.id)
-    else: mapMatch(query, "Piece " & $m.piece & (if a.geo.pieces[m.piece].brush: " (brush)" else: ""), -1)
+  let groupHit = a.mapGroupHits(query)
+  proc found(m: TreeRow): bool = a.mapFound(query, m, groupHit, objGid)
   var worldCount = 0
   var foundCounts, looseFound: CountTable[string]   # while searching: matches, and those in no collection
   var looseByLayer: Table[string, seq[TreeRow]]
@@ -3435,19 +3691,22 @@ proc buildMapRows(a: App, query: string, newSearch: bool, objGid: Table[LevelObj
         g = if i >= 0: a.groups[i].parent else: 0
         inc guard
     # While searching: the groups holding a match, nested too. A new search opens
-    # them, as a selection made in the views does.
-    var foundGroups: HashSet[int32]
+    # them, as a selection made in the views does; a group found by its name
+    # stays closed, unless something in it is found by its own name.
+    var foundGroups, openGroups: HashSet[int32]
     if filtering:
       for gid, ms in direct:
         if not ms.anyIt(it.found): continue
+        let own = ms.anyIt(a.mapOwnMatch(query, it))
         var g = gid
         var guard = 0
         while g != 0 and a.groupAt(g) >= 0 and guard < 1000:
           foundGroups.incl g
+          if own or g notin groupHit: openGroups.incl g
           g = a.groups[a.groupAt(g)].parent
           inc guard
       if newSearch:
-        for g in foundGroups: a.expanded.incl scope & key & "/" & $g
+        for g in openGroups: a.expanded.incl scope & key & "/" & $g
     proc spawnRows(cls, fold: string, depth: int, above: seq[string]) =
       ## What cls spawns. A class already above is left out, as classes can loop.
       for k in a.spawnKids(cls):
@@ -3493,7 +3752,7 @@ proc buildMapRows(a: App, query: string, newSearch: bool, objGid: Table[LevelObj
     if key notin a.expanded: continue
     addMembers(key, "", 0, looseByLayer.getOrDefault(key), 1)
   MapRows(info: info, allMembers: move allMembers, foundCounts: foundCounts, deep: move deep,
-          layers: layers, rows: move rows, groupMembers: move groupMembers)
+          layers: layers, rows: move rows, groupMembers: move groupMembers, groupHit: groupHit)
 
 proc drawMapTab(a: App, r: Rect) =
   let ui = a.ui
@@ -3623,11 +3882,7 @@ proc drawMapTab(a: App, r: Rect) =
   template rows: untyped = mr.rows
   template groupMembers: untyped = mr.groupMembers
   template foundCounts: untyped = mr.foundCounts
-  proc found(m: TreeRow): bool =
-    ## A member the search shows (all of them without one).
-    if not filtering: true
-    elif m.obj != nil: mapMatch(query, m.obj.label, m.obj.id)
-    else: mapMatch(query, "Piece " & $m.piece & (if a.geo.pieces[m.piece].brush: " (brush)" else: ""), -1)
+  proc found(m: TreeRow): bool = a.mapFound(query, m, mr.groupHit, objGid)
   proc countText(key: string, n: int, unit: string): string =
     ## "12 objects", or while searching "3 of 12 objects".
     if not filtering: return &"{n} {unit}"
@@ -3647,7 +3902,7 @@ proc drawMapTab(a: App, r: Rect) =
     a.layersScroll = 0
     a.layersCursor = 0
     for i, row in rows:
-      if row.isMember:
+      if row.isMember or row.group in mr.groupHit:
         a.layersCursor = i
         break
   if selectFound and filtering:
@@ -3656,6 +3911,10 @@ proc drawMapTab(a: App, r: Rect) =
     a.groupPicked = 0
     for row in rows:
       if row.isMember: a.pickThing(row.obj, row.piece, true)
+      elif row.group != 0 and row.group in mr.groupHit:
+        # A group found by its name, closed or not: what it holds there.
+        for m in mr.groupMembers.getOrDefault((row.scope & row.layer, row.group)):
+          a.pickThing(m.obj, m.piece, true)
     if a.hasSelection: a.frameSelection()
   if a.mapReveal != nil:
     # Scrolled to the row of an object shown from elsewhere (the Scripts panel's Ctrl+click).
@@ -3790,6 +4049,14 @@ proc drawMapTab(a: App, r: Rect) =
       for pc in pieces: setMember(TreeRow(piece: pc), col, v)
     else: setRow(row, col, v)
     settleToggles()
+  proc startFold(i: int) =
+    ## A press on row i's fold arrow: it opens or closes, and so do the rows' arrows
+    ## the mouse goes over next.
+    let fk = rows[i].foldKey
+    a.layersCursor = i
+    mapFold = (on: true, open: fk notin a.expanded, done: initHashSet[string](), lastY: ui.mouse.y)
+    mapFold.done.incl fk
+    if mapFold.open: a.expanded.incl fk else: a.expanded.excl fk
   proc toggles(i: int, rr: Rect, what: string): float32 =
     ## Row i's eye and lock at its right. Returns where the eye starts.
     let row = rows[i]
@@ -3798,7 +4065,8 @@ proc drawMapTab(a: App, r: Rect) =
     for col in 0 .. 1:
       let (all, some) = rowState(row, col)
       let tr = if col == 0: eyeR else: lockR
-      let hov = ui.hover(tr) and ui.mouse.inside(list) and not mapDrag.moving and not mapToggle.on
+      let hov = ui.hover(tr) and ui.mouse.inside(list) and not mapDrag.moving and not mapToggle.on and
+                not mapFold.on
       if hov: ui.rect(tr, colHover)
       let icon = if col == 0: (if all: "eyeoff16" else: "eye16") else: (if all: "lock16" else: "unlock16")
       let c = if col == 1 and all: colAccent
@@ -3884,8 +4152,7 @@ proc drawMapTab(a: App, r: Rect) =
       let body = rect(hit.x + hit.w, rr.y, eyeX - hit.x - hit.w, rowH)
       if ui.hover(hit) and ui.pressed() and ui.mouse.inside(list):
         ui.consumeClick()
-        a.layersCursor = i
-        if open: a.expanded.excl row.foldKey else: a.expanded.incl row.foldKey
+        startFold(i)
       elif a.collRename != c and ui.hover(body) and ui.pressed() and ui.mouse.inside(list):
         ui.consumeClick()
         a.layersCursor = i
@@ -3932,8 +4199,7 @@ proc drawMapTab(a: App, r: Rect) =
       let body = rect(rr.x + 20, rr.y, eyeX - rr.x - 20, rowH)
       if ui.hover(hit) and ui.pressed():
         ui.consumeClick()
-        a.layersCursor = i
-        if open: a.expanded.excl key else: a.expanded.incl key
+        startFold(i)
       elif ui.hover(body) and ui.pressed():
         ui.consumeClick()
         a.layersCursor = i
@@ -3981,8 +4247,7 @@ proc drawMapTab(a: App, r: Rect) =
       let body = rect(hit.x + hit.w, rr.y, eyeX - hit.x - hit.w, rowH)
       if ui.hover(hit) and ui.pressed() and ui.mouse.inside(list):
         ui.consumeClick()
-        a.layersCursor = i
-        if open: a.expanded.excl row.foldKey else: a.expanded.incl row.foldKey
+        startFold(i)
       elif ui.hover(body) and ui.pressed() and ui.mouse.inside(list):
         ui.consumeClick()
         a.layersCursor = i
@@ -4027,8 +4292,7 @@ proc drawMapTab(a: App, r: Rect) =
       if ui.hover(rr) and ui.pressed() and ui.mouse.inside(list):
         ui.consumeClick()
         a.layersCursor = i
-        if row.fold.len > 0 and ui.mouse.x < nx:
-          if open: a.expanded.excl row.fold else: a.expanded.incl row.fold
+        if row.fold.len > 0 and ui.mouse.x < nx: startFold(i)
         else: a.openSpawned(row.cls)
       return
     # A member: a geometry piece or an object.
@@ -4063,8 +4327,7 @@ proc drawMapTab(a: App, r: Rect) =
       ui.tip(ar, "What this effect spawns")
       if ui.hover(ar) and ui.pressed() and ui.mouse.inside(list):
         ui.consumeClick()
-        a.layersCursor = i
-        if open: a.expanded.excl row.fold else: a.expanded.incl row.fold
+        startFold(i)
         return
     let body = rect(rr.x, rr.y, eyeX - rr.x, rowH)
     if ui.hover(body) and ui.pressed() and ui.mouse.inside(list):
@@ -4149,6 +4412,20 @@ proc drawMapTab(a: App, r: Rect) =
       let verb = if mapToggle.col == 0: (if mapToggle.value: "Hide" else: "Show")
                  else: (if mapToggle.value: "Lock" else: "Unlock")
       a.pushVisibility(verb & " Objects", mapToggle.before)
+  # A fold arrow pressed: the arrows the mouse goes over open or close the same.
+  if mapFold.on:
+    if ui.down():
+      let (y0, y1) = (mapFold.lastY, ui.mouse.y)
+      let steps = max(1, int(abs(y1 - y0) / (rowH / 2)))
+      for s in 0 .. steps:
+        let k = rowAtY(y0 + (y1 - y0) * s.float32 / steps.float32)
+        if k < 0: continue
+        let fk = rows[k].foldKey
+        if fk.len == 0 or fk in mapFold.done: continue
+        mapFold.done.incl fk
+        if mapFold.open: a.expanded.incl fk else: a.expanded.excl fk
+      mapFold.lastY = y1
+    else: mapFold.on = false
   # Drag and drop: rows into collections, collections into or beside each other.
   var dropLabel = ""
   if mapDrag.pressed and not mapDrag.moving and ui.down() and (ui.mouse - mapDrag.at).length > 4:
@@ -4160,6 +4437,40 @@ proc drawMapTab(a: App, r: Rect) =
     mapDrag.objs.setLen 0
     mapDrag.pieces.setLen 0
     mapDrag.colls.setLen 0
+    mapDrag.groups.setLen 0
+    mapDrag.ownObjs.setLen 0
+    mapDrag.ownPieces.setLen 0
+    proc directGroup(o: LevelObject, pc: int32): int32 =
+      if o != nil: objGid.getOrDefault(o) else: a.pieceGroup(pc)
+    proc carryGroup(gid: int32) =
+      ## Group gid whole, whatever is open.
+      mapDrag.groups.add gid
+      let (objs, pieces) = a.members(gid)
+      mapDrag.objs = objs
+      for pc in pieces:
+        if pc >= 0 and pc < info.len and info[pc].world: mapDrag.pieces.add pc
+    proc carrySelection() =
+      ## The selection: closed groups it holds whole go as groups, the rest by itself.
+      (mapDrag.objs, mapDrag.pieces) = a.mapSelMembers
+      let objSet = mapDrag.objs.toHashSet
+      let pieceSet = mapDrag.pieces.toHashSet
+      var unitOfG: Table[int32, int32]
+      var whole: Table[int32, bool]
+      proc unitWhole(g: int32): int32 =
+        ## The closed group a thing directly in g goes with, if all of it is carried.
+        if g == 0: return 0
+        if not unitOfG.hasKey(g): unitOfG[g] = a.unitOf(g)
+        let u = unitOfG[g]
+        if u == 0: return 0
+        if not whole.hasKey(u):
+          let (mo, mp) = a.members(u)
+          whole[u] = mo.allIt(it in objSet) and mp.allIt(it in pieceSet)
+          if whole[u]: mapDrag.groups.add u
+        if whole[u]: u else: 0
+      for o in mapDrag.objs:
+        if unitWhole(directGroup(o, -1)) == 0: mapDrag.ownObjs.add o
+      for pc in mapDrag.pieces:
+        if unitWhole(directGroup(nil, pc)) == 0: mapDrag.ownPieces.add pc
     if src >= 0:
       let row = rows[src]
       if row.coll != 0:
@@ -4175,23 +4486,32 @@ proc drawMapTab(a: App, r: Rect) =
               inc guard
             if not inPicked: mapDrag.colls.add c.id   # one inside another goes with it
         else: mapDrag.colls.add row.coll
-      elif row.isMember or row.group != 0:
-        if rowSelected(row): (mapDrag.objs, mapDrag.pieces) = a.mapSelMembers
-        elif row.group != 0:
-          let (objs, pieces) = a.members(row.group)
-          mapDrag.objs = objs
-          for pc in pieces:
-            if pc >= 0 and pc < info.len and info[pc].world: mapDrag.pieces.add pc
-        elif row.obj != nil: mapDrag.objs.add row.obj
-        else: mapDrag.pieces.add row.piece
+      elif row.group != 0:
+        # The group the row is, even where the selection holds a closed group
+        # around it or the group itself is open.
+        if rowSelected(row) and a.unitOf(row.group) == row.group: carrySelection()
+        else: carryGroup(row.group)
+      elif row.isMember:
+        # The thing alone where it's in a closed group (selected with it).
+        if rowSelected(row) and a.unitOf(directGroup(row.obj, row.piece)) == 0: carrySelection()
+        elif row.obj != nil:
+          mapDrag.objs.add row.obj
+          mapDrag.ownObjs.add row.obj
+        else:
+          mapDrag.pieces.add row.piece
+          mapDrag.ownPieces.add row.piece
     if mapDrag.objs.len + mapDrag.pieces.len + mapDrag.colls.len > 0:
       mapDrag.moving = true
       mapDrag.reselect = nil
     else: mapDrag.pressed = false
-  var drop: tuple[ok: bool, into, before, after: int32, row: int]
+  var drop: tuple[ok: bool, into, before, after: int32, row: int, regroup: bool, group: int32]
+  var dropLevelX = -1'f32   # snapped out of a group by the mouse's x: where the line under the row starts
   if mapDrag.moving and ui.mouse.inside(list):
     let i = rowAtY(ui.mouse.y)
-    drop = (ok: true, into: 0'i32, before: 0'i32, after: 0'i32, row: i)
+    drop = (ok: true, into: 0'i32, before: 0'i32, after: 0'i32, row: i, regroup: false, group: 0'i32)
+    # Onto a group's row: into that group; onto a thing's: into its group; onto a
+    # layer's: out of every group. Collections' rows leave groups as they are.
+    let grouping = mapDrag.groups.len + mapDrag.ownObjs.len + mapDrag.ownPieces.len > 0
     if i >= 0:
       let row = rows[i]
       if row.coll != 0:
@@ -4200,13 +4520,60 @@ proc drawMapTab(a: App, r: Rect) =
         if mapDrag.colls.len > 0 and f < 0.25: (drop.before, drop.into) = (row.coll, a.collParent(row.coll))
         elif mapDrag.colls.len > 0 and f > 0.75 and shut: (drop.after, drop.into) = (row.coll, a.collParent(row.coll))
         else: drop.into = row.coll
-      else: drop.into = row.home
+      else:
+        drop.into = row.home
+        if grouping and row.cls.len == 0:
+          drop.regroup = true
+          var g = if row.depth == 0: 0'i32
+                  elif row.group != 0: row.group
+                  elif row.obj != nil: objGid.getOrDefault(row.obj)
+                  else: a.pieceGroup(row.piece)
+          if g != 0 and a.groupAt(g) < 0: g = 0
+          # Near the left edge: out of the group, one group further out for each
+          # indent step left of it (a group's row at depth d: its fold arrow ends
+          # 14 + d*14 in, where its members' names start).
+          var d = if row.group != 0: row.depth else: row.depth - 1
+          var guard = 0
+          while g != 0 and ui.mouse.x < list.x + 14 + d.float32 * 14 and guard < 1000:
+            let gi = a.groupAt(g)
+            g = if gi >= 0: a.groups[gi].parent else: 0
+            dec d
+            inc guard
+          drop.group = g
+          if g != (if row.group != 0: row.group elif row.depth == 0: 0'i32
+                   elif row.obj != nil: objGid.getOrDefault(row.obj) else: a.pieceGroup(row.piece)):
+            dropLevelX = list.x + 14 + d.float32 * 14   # snapped out: marked from here
     for c in mapDrag.colls:
       if drop.into != 0 and a.collInside(drop.into, c): drop.ok = false
+    var groupInside = false
+    if drop.regroup and drop.group in mapDrag.groups: drop.regroup = false   # onto its own row
+    elif drop.regroup and not a.canDropIntoGroup(mapDrag.groups, drop.group):
+      drop.ok = false
+      groupInside = true
+    var regroups = false   # whether the drop changes any group
+    if drop.regroup:
+      for g in mapDrag.groups:
+        let gi = a.groupAt(g)
+        if gi >= 0 and a.groups[gi].parent != drop.group: regroups = true
+      for o in mapDrag.ownObjs:
+        if objGid.getOrDefault(o) != drop.group: regroups = true
+      for pc in mapDrag.ownPieces:
+        if a.pieceGroup(pc) != drop.group: regroups = true
+    var recolls = false   # whether it moves anything between collections
+    for o in mapDrag.objs:
+      if o.coll != drop.into: recolls = true
+    for pc in mapDrag.pieces:
+      if a.geo.pieces[pc].coll != drop.into: recolls = true
     let n = mapDrag.objs.len + mapDrag.pieces.len + mapDrag.colls.len
     let what = if n == 1: "1 item" else: &"{n} items"
     dropLabel =
-      if not drop.ok: "A collection can't go inside itself"
+      if groupInside: "A group can't go inside itself"
+      elif not drop.ok: "A collection can't go inside itself"
+      elif regroups:
+        (if drop.group != 0: &"{what}: into group {a.groupName(drop.group)}" else: &"{what}: out of groups") &
+          (if not recolls: ""
+           elif drop.into != 0: &", in {a.collName(drop.into)}"
+           else: ", out of collections")
       elif drop.before != 0: &"{what}: before {a.collName(drop.before)}"
       elif drop.after != 0: &"{what}: after {a.collName(drop.after)}"
       elif drop.into != 0: &"{what}: into {a.collName(drop.into)}"
@@ -4222,9 +4589,22 @@ proc drawMapTab(a: App, r: Rect) =
           if rows[k].coll == drop.into: ui.border(rect(list.x + 1, rowTop(k), list.w - 2, rowH), colAccent, 2)
         for (k, _) in stuck:
           if rows[k].coll == drop.into: ui.border(rect(list.x + 1, rowTop(k), list.w - 2, rowH), colAccent, 2)
+      if regroups and dropLevelX >= 0 and i >= 0:
+        # Out of the group under the mouse: a line under its row from the level it goes to.
+        let y = clamp(rowTop(i) + rowH - 1, list.y, list.y + list.h - 2)
+        ui.rect(rect(dropLevelX, y, max(8'f32, list.x + list.w - 4 - dropLevelX), 2), colAccent)
+      if regroups:
+        # The group's rows framed (in every layer it shows in), or the layer's.
+        for k in first ..< min(rows.len, first + int(list.h / rowH) + 2):
+          if (drop.group != 0 and rows[k].group == drop.group) or (drop.group == 0 and k == i and rows[k].depth == 0):
+            ui.border(rect(list.x + 1, rowTop(k), list.w - 2, rowH), colAccent, 2)
+        for (k, _) in stuck:
+          if (drop.group != 0 and rows[k].group == drop.group) or (drop.group == 0 and k == i and rows[k].depth == 0):
+            ui.border(rect(list.x + 1, rowTop(k), list.w - 2, rowH), colAccent, 2)
   if mapDrag.pressed and not ui.down():
     if mapDrag.moving and drop.ok and ui.mouse.inside(list):
       let before = a.visState
+      let geoBefore = if drop.regroup and a.geo != nil: a.geo.clone else: nil
       var after = drop.after
       for c in mapDrag.colls:
         if c == drop.before or c == drop.after: continue
@@ -4235,21 +4615,39 @@ proc drawMapTab(a: App, r: Rect) =
         else: discard a.moveCollection(c, drop.into)
       a.putInCollection(mapDrag.objs, mapDrag.pieces, drop.into)
       if drop.into != 0: openHome(drop.into)
-      a.pushVisibility(if mapDrag.colls.len > 0 and mapDrag.objs.len + mapDrag.pieces.len == 0: "Move Collections"
-                       elif drop.into == 0: "Remove from Collection"
-                       else: "Move to Collection", before)
+      if drop.regroup and a.dropIntoGroup(mapDrag.groups, mapDrag.ownObjs, mapDrag.ownPieces, drop.group):
+        a.pushRegroup(if drop.group != 0: "Move to Group" else: "Remove from Group", geoBefore, before)
+        # What was dragged stays selected in its new place, the target's fold open.
+        if drop.group != 0 and drop.row >= 0 and drop.row < rows.len:
+          let r = rows[drop.row]
+          var g = drop.group
+          var guard = 0
+          while g != 0 and a.groupAt(g) >= 0 and guard < 1000:
+            a.expanded.incl r.scope & r.layer & "/" & $g
+            g = a.groups[a.groupAt(g)].parent
+            inc guard
+        a.clearSelection()
+        a.groupPicked = if mapDrag.groups.len == 1 and mapDrag.ownObjs.len + mapDrag.ownPieces.len == 0:
+                          mapDrag.groups[0] else: 0
+        for o in mapDrag.objs: a.pickThing(o, -1, true)
+        for pc in mapDrag.pieces: a.pickThing(nil, pc, true)
+      else:
+        a.pushVisibility(if mapDrag.colls.len > 0 and mapDrag.objs.len + mapDrag.pieces.len == 0: "Move Collections"
+                         elif drop.into == 0: "Remove from Collection"
+                         else: "Move to Collection", before)
     elif not mapDrag.moving and mapDrag.reselect != nil:
       mapDrag.reselect()
     mapDrag.pressed = false
     mapDrag.moving = false
     mapDrag.reselect = nil
-  if mapDrag.moving or mapToggle.on:
+  if mapDrag.moving or mapToggle.on or mapFold.on:
     # Held past the list's top or bottom: it scrolls.
     if ui.mouse.y < list.y + 4: a.layersScroll -= rowH / 2
     elif ui.mouse.y > list.y + list.h - 4: a.layersScroll += rowH / 2
     a.animUntil = max(a.animUntil, epochTime() + 0.1)
   # Right click: collections' menu (a row not selected is selected first, as a click does).
-  if ui.hover(list) and ui.pressed(MouseRight) and not mapDrag.moving and not mapToggle.on:
+  if ui.hover(list) and ui.pressed(MouseRight) and not mapDrag.moving and not mapToggle.on and
+     not mapFold.on:
     let i = rowAtY(ui.mouse.y)
     var coll, home = 0'i32
     if i >= 0:
@@ -9313,6 +9711,7 @@ proc drawDockNode(a: App, n: DockNode) =
       else: a.overlaysOpen = false
     a.drawToolOptions()
     a.drawToolsBar()
+    a.drawPolyCount()
     a.floatSpan = (mark, ui.sk.vertexMark)
     let views = a.viewsArea
     if views.w > 0:
@@ -9614,6 +10013,44 @@ proc keyHintBar(a: App, r: Rect, groups: seq[seq[KeyHint]]) =
   if moreRight:
     ui.rect(rect(clip.x + clip.w, r.y + 5, 1, r.h - 10), colBorder)
     ui.icon("arrow16", vec2(r.x + r.w - (Pad + ArrowW) / 2, r.y + r.h / 2), colAccent)
+
+var polyKey: Hash
+var polyAt = 0.0
+var polyShown: tuple[sel, total: PolyCount]
+
+proc polyCount(a: App): tuple[sel, total: PolyCount] =
+  ## The poly count's numbers: the selection's and the level's as Build makes it
+  ## (hidden pieces, hidden objects' geometry or the hidden Geometry layer left
+  ## out). Worked out again when the geometry, the selection or what's hidden
+  ## changes, at most 5 times a second while it keeps changing (a drag changes
+  ## the geometry every frame).
+  if a.geo == nil or GeometryLayer in a.layerHidden: return
+  let g = a.geo
+  var hidden, selCodes: HashSet[int32]
+  for o in a.objects:
+    let c = o.objectCode
+    if c == -1: continue
+    if not a.visible(o): hidden.incl c
+    elif o.selected: selCodes.incl c
+  var h: Hash = hash(cast[int](g)) !& hash(g.version) !& hash(g.pieces.len) !& hash(hidden) !&
+                hash(selCodes) !& hash(a.selFaces) !& hash(a.selPieces)
+  for i, p in g.pieces:
+    if p.hidden: h = h !& hash(i)
+  h = !$h
+  let now = epochTime()
+  if h != polyKey and now - polyAt >= 0.2:
+    polyKey = h
+    polyAt = now
+    let app = a
+    polyShown = g.polyCounts(
+      proc(fi: int): bool =
+        let f = g.faces[fi]
+        not (f.piece >= 0 and f.piece < g.pieces.len and g.pieces[f.piece].hidden) and
+          (f.objectId == -1 or f.objectId notin hidden),
+      proc(fi: int): bool =
+        let f = g.faces[fi]
+        fi in app.selFaces or f.piece in app.selPieces or (f.objectId != -1 and f.objectId in selCodes))
+  polyShown
 
 proc drawStatus*(a: App) =
   let ui = a.ui
@@ -9931,10 +10368,6 @@ proc drawWelcome*(a: App, area: Rect) =
       showInFolder(a.crashReport)
   ui.text("Projects folder: " & a.cfg.projectsDir & "   (View > Settings to change)",
           vec2(lx, area.y + area.h - 30), colTextDisabled, FontSmall)
-
-proc setFov(a: App, degrees: float) =
-  for i in 0 .. 3:
-    if a.views[i].cam.kind == vk3D: a.views[i].cam.fovY = degrees.float32.degToRad
 
 const
   SettingsPages = ["General", "View", "Mouse"]
@@ -11206,6 +11639,62 @@ proc drawInwardFaces*(a: App) =
     a.inwardOpen = false
     ui.focusId = ""
   if a.inwardOpen: discard ui.tabNavigate(firstStop)
+
+proc drawJoinPrompt*(a: App) =
+  ## Edit > Join... (Ctrl+Shift+J, viewtools.joinSelection): the default join
+  ## or a bridge loop, picked with the toggle (or the arrow keys); Enter joins,
+  ## Esc cancels. The choice stays for the next Join.
+  if not a.joinOpen: return
+  if a.proj == nil or a.geo == nil:
+    a.joinOpen = false
+    return
+  const (BoxW, BoxH, Pad) = (520'f32, 236'f32, 16'f32)
+  let ui = a.ui
+  let w = ui.window
+  let firstStop = ui.tabStops.len
+  let facesOnly = a.joinFacesOnly
+  if facesOnly: a.joinMode = 1   # The default join takes pieces or objects.
+  ui.sk.pushLayer(PopupsLayer)
+  ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
+  let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - BoxH) / 2)), BoxW, BoxH)
+  ui.rect(box, colPopup)
+  ui.border(box, colBorder)
+  ui.text("Join", vec2(box.x + Pad, box.y + 12), colText, FontTitle)
+  let x = box.x + Pad
+  var y = box.y + 50
+  let labels = ["Default join", "Bridge loop join"]
+  let notes = [
+    if facesOnly: "Takes two pieces or objects, not faces"
+    else: "The two ends slide to meet halfway and share their corners",
+    if facesOnly: "Each face and the one facing it go; new faces join their outlines"
+    else: "New faces join the two facing ends; nothing moves"]
+  for k in 0 .. 1:
+    if ui.radioButton("join.mode." & $k, vec2(x, y), labels[k], a.joinMode == k,
+                      enabled = k == 1 or not facesOnly):
+      a.joinMode = k
+    ui.text(notes[k], vec2(x + 24, y + 24), if k == 0 and facesOnly: colTextDisabled else: colTextDim, FontSmall)
+    y += 54
+  # The toggle by keys too: any arrow flips it.
+  if not facesOnly and (w.buttonPressed[KeyUp] or w.buttonPressed[KeyDown] or
+                        w.buttonPressed[KeyLeft] or w.buttonPressed[KeyRight]):
+    a.joinMode = 1 - a.joinMode
+  ui.text("Enter: join   Esc: cancel", vec2(x, box.y + box.h - 38), colTextDim, FontSmall)
+  let bty = box.y + box.h - 46
+  var choice = ""
+  if ui.textButton("join.ok", rect(box.x + box.w - 200, bty, 88, 30), "Join", primary = true): choice = "ok"
+  if ui.textButton("join.cancel", rect(box.x + box.w - 104, bty, 88, 30), "Cancel"): choice = "cancel"
+  if choice.len == 0 and not ui.enterUsed and (w.buttonPressed[KeyEnter] or w.buttonPressed[NumpadEnter]):
+    choice = "ok"
+  if choice.len == 0 and w.buttonPressed[KeyEscape] and ui.focusId.len == 0: choice = "cancel"
+  ui.sk.popLayer()
+  ui.captured = true
+  ui.navTaken.incl {KeyEnter, NumpadEnter, KeyEscape, KeyUp, KeyDown, KeyLeft, KeyRight}
+  if choice.len > 0:
+    a.joinOpen = false
+    ui.navId = ""
+    ui.focusId = ""
+    if choice == "ok": a.applyJoin(a.joinMode)
+  else: discard ui.tabNavigate(firstStop)
 
 proc drawSkyImport*(a: App) =
   ## After Import custom sky...: a row per picture with the side it goes on.

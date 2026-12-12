@@ -47,6 +47,7 @@ type
     brightness*: float        ## Multiplies textures and vertex colors in the 3D view.
     gridOpacity*: float       ## 0..1: grid lines in the 2D and 3D views.
     fov*: float               ## Degrees (vertical); Reset camera zoom goes back to it.
+    nearClip*: float          ## The 3D views' near clip plane, in world units.
     linearFilter*: bool       ## Textures sampled linearly (else nearest, pixelated).
     lookSpeed*: float         ## 0..1, 0.5 = normal: right-drag look and Alt+right orbit.
     lookInvertX*, lookInvertY*: bool
@@ -154,12 +155,15 @@ const
   MaxRecentLimit* = 99
   MinGridThickness* = 0.5
   MaxGridThickness* = 5.0
+  MinNearClip* = 0.1
+  MaxNearClip* = 100.0
 
 proc resetViewPrefs*(c: var Config) =
   ## The View and Mouse preferences' defaults (paths are left alone).
   c.brightness = 1
   c.gridOpacity = 0.5         # TrenchBroom's render/Grid/Alpha.
   c.fov = 70
+  c.nearClip = 2              # Oni's own near plane (ONcMotoko_NearPlane).
   c.linearFilter = true
   c.lookSpeed = 0.5
   c.panSpeed = 0.5
@@ -196,6 +200,7 @@ proc loadConfig*(): Config =
       result.brightness = clamp(j{"brightness"}.getFloat(result.brightness), 0, 2)
       result.gridOpacity = clamp(j{"gridOpacity"}.getFloat(result.gridOpacity), 0, 1)
       result.fov = clamp(j{"fov"}.getFloat(result.fov), 30, 120)
+      result.nearClip = clamp(j{"nearClip"}.getFloat(result.nearClip), MinNearClip, MaxNearClip)
       result.linearFilter = j{"linearFilter"}.getBool(result.linearFilter)
       result.lookSpeed = clamp(j{"lookSpeed"}.getFloat(result.lookSpeed), 0.01, 1)
       result.lookInvertX = j{"lookInvertX"}.getBool
@@ -227,7 +232,7 @@ proc save*(c: Config) =
   writeFile(configPath(), pretty(%*{"aeDir": c.aeDir, "projectsDir": c.projectsDir,
     "game": c.game, "mono": c.mono, "customLevelsDir": c.customLevelsDir,
     "recentProjects": c.recentProjects, "recentLimit": c.recentLimit,
-    "brightness": c.brightness, "gridOpacity": c.gridOpacity, "fov": c.fov,
+    "brightness": c.brightness, "gridOpacity": c.gridOpacity, "fov": c.fov, "nearClip": c.nearClip,
     "linearFilter": c.linearFilter, "lookSpeed": c.lookSpeed, "lookInvertX": c.lookInvertX,
     "lookInvertY": c.lookInvertY, "panSpeed": c.panSpeed, "panInvertX": c.panInvertX,
     "panInvertY": c.panInvertY, "moveSpeed": c.moveSpeed, "invertWheel": c.invertWheel,

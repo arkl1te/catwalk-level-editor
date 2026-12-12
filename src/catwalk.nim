@@ -46,6 +46,7 @@ proc noteState(a: App) =
 
 proc frame(a: App) =
   a.noteState()
+  a.syncSelOrder()
   let now = epochTime()
   let dt = clamp(float32(now - a.lastTime), 0, 0.1)
   a.lastTime = now
@@ -162,6 +163,7 @@ proc frame(a: App) =
   a.drawTbMapImport()
   a.drawRescaleLevel()
   a.drawInwardFaces()
+  a.drawJoinPrompt()
   a.drawSkyImport()
   a.drawAeMapImport()
   a.drawAmbientEditor()
@@ -178,6 +180,7 @@ proc frame(a: App) =
   # when nothing else moves.
   a.rend.animTicks = if a.proj != nil: int((epochTime() mod 86400) * 60) else: -1
   a.updateParticles()
+  near3D = a.cfg.nearClip.float32   # Overlays > Camera's Near clip
   if a.proj != nil:
     if not ui.captured or a.drag.kind != dkNone: a.handleViews(dt)
     if not ui.captured:
@@ -335,7 +338,7 @@ proc main() =
   initLog(AppVersion, args)
   let forceMcp = "--mcp-server" in args
   args.keepItIf(it != "--mcp-server")
-  let a = App(cfg: loadConfig(), mcpForced: forceMcp, gridIndex: GridKeyBase + 3, snap: true, multiSnap: true, showGrid: true,
+  let a = App(cfg: loadConfig(), mcpForced: forceMcp, gridIndex: GridKeyBase + 3, snap: true, multiSnap: true, clipAtEnd: true, showGrid: true,
               hoverView: -1, maximized: -1, layout: pl1, previewParts: {ppLights, ppSounds, ppParticles, ppFog},
               previewSoundVolume: 1, previewMusicVolume: 1, dock: defaultDock(), toolBarColumns: ToolBarMaxCols, toolBarButton: ToolBarDefaultButton,
               opts: ViewOptions(mode: rmDynamicLight, models: true, sky: true), showDirections: true, showGizmos: true,
@@ -343,7 +346,7 @@ proc main() =
               brushHeight: 64, rotateAngle: 15,
               moveBy: "0 0 0", shade: [200.0, 200, 200],
               splitX: 0.55, splitY: 0.5, shapeSides: 8, shapeSteps: 4, shapeAxis: 1, shapeThickness: 8, shapeGroup: true,
-              spinAxis: 1, spinAngle: 90, spinSegments: 4, spinRings: 1,
+              spinAxis: 1, spinAngle: 90, spinSegments: 4, spinRings: 1, spinRise: 0, arrayCopies: 4, arraySnap: true, arrayCells: 4,
               treeAnchor: -1,
               extrudeHover: -1, browserPress: (-1, vec2(0, 0)), scaleBySize: true, rotAxis: 1, newSky: Skies[0],
               uvView: UvView(face: -1, height: DefaultUvViewH, grid: [1, 1]))

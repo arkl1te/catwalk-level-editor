@@ -1357,6 +1357,53 @@ proc snapDrift(x: float32): float32 =
 
 proc snapDrift(p: Vec3): Vec3 = vec3(snapDrift(p.x), snapDrift(p.y), snapDrift(p.z))
 
+type PolyCount* = object
+  ## Blender-style statistics of faces as the game gets them: each face split
+  ## as Build writes it (daePieces) into quads and triangles, and corners at the
+  ## same place (after Build's drift snap) one vertex, as OniSplit keeps one
+  ## point per position. Edges are the pieces' sides, shared ones counted once.
+  verts*, edges*, tris*, quads*: int
+
+proc polyCounts*(g: Geometry, built, selected: proc(fi: int): bool): tuple[sel, total: PolyCount] =
+  ## The faces Build makes the level from (built) and those of them selected.
+  proc bits(x: float32): uint32 = (if x == 0: 0'u32 else: cast[uint32](x))   # -0 is 0
+  var byPos: Table[(uint32, uint32, uint32), int32]
+  var ids = newSeq[int32](g.points.len)   # Per point: its vertex + 1, 0 = not seen yet.
+  var seen: seq[uint8]                    # Per vertex: 1 counted in the total, 2 in the selection.
+  var edgesAll, edgesSel: HashSet[int64]
+  proc vertex(pi: int32): int32 =
+    if ids[pi] == 0:
+      let p = snapDrift(g.points[pi])
+      let k = (bits(p.x), bits(p.y), bits(p.z))
+      ids[pi] = byPos.mgetOrPut(k, int32(byPos.len)) + 1
+      if seen.len < byPos.len: seen.setLen byPos.len
+    ids[pi] - 1
+  for fi, f in g.faces:
+    if f.verts.len < 3 or not built(fi): continue
+    let sel = selected(fi)
+    for piece in g.daePieces(f):
+      if piece.len == 3:
+        inc result.total.tris
+        if sel: inc result.sel.tris
+      else:
+        inc result.total.quads
+        if sel: inc result.sel.quads
+      for k, c in piece:
+        let v = vertex(f.verts[c])
+        let w = vertex(f.verts[piece[(k + 1) mod piece.len]])
+        if (seen[v] and 1) == 0:
+          seen[v] = seen[v] or 1
+          inc result.total.verts
+        if sel and (seen[v] and 2) == 0:
+          seen[v] = seen[v] or 2
+          inc result.sel.verts
+        if v == w: continue
+        let e = (min(v, w).int64 shl 32) or max(v, w).int64
+        edgesAll.incl e
+        if sel: edgesSel.incl e
+  result.total.edges = edgesAll.len
+  result.sel.edges = edgesSel.len
+
 proc keepUnsnapped(g: Geometry, verts: openArray[int32], raw: var HashSet[int32]) =
   ## Corners of one face that snapping would merge (two points under 0.002
   ## apart) are written as they are, so no face loses a corner.

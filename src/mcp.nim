@@ -163,10 +163,15 @@ proc mcpTools*(): JsonNode =
          "map": {"type": "string"}, "anchor": {"type": "string", "enum": ["origin", "corner", "selection"]},
          "corner": {"type": "array", "items": {"type": "string", "enum": ["min", "max"]}}}),
     tool("set_camera", "Sets a view's camera. 3D: pos, then look_at or yaw and pitch (degrees; " &
-      "yaw 0 looks toward -Z). 2D: center and zoom (pixels per unit). kind: 3D, Top, Front or Side.",
+      "yaw 0 looks toward -Z). 2D: center and zoom (pixels per unit), and slice: the coordinate on " &
+      "the axis the view looks along (Top Y, Front Z, Side X) past which, toward the viewer, nothing " &
+      "shows or takes clicks (Top hides above it, Front hides Z above it, Side hides X below it); " &
+      "slice_far the same away from the viewer (Top hides below it); null removes either. " &
+      "kind: 3D, Top, Front or Side.",
       %*{"view": {"type": "integer"}, "kind": {"type": "string"}, "pos": vec, "look_at": vec,
          "yaw": {"type": "number"}, "pitch": {"type": "number"},
-         "center": {"type": "array", "items": {"type": "number"}}, "zoom": {"type": "number"}}),
+         "center": {"type": "array", "items": {"type": "number"}}, "zoom": {"type": "number"},
+         "slice": {"type": ["number", "null"]}, "slice_far": {"type": ["number", "null"]}}),
     tool("screenshot", "Images of the shown viewports as the user sees them, or of one view. " &
       "path also saves them at full size.",
       %*{"view": {"type": "integer"}, "path": {"type": "string"},

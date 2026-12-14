@@ -246,9 +246,51 @@ const ArkliteCommands* = [
    "the global scripts' text when Oni starts, so write the three strings out in full."),
   ("ark_mutator_on", "id:string", btBool,
    "Arklite: true when the network game's host turned that mutator on."),
+  ("ark_weapons_replace", "weapon:string", btVoid,
+   "Arklite: every weapon the map places is that weapon class (such as w9_scr) until the level " &
+   "ends: those lying there now and every one that comes back after being taken. \"\" gives the " &
+   "map's own back."),
+  ("ark_on_blast", "furniture:string weapons:string function:string", btVoid,
+   "Arklite: when an explosion of those weapons (starts of particle class names, separated by spaces, " &
+   "such as w5_sbg; \"\" any) reaches furniture of that class with nothing in between, runs the function " &
+   "with the number of the character who set it off (-1: no one), the furniture's number and a point " &
+   "just in front of it on the explosion's side (x, y, z)."),
+  ("ark_on_shot", "furniture:string weapons:string seconds:float function:string", btVoid,
+   "Arklite: when a particle of those weapons hits furniture of that class, runs the function with the " &
+   "shooter's number, the furniture's number and where it hit (x, y, z), at most once every that many " &
+   "seconds for each furniture."),
+  ("ark_on_damage", "furniture:string points:float function:string", btVoid,
+   "Arklite: furniture of that class adds up the damage shots and explosions do to it (13 a pistol shot), " &
+   "but not those of the weapons its ark_on_blast and ark_on_shot functions take; at points it runs the " &
+   "function (character, furniture, x, y, z) and counts again. Broken furniture takes none."),
   ("ark_furniture_shake", "furniture:int distance:float seconds:float", btVoid,
-   "Arklite: shakes furniture (a number given to an ark_on_hit or ark_on_kick function) back and " &
-   "forth along the last blow, distance units at first, fading out over the seconds. Drawing only."),
+   "Arklite: shakes furniture (a number given to an ark_on_* function) " &
+   "back and forth along the last blow or explosion, distance units at first, fading out over the " &
+   "seconds. Drawing only."),
+  ("ark_furniture_stock", "furniture:string most:int seconds:float", btVoid,
+   "Arklite: furniture of that class (with an ark_on_* function) holds up to most items, full when the " &
+   "level starts, and gets one back every that many seconds while it holds fewer."),
+  ("ark_furniture_broken_particle", "furniture:string particle:string x:float y:float z:float rx:float ry:float rz:float", btVoid,
+   "Arklite: shows a particle class on every furniture of that class while it's broken (started as " &
+   "particle ... do start does), at x, y, z with the rotation rx, ry, rz (degrees) in the furniture's own space."),
+  ("ark_furniture_shatter", "furniture:string particle:string x:float y:float z:float width:float height:float count:int", btVoid,
+   "Arklite: when furniture of that class breaks, throws count pieces of a particle class out of a pane " &
+   "on its front: x, y, z the pane's middle in its space, width across, height up."),
+  ("ark_furniture_working_sound", "furniture:string ambient:string x:float y:float z:float size:float", btVoid,
+   "Arklite: plays an ambient sound on every furniture of that class while it isn't broken and the " &
+   "listener is within size units of x, y, z in its space (a box turned with it), fading in and out like a Sound object's box."),
+  ("ark_furniture_front", "furniture:string side:string{\"+x\" | \"-x\" | \"+z\" | \"-z\"}", btVoid,
+   "Arklite: which side of its model furniture of that class faces (+x when not given)."),
+  ("ark_furniture_take", "furniture:int count:int", btInt,
+   "Arklite: takes up to count items out of furniture and answers how many it gave: no more than it " &
+   "holds, none while it's broken."),
+  ("ark_furniture_break", "furniture:int seconds:float", btVoid,
+   "Arklite: furniture gives nothing for that many seconds; its stock keeps refilling meanwhile."),
+  ("ark_furniture_broken", "furniture:int", btBool,
+   "Arklite: true while furniture is broken (ark_furniture_break)."),
+  ("ark_item_spew", "names:string count:int furniture:int", btVoid,
+   "Arklite: throws count items (up to 16) out of furniture's front (ark_furniture_front) in a fan, " &
+   "each a random one of the names (separated by spaces, the names ark_item_drop takes)."),
   ("ark_chr_heal", "character:int amount:int", btVoid,
    "Arklite: heals a character by that many hit points, overhealing up to what a hypo allows."),
   ("ark_chr_give", "character:int item:string amount:int", btVoid,

@@ -104,6 +104,57 @@ Hiding or showing is an unsaved change, so Build (which saves first) always sees
 - Bake light: hidden lights don't light; hidden pieces cast no shadow, bounce and emit
   nothing and keep their colors (lighting.nim `inHiddenPiece`).
 
+## 2D view slices
+
+A Top, Front or Side view's slice (the slider down its right edge, panels.nim
+`drawSliceBars`) has two cuts, depths along the axis the view looks along (camera.nim
+`depth`: Top Y, Front Z, Side -X), one pair per view kind: `App.slice2D` (the near cut, the
+top knob; Inf = none) and `App.sliceFar2D` (the far cut, the bottom knob; -Inf = none).
+What lies between them shows. A slice only changes what that view shows and takes clicks
+on: Build, the light bake and the 3D views never see it. It isn't saved; opening a level
+clears it. Something exactly on a cut still shows (`SliceGap`, 0.01).
+
+- **Drawing:** the level's and the flat shaders (render.nim `levelVs`, `flatVs`) write
+  `gl_ClipDistance` against two world-space planes (`uClip`), turned on only while a
+  sliced 2D view draws (`drawView`'s `slice`), after its grid and before its compass.
+  Worked out in the world, a cut is exact at any depth (a near plane 100,000 units from the
+  2D camera would be off by float32 steps of ~0.01). Models pass their world matrix for it
+  (`uModelDraw`, `uModelMat`).
+- **Caps:** the 2D views draw outlines, so a face or box going through both cuts, its
+  edges all outside, would vanish. Each cut also draws where it crosses what's drawn as flat
+  outlines: the level's shown, Invisible and marker faces (the faces `setGeometry` uploaded,
+  `geometryCaps`, cached until the geometry or the cuts change), and the boxes and outlines
+  `buildOverlays` draws (`wireBox`, `faceOutline`, `polyOutline` record them in `capPolys`
+  while `capRecord` is on). Models draw as triangle wireframes in 2D, which get the clip's
+  edges from GL.
+- **Clicks:** `appstate.pickRay` is the view ray moved to start on the near cut, so what's
+  in front lies behind the ray; `pickFar` is how far along it the far cut is, and hits past
+  it are skipped (`candidates`, `faceUnder`, `pickAt`, extrude and cut edges). A box or face
+  across a cut is hit on its visible part. Drags keep `viewRay`: `planeHit` refuses planes
+  behind the ray's start.
+- **What's hidden** in the UI layer: a handle when all it moves (its corner, edge or face)
+  lies outside the slice (`handleSliced`); an object (name, sound badge, rectangle
+  selection) when its pick box does (`objSliced`); the selection's handles, size and rotate
+  ring when the whole selection does (`selectionSliced`), and a volume's face handles when
+  its whole volume does. Corner snapping (Spin extrude's anchor, Array's end) skips hidden
+  corners. Points a tool places (clip points, the brush tool's, Spin extrude's anchor,
+  Array's end) never hide.
+- **New things:** a brush drawn in a 2D view, an object placed there, a paste or a right
+  click's point take their depth from the latest selection; when the slice would hide all
+  of it, `intoSlice` moves it until it ends on the near cut (or starts on the far cut), in
+  whole grid steps while snapping. Focus camera on selection moves a cut that hides the
+  whole selection to its side of it (none left at the level's end).
+- **The slider** runs over the level's depth (`levelBox`: faces and objects' pick boxes,
+  worked out again when either changes), the viewer's side at the top. A knob follows the
+  mouse (the drag keeps the knob's own position, `sliceDrag.y`, which Shift moves a quarter
+  as far as the mouse), on the grid while snapping, and stops at the other knob. Right click
+  on a knob puts it back at its end, elsewhere opens the Reset menu (`sliceTree`). It sits
+  under the tool options row, its hint and the poly count where they reach the view's right
+  edge, and above the particle panel; the Overlays popover shows over it.
+- **MCP:** `set_camera` takes `slice` and `slice_far` (world coordinates on the view's axis;
+  null removes either), and the views in `status` / `set_camera` report them and
+  `slice_axis`.
+
 ## Limits
 
 - CSG works on convex brushes only (brushes you draw, or pieces shaped like one).

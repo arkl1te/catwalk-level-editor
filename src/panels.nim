@@ -21,7 +21,6 @@ const
 
 proc duplicateAmbient(a: App, source: string, pick: proc(v: string) = nil)
 proc editAmbient(a: App, name: string)
-proc newAmbientSound(a: App)
 proc openAeMapImport*(a: App)
 
 # --- small widgets ------------------------------------------------------------------------
@@ -378,7 +377,8 @@ proc clipboardBounds(a: App): (bool, Vec3, Vec3) =
 
 proc pasteOffset(a: App): Vec3 =
   ## TrenchBroom's Paste: centered under the mouse, on the surface there in
-  ## 3D; in 2D at the far side of the latest selection.
+  ## 3D; in 2D at the far side of the latest selection, or into the view's
+  ## slice when that would hide all of it.
   let (ok, lo, hi) = a.clipboardBounds
   if not ok: return vec3(a.grid, 0, a.grid)
   let vi = if a.hoverView >= 0: a.hoverView else: a.activeView
@@ -398,6 +398,7 @@ proc pasteOffset(a: App): Vec3 =
     let r = a.viewRay(vi, m)
     var target = r.origin - k * ((r.origin - depth).dot(k))
     result = a.snapV(target - c)
+    result += a.intoSlice(vi, lo + result, hi + result)
 
 proc paste(a: App, inPlace: bool) =
   if a.proj == nil: return
@@ -700,12 +701,11 @@ proc pickDecalImages*(a: App) =
                          @DirectFormats & @OniSplitFormats, "Images")
 
 proc importMenuItems(a: App, hasProj: bool): seq[MenuItem] =
-  ## File > Import: recordings from sound files, a new ambient sound from
-  ## scratch, models (as furniture or level geometry) and TrenchBroom maps.
+  ## File > Import: recordings from sound files, decal images, models (as
+  ## furniture or level geometry) and TrenchBroom maps.
   @[item("Sounds...", "", hasProj and not a.busy and a.dialog == nil, action = proc() =
       a.dialog = startDialog(dkOpenFiles, "sounds", "Import sounds", a.cfg.importDir("sounds"),
                              @SoundFormats, "Sounds")),
-    item("New ambient sound...", "", hasProj and not a.busy, action = proc() = a.newAmbientSound()),
     item("Decal images...", "", hasProj and not a.busy and a.dialog == nil, action = proc() = a.pickDecalImages()),
     item("Models...", "", hasProj and a.geo != nil and not a.busy, action = proc() =
       a.openModelImport()),
@@ -1096,6 +1096,7 @@ proc refreshTexture*(a: App, name: string): bool
 proc toggleLiveTexture*(a: App, name: string)
 
 proc mapContextTree(a: App, coll, home: int32): MenuNode
+proc sliceTree(a: App, vi: int): MenuNode
 
 proc contextTree(a: App): MenuNode =
   ## Right click in a view (TrenchBroom's map view menu, for Oni's objects).
@@ -1110,6 +1111,7 @@ proc contextTree(a: App): MenuNode =
   if c.editorOnly: return a.editorOnlyTree()
   if c.photo: return a.photoTree()
   if c.bake: return a.bakeTree()
+  if c.slice: return a.sliceTree(c.view)
   if c.panes: return a.panesTree()
   if c.classAdd.len > 0: return a.classAddTree(c.classAdd)
   if c.classParentsOf.len > 0: return a.classParentsTree(c.classParentsOf)
@@ -1696,6 +1698,9 @@ proc pollJob*(a: App) =
 
 # --- toolbar ---------------------------------------------------------------------------
 
+const PlayKeysTip = "In the game: PageDown/PageUp take Konoko to the next/previous player placement, " &
+                    "V flies (walls stop her), Shift+V flies through everything, and the same key again lands her"
+
 proc drawToolbar*(a: App) =
   let ui = a.ui
   let bar = rect(0, MenuBarHeight, ui.size.x, ToolbarHeight)
@@ -1746,10 +1751,10 @@ proc drawToolbar*(a: App) =
     ui.icon("play20", vec2(playR.x + 22, playR.y + playR.h / 2), colTextDisabled)
     ui.text("Play", vec2(playR.x + 38, playR.y + 5), colTextDisabled)
   if hasProj and a.proj.preview:
-    ui.tip(playR, &"Build this preview into CustomLevels/{a.proj.folder} and start Oni in it (F5). Nothing is saved")
+    ui.tip(playR, &"Build this preview into CustomLevels/{a.proj.folder} and start Oni in it (F5). Nothing is saved. " & PlayKeysTip)
     ui.tip(buildR, &"Build this preview into CustomLevels/{a.proj.folder} (F7). Nothing is saved")
   else:
-    ui.tip(playR, "Save, build into CustomLevels and start Oni in this level (F5)")
+    ui.tip(playR, "Save, build into CustomLevels and start Oni in this level (F5). " & PlayKeysTip)
     ui.tip(buildR, "Save and build into CustomLevels (F7)")
 
 # --- tool bar ----------------------------------------------------------------------------
@@ -2241,6 +2246,7 @@ proc drawPolyCount(a: App) =
   ## of the first view showing): "Vertices 8/1,234", then Edges, Tris and Quads,
   ## selected / in the level as Build makes it. Below the tool options row (and
   ## its hint) where they'd meet. Only text, so clicks go through to the view.
+  a.polyCountRect = rect(0, 0, 0, 0)   # a slice slider goes under it (sliceBarRect)
   if not a.showPolyCount or a.proj == nil: return
   var view = -1
   for i in 0 .. 3:
@@ -2264,12 +2270,160 @@ proc drawPolyCount(a: App) =
   for r in [a.toolRowRect, a.toolHintRect]:
     if r.w > 0 and r.x + r.w > right - w and r.x < right and r.y + r.h + 6 > y: y = r.y + r.h + 6
   if w + 24 > b.w or y + lineH * rows.len.float32 > b.y + b.h: return
+  a.polyCountRect = rect(right - w, y, w, lineH * rows.len.float32)
   for (l, v) in rows:
     let vw = ui.textSize(v).x
     for (dx, col) in [(1'f32, colShadow), (0'f32, colText)]:
       ui.text(l, vec2(right - w + dx, y + dx), col)
       ui.text(v, vec2(right - vw + dx, y + dx), col)
     y += lineH
+
+proc drawSliceBars(a: App) =
+  ## Each Top, Front and Side view's slice slider, down its right edge
+  ## (viewtools.sliceBarRect), with two knobs (appstate's 2D view slices):
+  ## the top one, dragged down, hides what lies nearest the viewer; the bottom
+  ## one, dragged up, what lies farthest; what's between them shows and takes
+  ## clicks. Its range is the level's depth; the red mark beside it is the
+  ## selection's. A knob follows the mouse (Shift: a quarter as far), on the
+  ## grid while snapping, never past the other; a click off the knobs brings
+  ## the nearer one there, and the wheel moves that one a grid step. Right
+  ## click: a knob goes back to its end, elsewhere a menu with Reset (both).
+  ## A second click on the same spot soon after shows everything again.
+  let ui = a.ui
+  a.sliceHot = -1
+  if a.proj == nil: return
+  let viewBusy = a.drag.kind != dkNone or a.press.active
+  for vi in 0 .. 3:
+    let r = a.sliceBarRect(vi)
+    if r.w <= 0: continue
+    let kind = a.views[vi].cam.kind
+    let id = "slice." & $vi
+    let (lo, hi) = a.sliceRange(kind)
+    let (y0, y1) = (r.y + SliceKnobH / 2 + 4, r.y + r.h - SliceKnobH / 2 - 4)
+    proc yOf(d: float32): float32 =
+      ## Where depth d sits on the bar (no near cut: the top, no far cut: the bottom).
+      if d == Inf: y0 elif d == -Inf: y1 else: y0 + clamp((hi - d) / (hi - lo), 0, 1) * (y1 - y0)
+    proc depthAt(y: float32): float32 = hi - clamp((y - y0) / max(y1 - y0, 1), 0, 1) * (hi - lo)
+    proc put(far: bool, d: float32) =
+      ## A cut at depth d: on the grid while snapping, never past the other
+      ## cut, gone at its own end of the bar.
+      var v = d
+      if a.snap: v = round(v / a.grid) * a.grid
+      if far:
+        v = min(v, min(a.slice2D[kind], hi))
+        a.sliceFar2D[kind] = if v <= lo + 1e-4: -Inf.float32 else: v
+      else:
+        v = max(v, max(a.sliceFar2D[kind], lo))
+        a.slice2D[kind] = if v >= hi - 1e-4: Inf.float32 else: v
+    let (nearY, farY) = (yOf(a.slice2D[kind]), yOf(a.sliceFar2D[kind]))
+    proc nearerFar(y: float32): bool =
+      ## Whether the far knob is the one nearer y (on top of each other: the
+      ## one on y's side).
+      y >= (nearY + farY) / 2
+    proc knobAt(y: float32): int =
+      ## The knob at height y: 0 the near one, 1 the far one, -1 neither.
+      let onNear = abs(y - nearY) <= SliceKnobH / 2 + 3
+      let onFar = abs(y - farY) <= SliceKnobH / 2 + 3
+      if onNear and onFar: (if nearerFar(y): 1 else: 0)
+      elif onNear: 0
+      elif onFar: 1
+      else: -1
+    let hov = ui.hover(r) and not viewBusy
+    if hov and ui.pressed():
+      ui.consumeClick()
+      let now = epochTime()
+      if a.sliceClick.view == vi and now - a.sliceClick.time < 0.4 and abs(ui.mouse.y - a.sliceClick.y) <= 4:
+        a.slice2D[kind] = Inf
+        a.sliceFar2D[kind] = -Inf
+        a.sliceClick = (0.0, -1, 0'f32)
+      else:
+        a.sliceClick = (now, vi, ui.mouse.y)
+        ui.activeId = id
+        let k = knobAt(ui.mouse.y)
+        if k >= 0:
+          # It stays where it is under the mouse and follows it from there.
+          a.sliceDrag = (k == 1, (if k == 1: farY else: nearY), ui.mouse.y)
+        else:
+          # Off the knobs: the nearer one comes to the mouse.
+          let far = nearerFar(ui.mouse.y)
+          a.sliceDrag = (far, ui.mouse.y, ui.mouse.y)
+          put(far, depthAt(ui.mouse.y))
+    let active = ui.activeId == id
+    if active and ui.down() and ui.mouse.y != a.sliceDrag.lastY:
+      # Shift: a quarter as far as the mouse, from wherever the knob is.
+      a.sliceDrag.y += (ui.mouse.y - a.sliceDrag.lastY) * (if a.window.shiftDown: 0.25'f32 else: 1)
+      a.sliceDrag.lastY = ui.mouse.y
+      put(a.sliceDrag.far, depthAt(a.sliceDrag.y))
+    if hov and not ui.scrollConsumed and ui.wheelNotches != 0:
+      # A notch down moves the nearer knob a grid step down.
+      let far = nearerFar(ui.mouse.y)
+      let cur = if far: a.sliceFar2D[kind] else: a.slice2D[kind]
+      put(far, (if cur == Inf: hi elif cur == -Inf: lo else: cur) - ui.wheelNotches * a.grid)
+      ui.scrollConsumed = true
+    if hov and ui.pressed(MouseRight):
+      case knobAt(ui.mouse.y)
+      of 0: a.slice2D[kind] = Inf
+      of 1: a.sliceFar2D[kind] = -Inf
+      else:
+        a.ctx = CtxMenu(pos: ui.mouse, view: vi, face: -1, slice: true)
+        a.menuSys.openContext(ui.mouse)
+    if hov or active:
+      a.sliceHot = vi
+      wantCursor = ResizeUpDownCursor
+    # Drawing: what the cuts hide in the accent color, the knobs over it.
+    let (near, far) = (a.slice2D[kind], a.sliceFar2D[kind])
+    let (ny, fy) = (yOf(near), yOf(far))
+    let cx = floor(r.x + r.w / 2)
+    ui.roundedRect(rect(r.x + 1, r.y + 2, r.w, r.h), colShadow, 5)
+    ui.roundedRect(r, colPanel, 5)
+    ui.roundedBorder(r, if hov or active: colAccent else: colBorder, 5)
+    ui.rect(rect(cx - 2, y0, 4, y1 - y0), colTrack)
+    if near < Inf: ui.rect(rect(cx - 2, y0, 4, ny - y0), colAccent)
+    if far > -Inf: ui.rect(rect(cx - 2, fy, 4, y1 - fy), colAccent)
+    let (sok, slo, shi) = a.selectionBounds
+    if sok:
+      let (d0, d1) = (kind.depth(slo), kind.depth(shi))
+      let (ya, yb) = (yOf(max(d0, d1)), yOf(min(d0, d1)))
+      ui.rect(rect(cx - 7, ya - 1, 3, max(yb - ya, 0) + 2), pm(255, 70, 70, 220))
+    let hovered = if hov and not active: knobAt(ui.mouse.y) else: -1
+    let dragged = if active: (if a.sliceDrag.far: 1 else: 0) else: -1
+    # The one the mouse has drawn last, over the other.
+    let order = if dragged == 0 or hovered == 0: [1, 0] else: [0, 1]
+    for k in order:
+      let (y, cut) = if k == 0: (ny, near < Inf) else: (fy, far > -Inf)
+      let col = if k == hovered or k == dragged: colWhite elif cut: colAccent else: colTextDim
+      ui.roundedRect(rect(cx - 8, y - SliceKnobH / 2, 16, SliceKnobH), col, 3)
+    # Their positions, left of the bar, kept apart when the knobs meet.
+    var labels: seq[tuple[text: string, y: float32, cut: bool]]
+    for (k, y, d, cut) in [(0, ny, near, near < Inf), (1, fy, far, far > -Inf)]:
+      if cut or dragged == k:
+        let text = if cut: sliceLabel(kind, d) else: "No cut"
+        labels.add (text, y, cut)
+    if labels.len == 2 and labels[1].y - labels[0].y < 20:
+      let mid = (labels[0].y + labels[1].y) / 2
+      labels[0].y = mid - 10
+      labels[1].y = mid + 10
+    for l in labels:
+      let sz = ui.textSize(l.text, FontSmall) + vec2(10, 4)
+      ui.chip(l.text, vec2(r.x - 4 - sz.x / 2, l.y), pm(20, 22, 26, 225), if l.cut: colAccent else: colTextDim)
+    let (axis, sign) = kind.sliceAxis
+    let (front, back) = if kind == vkTop: ("above", "below")
+                        else: ("in front (toward " & (if sign > 0: "+" else: "-") & axis & ")", "behind")
+    if not active:
+      ui.tip(r, "Slice: the top knob, dragged down, hides what's " & front & "; the bottom one, dragged " &
+                "up, what's " & back & ". What's between them shows and takes clicks. Shift+drag moves " &
+                "a knob 4× finer, the wheel the nearer one a grid step. Right-click a knob to put it " &
+                "back, elsewhere for Reset. The red mark is the selection's depth")
+
+proc sliceTree(a: App, vi: int): MenuNode =
+  ## Right click on a 2D view's slice slider, off its knobs: Reset (both cuts).
+  result = newMenuRoot()
+  if vi notin 0 .. 3 or a.views[vi].cam.kind == vk3D: return
+  let k = a.views[vi].cam.kind
+  result.item("Reset", enabled = a.slice2D[k] < Inf or a.sliceFar2D[k] > -Inf,
+              action = proc() =
+                a.slice2D[k] = Inf
+                a.sliceFar2D[k] = -Inf)
 
 const ToolRowRight = 10'f32   ## Room after the controls, at the row's right end.
 
@@ -5018,6 +5172,33 @@ proc vecFields(a: App, id: string, x, y, w: float32, v: var Vec3,
       else: v[i] = f.float32
       result = i
 
+const
+  NumberBoxW = 96'f32   ## A number's box: fits -1000000.25.
+  NameBoxW = 220'f32    ## A name's box (a class, a sound, a script, a tag): about 25 characters.
+  BoxPad = 20'f32       ## Room around the text in a box.
+
+proc fieldBoxW(a: App, o: LevelObject, fld: ObjectField, room: float32, values: seq[string]): float32 =
+  ## How wide o's field's box is in the Properties and Classes panels: as wide
+  ## as what it takes, not all the room the row has, so the wheel over the panel
+  ## scrolls it instead of stepping numbers. A longer value (of any of values,
+  ## the selected objects' own) widens it, up to room.
+  let ui = a.ui
+  var fit = 0'f32
+  for v in values: fit = max(fit, ui.textSize(v.strip).x + BoxPad)
+  let ft = objectFieldType(o, fld.path, fld.attr)
+  result =
+    case ft.kind
+    of fkNumber: max(NumberBoxW, fit)
+    of fkPair: NumberBoxW * 2 + 2
+    of fkToggle, fkColor, fkFlags: room
+    of fkText, fkSound, fkTexture:
+      let words = boxWords(o, fld.path, fld.attr)
+      if words.len == 0: max(NameBoxW, fit)
+      else:
+        for wd in words: fit = max(fit, ui.textSize(wd).x + BoxPad)
+        max(NumberBoxW, fit)
+  result = min(result, room)
+
 proc typedField(a: App, id: string, r: Rect, objs: seq[LevelObject], fld: ObjectField,
                 uniq: seq[string]): bool =
   ## A field that takes a number, on/off or a pair of numbers (fieldtypes.nim), in r,
@@ -5150,13 +5331,15 @@ proc runDropCommand(a: App) =
   a.drop.id = ""
   if cmd != nil: cmd()
 
-proc dropShown(a: App, r: Rect, left: float32, text: var string, pick: proc(v: string)) =
+proc dropShown(a: App, r: Rect, left: float32, text: var string, pick: proc(v: string), right = 0'f32) =
   ## The open list wants drawing this frame; handles its keys (Enter takes the
-  ## highlighted row).
+  ## highlighted row). It starts under the field and grows right up to right,
+  ## then left up to left (right 0: only left, from the field's right edge).
   let ui = a.ui
   a.drop.live = true
   a.drop.anchor = r
   a.drop.left = left
+  a.drop.right = right
   a.drop.pick = pick
   let w = a.window
   # Escape ends editing (the field commits it) with the value it had, and
@@ -5195,9 +5378,10 @@ proc dropShown(a: App, r: Rect, left: float32, text: var string, pick: proc(v: s
       text = c.value
 
 proc dropField(a: App, id: string, r: Rect, left: float32, text: var string,
-               o: LevelObject, fld: ObjectField, pick: proc(v: string)) =
+               o: LevelObject, fld: ObjectField, pick: proc(v: string), right = 0'f32) =
   ## Call before the field's textField: shows the list of o's field while the
   ## field is focused and handles its keys (Enter takes the highlighted row).
+  ## left and right: as far as the list may grow (dropShown).
   let ui = a.ui
   if ui.focusId != id: return
   if a.drop.id != id:
@@ -5226,7 +5410,7 @@ proc dropField(a: App, id: string, r: Rect, left: float32, text: var string,
     # Build needs a picked recording's WAV (its channel count).
     if (a.drop.sound != nil or a.drop.soundField) and not hasSoundCache():
       a.withSounds("sounds", proc() = discard)
-  a.dropShown(r, left, text, pick)
+  a.dropShown(r, left, text, pick, right)
 
 proc followSound(a: App) =
   ## A Sound object's preview follows its Class and level, and stops once
@@ -5264,9 +5448,10 @@ proc drawFieldDrop(a: App) =
   let n = a.drop.visible.len
   let bar = n > DropRows
   let ar = a.drop.anchor
-  let w = clamp(a.drop.width + (if bar: 12 else: 0), ar.w, max(ar.w, ar.x + ar.w - a.drop.left))
+  let right = max(a.drop.right, ar.x + ar.w)
+  let w = clamp(a.drop.width + (if bar: 12 else: 0), ar.w, max(ar.w, right - a.drop.left))
   let h = max(1, min(DropRows, n)).float32 * DropRowH + 6
-  var box = rect(ar.x + ar.w - w, ar.y + ar.h + 2, w, h)
+  var box = rect(clamp(ar.x, min(a.drop.left, ar.x), right - w), ar.y + ar.h + 2, w, h)
   if box.y + box.h > ui.size.y - 4 and ar.y - h - 2 >= 0: box.y = ar.y - h - 2
   ui.popupRect = box
   if ui.popupHit:
@@ -5580,7 +5765,7 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
       y += 30
       continue
     let kw = w * 0.42
-    if a.typedField(id, rect(x + kw, y, w - kw, 26), sel, fld, uniq):
+    if a.typedField(id, rect(x + kw, y, a.fieldBoxW(sel[0], fld, w - kw, uniq), 26), sel, fld, uniq):
       let lk = rowLockKey(sel, fld)
       if lk.len > 0: a.lockLabel(id, lk, leaf, rect(x + ind, y, kw - ind, 26), if mixed: uniq.join(";") else: "")
       else:
@@ -5590,7 +5775,7 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
       continue
     let row = rect(x, y, w, 26)
     let scriptField = isScriptField(sel[0].tag, fld)
-    let fr = rect(x + kw, y, w - kw - (if scriptField: 30 else: 0), 26)
+    let fr = rect(x + kw, y, a.fieldBoxW(sel[0], fld, w - kw - (if scriptField: 30 else: 0), uniq), 26)
     if row.y + row.h <= props.y or row.y >= props.y + props.h:
       discard ui.tabStop(id, fr, edit = true)  # Out of sight: Tab still gets there.
     else:
@@ -5599,7 +5784,7 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
         a.scriptFieldButton(id & ".go", rect(fr.x + fr.w + 4, y, 26, 26), if mixed: "" else: uniq[0])
       let joined = uniq.join(";")
       if mixed: ui.tip(fr, joined)
-      a.dropField(id, fr, x, a.fieldText[key], sel[0], fld, a.pickAll(sel, fld))
+      a.dropField(id, fr, x, a.fieldText[key], sel[0], fld, a.pickAll(sel, fld), x + w)
       let ev = ui.textField(id, fr, a.fieldText[key], if mixed: joined else: "")
       # A mixed field left blank keeps each object's own value.
       if eeCommitted in ev and not (mixed and a.fieldText[key].len == 0):
@@ -5625,14 +5810,39 @@ proc drawMultiFields(a: App, sel: seq[LevelObject], props: Rect) =
   propsContent = contentH + 20
 
 proc placeAtView(a: App): Vec3 =
-  ## Where the entity browser puts new objects: the point the active view looks at.
+  ## Where the entity browser puts new objects: the point the active view
+  ## looks at; in 2D at the depth of the latest selection's far side (its
+  ## bottom in the Top view, as viewtools.onReference), moved into the view's
+  ## slice when that would hide it.
   let vi = clamp(a.activeView, 0, 3)
   let cam = a.views[vi].cam
-  if cam.kind != vk3D: return a.snapV(a.focus2D)
+  if cam.kind != vk3D:
+    let (lo, hi) = a.referenceBounds
+    let k = cam.kind
+    var p = a.snapV(a.focus2D)
+    p = p - k.axes.toViewer * (k.depth(p) - min(k.depth(lo), k.depth(hi)))
+    return p + a.intoSlice(vi, p, p)
   let b = a.views[vi].viewBody
   let hit = a.pickAt(vi, b.xy + b.wh / 2)
   if hit.kind != hkNone: return a.snapV(hit.point)
   a.snapV(cam.pos + cam.forward * 200)
+
+proc placePreset(a: App, p: Preset): LevelObject =
+  ## A click (or Enter) in the entity browser: p placed where the active view
+  ## looks (placeAtView); in 2D its box then sits on the latest selection's
+  ## far side, where a drag from the browser puts it (viewtools.onReference).
+  let vi = clamp(a.activeView, 0, 3)
+  let (lo, hi) = a.referenceBounds   # before the new object becomes the selection
+  result = a.addPreset(p, a.placeAtView)
+  if result == nil or a.views[vi].cam.kind == vk3D: return
+  let o = result
+  let q = a.onReference(vi, o, o.pos, lo, hi)
+  if q == o.pos: return
+  a.setPose(o, q, o.rot)
+  # The create step ends where the object is now (with its geometry).
+  if a.undoStack.len > 0 and o in a.undoStack[^1].objs:
+    if a.undoStack[^1].geoAfter != nil: a.undoStack[^1].geoAfter = a.geo.clone
+    a.amendLast()
 
 proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = false, credit = "",
                    asGeometry = false, inward = -1) =
@@ -6419,7 +6629,8 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
       if o.tag in LightTags and fld.path == "OSD/Enabled" and fld.attr.len == 0:
         dec shown   # The Enabled box above.
         continue
-      if a.typedField(&"prop.{key}.{o.id}", rect(x + kw, y, w - kw, 26), @[o], fld, @[fld.value]):
+      if a.typedField(&"prop.{key}.{o.id}", rect(x + kw, y, a.fieldBoxW(o, fld, w - kw, @[fld.value]), 26),
+                      @[o], fld, @[fld.value]):
         let lk = rowLockKey(@[o], fld)
         if lk.len > 0: a.lockLabel(&"prop.{key}.{o.id}", lk, leaf, rect(x + ind, y, kw - ind, 26))
         else: ui.textIn(ui.ellipsize(leaf, kw - ind - 6, FontSmall), rect(x + ind, y, kw - ind, 26), colTextDim, FontSmall)
@@ -6429,7 +6640,8 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
       let row = rect(x, y, w, 26)
       let soundClass = o.tag == "SNDG" and fld.path == "OSD/Class" and fld.attr.len == 0
       let scriptField = isScriptField(o.tag, fld)
-      let fr = rect(x + kw, y, w - kw - (if soundClass or scriptField: 30 else: 0), 26)
+      let fr = rect(x + kw, y, a.fieldBoxW(o, fld, w - kw - (if soundClass or scriptField: 30 else: 0),
+                                           @[fld.value]), 26)
       if row.y + row.h <= props.y or row.y >= props.y + props.h:
         discard ui.tabStop("prop." & key, fr, edit = true)  # Out of sight: Tab still gets there.
       else:
@@ -6463,7 +6675,7 @@ proc drawObjectsPage(a: App, r: Rect, sel: seq[LevelObject]) =
                 a.drop.id = ""
               a.fieldText[key] = vals[k]
               a.commitField(o, fld, vals[k])
-        a.dropField("prop." & key, fr, x, a.fieldText[key], o, fld, a.pickOne(o, fld))
+        a.dropField("prop." & key, fr, x, a.fieldText[key], o, fld, a.pickOne(o, fld), x + w)
         let ev = ui.textField("prop." & key, fr, a.fieldText[key])
         if eeCommitted in ev: a.commitField(o, fld, a.fieldText[key])
       if soundClass and fld.value.strip.startsWith(RecordingPrefix):
@@ -6658,7 +6870,7 @@ proc drawEntityBrowser(a: App, br: Rect) =
       elif a.browserPress[0] == i and ui.window.buttonReleased[MouseLeft]:
         a.browserPress = (-1, vec2(0, 0))
         if hov:
-          if a.addPreset(p, a.placeAtView) != nil:
+          if a.placePreset(p) != nil:
             a.say "Placed " & (if p.generic: "a new " & typeName(p.tag) else: p.label)
     y += ((ids.len + cols - 1) div cols).float32 * cellH + 4
   # A press that ended without placing anything (released elsewhere) is over.
@@ -6695,7 +6907,7 @@ proc drawEntityBrowser(a: App, br: Rect) =
           if g in a.browserOpen: a.browserOpen.excl g else: a.browserOpen.incl g
       elif a.proj != nil:
         let p = a.presets[navPreset[c]]
-        if a.addPreset(p, a.placeAtView) != nil:
+        if a.placePreset(p) != nil:
           a.say "Placed " & (if p.generic: "a new " & typeName(p.tag) else: p.label)
   ui.popClip()
   ui.scrollbar("entity.list", list, a.entityScroll, contentH)
@@ -7099,6 +7311,42 @@ proc drawClassXml(a: App, o: LevelObject, r: Rect) =
     if d.text != before: d.error = ""
   a.classXmlDrafts[key] = d
 
+type RowButton = object
+  ## A button on a Classes heading row (an event's or an action's): an icon and its words.
+  id, icon, text, tip: string
+  enabled, accent: bool   # accent: an Add, its icon and border in the accent color
+  run: proc()
+
+const RowButtonH = 24'f32
+
+proc rowButtonW(ui: Ui, b: RowButton, withText: bool): float32 =
+  if withText: 8 + 16 + 6 + ui.textSize(b.text).x + 10 else: RowButtonH + 4
+
+proc rowButton(ui: Ui, id: string, r: Rect, b: RowButton, withText: bool): bool =
+  ## Drawn as a raised, bordered button so it reads as one at a glance; without
+  ## its words (a narrow panel) the words become its tooltip's first line.
+  let hov = b.enabled and ui.hover(r)
+  if hov and ui.pressed():
+    ui.pressId = id
+    ui.consumeClick()
+  let col =
+    if hov and ui.pressId == id and ui.down(): colPressed
+    elif hov: colHover
+    else: colPanelRaised
+  ui.rect(r, col)
+  ui.border(r, if not b.enabled: colBorder elif b.accent: colAccentDim else: colCheckBorder)
+  let fg = if not b.enabled: colTextDisabled elif hov: colWhite else: colText
+  let iconCol = if b.enabled and b.accent and not hov: colAccent else: fg
+  if withText:
+    ui.icon(b.icon, vec2(r.x + 8 + 8, r.y + r.h / 2), iconCol)
+    ui.textIn(b.text, rect(r.x + 8 + 16 + 6, r.y, r.w - 8 - 16 - 6, r.h), fg)
+    ui.tip(r, b.tip)
+  else:
+    ui.icon(b.icon, r.xy + r.wh / 2, iconCol)
+    ui.tip(r, b.text & ": " & b.tip)
+  if hov and ui.window.buttonReleased[MouseLeft] and ui.pressId == id:
+    result = true
+
 proc drawClassFields(a: App, o: LevelObject, props: Rect) =
   ## The open class: what it is, then its fields under their groups.
   let ui = a.ui
@@ -7182,7 +7430,7 @@ proc drawClassFields(a: App, o: LevelObject, props: Rect) =
   var eventOp: proc() = nil   # Applied after the loops, like toggle.
   proc heading(path, name: string, depth: int) =
     ## An element's fields under its name, indented by how deep it is. Events and
-    ## their actions also get buttons, on the right of the row.
+    ## their actions also get buttons, with words, right after the name.
     y += 4
     let ind = depth.float32 * 10
     let seg = path.split('/')
@@ -7195,60 +7443,122 @@ proc drawClassFields(a: App, o: LevelObject, props: Rect) =
                elif seg.len == 2: eventDef(seg[1]).tip
                elif def != nil: def.tip & " (" & def.name & ")"
                else: ""
-    let buttons = if not eventRow: 0 elif seg.len == 1: 1 elif seg.len == 2: 2 else: 3
-    let full = rect(x - 2 + ind, y, w + 4 - ind, 20)
-    let hr = rect(full.x, y, full.w - buttons.float32 * 22, 20)
+    # The row's buttons, left to right.
+    var btns: seq[RowButton]
+    if eventRow:
+      proc addMenu(what: string): proc() =
+        # Opened after the menus' update: this release would close it at once.
+        result = proc() =
+          a.ctx = CtxMenu(pos: ui.mouse, view: -1, face: -1, classAdd: what)
+          a.ctxPending = true
+      if seg.len == 1:
+        btns.add RowButton(id: "add", icon: "plus16", text: "Add event", tip: "Add an event",
+                           enabled: true, accent: true, run: addMenu("+"))
+      else:
+        let ev = seg[1]
+        let en = o.node.eventOf(ev)
+        let act = if seg.len == 3 and en != nil: en.actionByKey(seg[2]) else: nil
+        if seg.len == 2:
+          btns.add RowButton(id: "add", icon: "plus16", text: "Add action", tip: "Add an action to this event",
+                             enabled: true, accent: true, run: addMenu(ev))
+          btns.add RowButton(id: "del", icon: "close16", text: "Remove event",
+                             tip: "Remove this event and its actions", enabled: true,
+                             run: proc() = eventOp = proc() =
+                               a.editParticleEvents(o, "Remove event " & ev, proc(n: XmlNode): int = n.removeEvent(ev)))
+        elif act != nil:
+          var at, count = 0
+          for c in en:
+            if c.kind == xnElement:
+              if c == act: at = count
+              inc count
+          if count > 1:   # The only action of its event has nowhere to move.
+            btns.add RowButton(id: "up", icon: "up16", text: "Earlier", tip: "Run it earlier", enabled: at > 0,
+                               run: proc() = eventOp = proc() =
+                                 a.editParticleEvents(o, "Move " & act.tag, proc(n: XmlNode): int = n.moveAction(ev, act, -1)))
+            btns.add RowButton(id: "down", icon: "down16", text: "Later", tip: "Run it later",
+                               enabled: at < count - 1,
+                               run: proc() = eventOp = proc() =
+                                 a.editParticleEvents(o, "Move " & act.tag, proc(n: XmlNode): int = n.moveAction(ev, act, 1)))
+          btns.add RowButton(id: "del", icon: "close16", text: "Remove action", tip: "Remove this action",
+                             enabled: true,
+                             run: proc() = eventOp = proc() =
+                               a.editParticleEvents(o, "Remove " & act.tag, proc(n: XmlNode): int = n.removeAction(ev, act)))
+    const
+      BtnGap = 6'f32
+      LabelGap = 12'f32
+      LineGap = 4'f32
+    let lineH = if btns.len > 0: RowButtonH + 2 else: 20'f32   # The name's line.
+    let fullX = x - 2 + ind
+    let fullW = w + 4 - ind
+    # The buttons follow the name, with their words. When they don't fit beside
+    # it they go on lines of their own under it; only a panel too narrow for even
+    # one button with its words gets them as icons, beside the name.
+    var labelW = ui.textSize(label, FontSmall).x
+    var withText = true
+    var rects: seq[Rect]
+    if btns.len > 0:
+      let wrapX = fullX + 18
+      var oneLine = 0'f32
+      var widest = 0'f32
+      for b in btns:
+        oneLine += ui.rowButtonW(b, true) + BtnGap
+        widest = max(widest, ui.rowButtonW(b, true))
+      if wrapX + labelW + LabelGap + oneLine - BtnGap <= fullX + fullW:
+        var bx = wrapX + labelW + LabelGap
+        for b in btns:
+          let bw = ui.rowButtonW(b, true)
+          rects.add rect(bx, y + 1, bw, RowButtonH)
+          bx += bw + BtnGap
+      elif wrapX + widest <= fullX + fullW:
+        var bx = wrapX
+        var by = y + lineH + LineGap
+        for b in btns:
+          let bw = ui.rowButtonW(b, true)
+          if bx > wrapX and bx + bw > fullX + fullW:
+            bx = wrapX
+            by += RowButtonH + LineGap
+          rects.add rect(bx, by, bw, RowButtonH)
+          bx += bw + BtnGap
+      else:
+        withText = false
+        var iconsW = 0'f32
+        for b in btns: iconsW += ui.rowButtonW(b, false) + BtnGap
+        labelW = max(0'f32, min(labelW, fullW - 18 - LabelGap - iconsW))
+        var bx = wrapX + labelW + LabelGap
+        for b in btns:
+          let bw = ui.rowButtonW(b, false)
+          rects.add rect(bx, y + 1, bw, RowButtonH)
+          bx += bw + BtnGap
+    var rowH = lineH
+    for r in rects: rowH = max(rowH, r.y + r.h + 1 - y)
+    let hr = rect(fullX, y, fullW, rowH)
     let hid = "cfold." & path & "#" & $heads
     inc heads
     let focused = ui.tabStop(hid, hr)
-    if y + 20 > list.y and y < list.y + list.h:
-      let hov = ui.hover(hr)
+    if y + rowH > list.y and y < list.y + list.h:
+      var onBtn = false
+      for r in rects:
+        if ui.hover(r): onBtn = true
+      let hov = ui.hover(hr) and not onBtn
       if hov: ui.rect(hr, colHover)
-      ui.foldArrow(not folded(path), vec2(hr.x + 9, y + 10))
-      ui.textIn(ui.ellipsize(label, hr.w - 20, FontSmall), rect(hr.x + 18, y, hr.w - 20, 20), colAccent, FontSmall)
+      ui.foldArrow(not folded(path), vec2(hr.x + 9, y + lineH / 2))
+      let besideName = rects.len > 0 and rects[0].y == y + 1
+      let lw = if besideName: labelW + 2 else: hr.w - 20
+      ui.textIn(ui.ellipsize(label, lw, FontSmall), rect(hr.x + 18, y, lw, lineH), colAccent, FontSmall)
       ui.tip(hr, (if info.len > 0: info & " · " else: path.replace("/", " / ") & " · ") &
                  "Shift+click: everything under it too")
       if hov and ui.pressed() and not searching:
         ui.consumeClick()
         toggle = path
         toggleAll = ui.window.shiftDown
-      if buttons > 0:
-        var bx = full.x + full.w - 22
-        proc button(id, icon, tip: string, enabled = true): bool =
-          result = ui.iconButton(hid & "." & id, rect(bx, y, 20, 20), icon, tip, enabled, focusable = false)
-          bx -= 22
-        proc addMenu(what: string) =
-          # Opened after the menus' update: this release would close it at once.
-          a.ctx = CtxMenu(pos: ui.mouse, view: -1, face: -1, classAdd: what)
-          a.ctxPending = true
-        if seg.len == 1:
-          if button("add", "plus16", "Add an event"): addMenu("+")
-        else:
-          let ev = seg[1]
-          let en = o.node.eventOf(ev)
-          let act = if seg.len == 3 and en != nil: en.actionByKey(seg[2]) else: nil
-          if seg.len == 2:
-            if button("del", "close16", "Remove this event and its actions"):
-              eventOp = proc() = a.editParticleEvents(o, "Remove event " & ev, proc(n: XmlNode): int = n.removeEvent(ev))
-            if button("add", "plus16", "Add an action to this event"): addMenu(ev)
-          elif act != nil:
-            if button("del", "close16", "Remove this action"):
-              eventOp = proc() = a.editParticleEvents(o, "Remove " & act.tag, proc(n: XmlNode): int = n.removeAction(ev, act))
-            var at, count = 0
-            for c in en:
-              if c.kind == xnElement:
-                if c == act: at = count
-                inc count
-            if button("down", "down16", "Run it later", at < count - 1):
-              eventOp = proc() = a.editParticleEvents(o, "Move " & act.tag, proc(n: XmlNode): int = n.moveAction(ev, act, 1))
-            if button("up", "up16", "Run it earlier", at > 0):
-              eventOp = proc() = a.editParticleEvents(o, "Move " & act.tag, proc(n: XmlNode): int = n.moveAction(ev, act, -1))
+      for i, b in btns:
+        if ui.rowButton(hid & "." & b.id, rects[i], b, withText): b.run()
     if focused:
       ui.cursorRing(hr)
       if ui.navActivate(hid) and not searching:
         toggle = path
         toggleAll = ui.window.shiftDown
-    y += 22
+    y += rowH + 2
   var openKey = ""   # Applied after the loops, like toggle.
   var openTrail: seq[string]
   if particle:
@@ -7412,7 +7722,7 @@ proc drawClassFields(a: App, o: LevelObject, props: Rect) =
     let wide = ft.kind == fkColor
     let kw = w * (if wide: 0.24 else: 0.42)
     let side = if ft.kind in {fkSound, fkTexture}: 30'f32 else: 0   # Its button, right of the field.
-    let fr = rect(x + kw, y, w - kw - side, 26)
+    let fr = rect(x + kw, y, a.fieldBoxW(o, fld, w - kw - side, @[fld.value]), 26)
     let lr = rect(x + indent, y, kw - indent, 26)
     if ft.kind == fkColor:
       if y + 26 <= list.y or y >= list.y + list.h:
@@ -7428,7 +7738,7 @@ proc drawClassFields(a: App, o: LevelObject, props: Rect) =
       discard ui.tabStop(id, fr, edit = true)  # Out of sight: Tab still gets there.
     else:
       fieldLabel(lr)
-      a.dropField(id, fr, x, a.classText[key], o, fld, a.pickOne(o, fld))
+      a.dropField(id, fr, x, a.classText[key], o, fld, a.pickOne(o, fld), x + w)
       let ev = ui.textField(id, fr, a.classText[key])
       if eeCommitted in ev: a.commitField(o, fld, a.classText[key])
       let br = rect(fr.x + fr.w + 4, y, 26, 26)
@@ -8995,7 +9305,7 @@ proc applySound(a: App, value: string, g: SoundGroup) =
 
 proc placeSound(a: App, value: string) =
   if a.proj == nil: return
-  if a.addPreset(soundPreset(value), a.placeAtView) != nil: a.say "Placed a Sound object playing " & value
+  if a.placePreset(soundPreset(value)) != nil: a.say "Placed a Sound object playing " & value
 
 proc soundTree(a: App, value: string, group: SoundGroup): MenuNode =
   ## Right click on a Sound Browser row.
@@ -9025,14 +9335,10 @@ proc drawSoundBrowser(a: App, br: Rect) =
   ## click) to listen.
   let ui = a.ui
   let importW = ui.textSize("Import").x + 20
-  let newW = ui.textSize("New ambient").x + 20
   let importR = rect(br.x + br.w - importW - 4, br.y + 2, importW, 22)
-  let newR = rect(importR.x - 4 - newW, br.y + 2, newW, 22)
   ui.sectionTitle(rect(br.x, br.y, br.w, 26),
                   ui.ellipsize("Drag into a view, or click to give the selected Sound objects",
-                               max(0'f32, newR.x - br.x - 12), FontSmall))
-  if ui.textButton("sound.new", newR, "New ambient") and a.proj != nil and not a.busy: a.newAmbientSound()
-  ui.tip(newR, "Make an ambient sound of this level's own from recordings")
+                               max(0'f32, importR.x - br.x - 12), FontSmall))
   if ui.textButton("sound.import", importR, "Import") and a.dialog == nil and a.proj != nil and not a.busy:
     a.dialog = startDialog(dkOpenFiles, "sounds", "Import sounds", a.cfg.importDir("sounds"), @SoundFormats, "Sounds")
   ui.tip(importR, "Import sound files as recordings of this level (any format ffmpeg reads)")
@@ -9706,12 +10012,19 @@ proc drawDockNode(a: App, n: DockNode) =
     let mark = ui.sk.vertexMark
     # The Overlays popover, under its button in a view header (drawn after
     # the panels: last frame's), or closed when that view isn't showing.
+    # It takes the mouse first and shows over the rest (raised below).
+    var popover = (0, 0)
     if a.overlaysOpen:
-      if a.overlaysAnchorFrame >= a.frameNo - 1: a.drawOverlays(a.overlaysAnchor)
+      if a.overlaysAnchorFrame >= a.frameNo - 1:
+        let start = ui.sk.vertexMark
+        a.drawOverlays(a.overlaysAnchor)
+        popover = (start, ui.sk.vertexMark)
       else: a.overlaysOpen = false
     a.drawToolOptions()
     a.drawToolsBar()
     a.drawPolyCount()
+    a.drawSliceBars()
+    if popover[1] > popover[0]: ui.sk.raiseVertices(popover[0], popover[1])
     a.floatSpan = (mark, ui.sk.vertexMark)
     let views = a.viewsArea
     if views.w > 0:
@@ -9915,6 +10228,9 @@ proc modifierHints(a: App): seq[seq[KeyHint]] =
   elif held == {'c', 's', 'a'}:
     mouse = @[("Dbl", "Add coplanar faces")]
     if noTool and pieces: mouse.add ("Drag", "Selected brush's face: stamp a new brush")
+  if a.sliceHot >= 0:
+    # Over a 2D view's slice slider, or dragging it: only its own gesture.
+    mouse = if held == {'s'}: @[("Drag", "Slice slider: move a knob 4× finer")] else: @[]
   if mouse.len > 0: result.add mouse
   # Keys: everything the menus bind to these modifiers.
   for (_, items) in a.menus:
@@ -11937,16 +12253,14 @@ proc soundCatalog(a: App): Catalog =
   if a.proj != nil: a.catalog.refresh(a.cfg.gameData, a.proj.dir)
   a.catalog
 
-proc freeAmbientName(a: App, source: string, plain = false): string =
+proc freeAmbientName(a: App, source: string): string =
   ## A name for a copy of source that no sound has yet: source_2, source_3...
-  ## (plain: source itself first).
   var base = ""
   for ch in source.strip:
     if ch in {'a'..'z', 'A'..'Z', '0'..'9', '_'}: base.add ch
   if base.toLowerAscii.startsWith(RecordingPrefix): base = base[RecordingPrefix.len .. ^1]
   if base.len == 0: base = "ambient"
   let taken = a.soundCatalog.soundNamesTaken
-  if plain and nameProblem(base, taken).len == 0: return base
   for n in 2 .. 999:
     let suffix = "_" & $n
     let name = base[0 ..< min(base.len, MaxAmbientName - suffix.len)] & suffix
@@ -11983,11 +12297,6 @@ proc editAmbient(a: App, name: string) =
       return
   a.say("This level has no ambient called " & name, true)
 
-proc newAmbientSound(a: App) =
-  if a.proj == nil: return
-  a.withSounds("sounds", proc() =
-    if a.proj != nil: a.openAmbientEditor(newAmbient(a.freeAmbientName("ambient", plain = true)), "", nil))
-
 proc ambientUsers(a: App, name: string): int =
   ## Objects with a field set to the ambient (Sound objects, lights, neutrals...).
   let low = name.toLowerAscii
@@ -12005,8 +12314,8 @@ const TrackHelp: array[AmbTrack, string] = [
   "Plays once when the sound stops."]
 
 proc drawAmbientEditor*(a: App) =
-  ## File > Import > New ambient sound, File > Ambient sounds, or Duplicate as new
-  ## ambient on a sound list: an ambient of this level and its sound groups (ambients.nim). Save writes the
+  ## File > Ambient sounds, Edit ambient, or Duplicate as new ambient on a
+  ## sound list: an ambient of this level and its sound groups (ambients.nim). Save writes the
   ## project's ambients.json; Build defines them in the level.
   let e = a.ambientEdit
   if e == nil: return

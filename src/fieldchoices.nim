@@ -70,6 +70,14 @@ const
     ("Neutral", 8), ("SecurityGuard", 16), ("RogueKonoko", 32), ("Switzerland", 64),
     ("SyndicateAccessory", 128)])
   TurretFlags: EnumDef = (true, @[("InitialActive", 2)])
+  PowerUpClasses = ["Ammo", "EnergyCell", "Hypo", "Shield", "Invisibility", "LSI"]
+  ParticleDisplayTypes = ["Sprite", "RotatedSprite", "Beam", "Arrow", "Flat", "OrientedContrail",
+                          "Contrail", "Discus", "Vector", "Decal", "Geometry"]
+  DetailLevels = ["Never", "Medium", "Low"]
+  EmitterAxes = ["LocalPosX", "LocalNegX", "LocalPosY", "LocalNegY", "LocalPosZ", "LocalNegZ",
+                 "WorldPosX", "WorldNegX", "WorldPosY", "WorldNegY", "WorldPosZ", "WorldNegZ",
+                 "Velocity", "ReverseVelocity", "TowardsEmitter", "AwayFromEmitter"]
+    ## An emitter's Orientation and OrientationUp (particlesim.axisChoice).
 
   ## Event elements (CONS/DOOR/TRIG OSD/Events/<type>) whose TargetId names an
   ## object: the type and its id field.
@@ -181,7 +189,8 @@ proc readProject(c: Catalog, projDir: string) =
 
 proc forgetProject*(c: Catalog) =
   ## The project's oni/ changed (imported sounds): the next refresh reads it again.
-  c.projDir = ""
+  ## nil (no sound list made yet this session): nothing read, so nothing to forget.
+  if c != nil: c.projDir = ""
 
 proc refresh*(c: Catalog, gameData, projDir: string) =
   ## Reads what changed since the last call (cheap when nothing did).
@@ -369,6 +378,50 @@ proc fieldKey(tag, path, attr: string): string =
   result = tag & " " & p
   if attr.len > 0: result.add " ." & attr
 
+const NumberSample* = "-00000000"   ## As wide as the numbers a field takes.
+
+proc boxWords*(o: LevelObject, path, attr: string): seq[string] =
+  ## What a text field's box has to fit when it takes one of a few words, or a
+  ## number: those words (NumberSample for a number). Empty for names and free
+  ## text, which can be as long as they like. Cheap: no catalog, every frame.
+  let key = fieldKey(o.tag, path, attr)
+  proc words(e: EnumDef): seq[string] = e.items.mapIt(it[0])
+  case key
+  of "CHAR OSD/Team": result = words(CharacterTeam)
+  of "CHAR OSD/Job/Type": result = words(CharacterJobType)
+  of "CHAR OSD/Alert/Initial", "CHAR OSD/Alert/Minimal", "CHAR OSD/Alert/JobStart",
+     "CHAR OSD/Alert/Investigate":
+    result = words(CharacterAlertStatus)
+  of "CHAR OSD/Pursuit/StrongUnseen", "CHAR OSD/Pursuit/WeakUnseen",
+     "CHAR OSD/Pursuit/StrongSeen", "CHAR OSD/Pursuit/WeakSeen":
+    result = words(CharacterPursuitMode)
+  of "CHAR OSD/Pursuit/Lost": result = words(CharacterPursuitLostBehavior)
+  of "PWRU OSD/Class": result = @PowerUpClasses
+  of "Particle Appearance/DisplayType": result = @ParticleDisplayTypes
+  of "Particle Options/DisableDetailLevel": result = @DetailLevels
+  of "Particle Emitters/Emitter/Orientation", "Particle Emitters/Emitter/OrientationUp": result = @EmitterAxes
+  of "LITE OSD/Animation/Mode", "SPOT OSD/Animation/Mode", "SUNL OSD/Animation/Mode":
+    result = @["Off", "Pulse", "Flicker"]
+  of "LITE OSD/Animation/Interpolation", "SPOT OSD/Animation/Interpolation",
+     "SUNL OSD/Animation/Interpolation":
+    result = @["Smooth", "Linear", "Step"]
+  of "LITE OSD/Animation/SoundKind", "SPOT OSD/Animation/SoundKind": result = @LightSoundKinds
+  of "PATR OSD/Points/MovementMode .Mode": result = words(PatrolPathMovementMode)
+  of "PATR OSD/Points/LockFacing .Facing": result = words(PatrolPathFacing)
+  of "PATR OSD/Points/IgnorePlayer .Value": result = @["Yes", "No"]
+  of "CHAR OSD/Job/PatrolPathId", "CHAR OSD/Behaviors/CombatId", "CHAR OSD/Behaviors/MeleeId",
+     "CHAR OSD/Behaviors/NeutralId", "CHAR OSD/AmmoPercentage", "TRGV OSD/ParentId",
+     "WEAP RespawnTime", "PWRU RespawnTime":
+    result = @[NumberSample]
+  else:
+    let idField = ScriptIdFields.getOrDefault(o.tag)
+    if (o.tag == ParticleTag and eventParam(path) in {pkEmitter, pkAction, pkBool, pkCoordFrame,
+          pkFalloff, pkOrient, pkDirection, pkModifier, pkDamage}) or
+       (o.tag == "PATR" and key.startsWith("PATR OSD/Points/") and attr == "FlagId") or
+       (o.tag in ["CONS", "DOOR", "TRIG"] and key.contains(" OSD/Events/") and attr == "TargetId") or
+       (idField.len > 0 and attr.len == 0 and key == o.tag & " " & idField):
+      result = @[NumberSample]
+
 proc choices*(c: Catalog, o: LevelObject, path, attr, value: string,
               objs: seq[LevelObject], presets: seq[Preset]): seq[Choice] =
   ## Values the game accepts for o's field (path, attr), most useful first.
@@ -424,13 +477,12 @@ proc choices*(c: Catalog, o: LevelObject, path, attr, value: string,
   of "TURR OSD/TargetedTeams", "TRGV OSD/Teams": result = enumChoices(TurretTargetTeams)
   of "WEAP OSD/Class": result = nameChoices(c.names("ONWC"))
   of "PWRU OSD/Class":
-    result = nameChoices(@["Ammo", "EnergyCell", "Hypo", "Shield", "Invisibility", "LSI"])
+    result = nameChoices(@PowerUpClasses)
   of "PART OSD/Class": result = nameChoices(c.names("BINA", prefix = "3RAP"))
   of "PART OSD/Flags": result = enumChoices(ParticleFlags)
   of "Particle Appearance/DisplayType":
-    result = nameChoices(@["Sprite", "RotatedSprite", "Beam", "Arrow", "Flat", "OrientedContrail",
-                           "Contrail", "Discus", "Vector", "Decal", "Geometry"])
-  of "Particle Options/DisableDetailLevel": result = nameChoices(@["Never", "Medium", "Low"])
+    result = nameChoices(@ParticleDisplayTypes)
+  of "Particle Options/DisableDetailLevel": result = nameChoices(@DetailLevels)
   of "Particle Appearance/TexGeom":
     # Geometry particles name a model.
     let geometry = o.node.xpath("Appearance/DisplayType").str.strip == "Geometry"

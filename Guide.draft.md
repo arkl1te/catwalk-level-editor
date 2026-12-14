@@ -38,6 +38,25 @@ changed later in View > Settings > General.
   cut short with "…" when the view is narrow (hover it for all of it).
 - **Map views:** 1–4 panes (View menu, or the pane layouts dropdown at the right end of a
   view header), in the **Viewport** panel. The 2D views share zoom and pan.
+- **Slices:** the Top, Front and Side views each have a slider down their right edge, with
+  two knobs. Drag the top one down and the view hides what lies in front of it: above that
+  height in Top, nearer than that depth in Front and Side. Drag the bottom one up and it
+  hides what lies behind it, so only the stretch between the two shows: one floor, one
+  room's depth. Each knob's label says where it is (e.g. Y 48, Z 64, X -100). What's
+  hidden can't be clicked in that view either, so what's behind something can be seen and
+  picked: the floor under a ceiling, a brush's bottom corners under its top ones with the
+  vertex tool. Faces and boxes going through a knob's depth show where it cuts them. A
+  knob follows the mouse, on the grid while snapping, never past the other one; hold Shift
+  to move it 4× finer. A click elsewhere on the slider brings the nearer knob there, and
+  the wheel moves that one a grid step. Right-click a knob to put it back at its end;
+  right-click elsewhere on the slider for **Reset**, which puts both back (so does a
+  double-click). It runs over the level's depth; the red mark beside it is the
+  selection's. While it's hovered or dragged, the other 2D views show where its knobs cut.
+  A selection it hides whole shows no handles or size in that view. A brush drawn, an
+  object placed or a paste in a sliced view, at a depth the slice would hide all of, goes
+  just inside the slice instead. Focus camera on selection (.) moves a knob that hides the
+  whole selection until it shows. Each view kind keeps its own slice; a level opens with
+  none.
 - **View header:** each view has buttons for Realtime preview (right-click it to choose
   what it plays: animated lighting, Sound objects, level music, particles and fog),
   **Gizmos** (object boxes,
@@ -440,7 +459,8 @@ Click one to give it to the selected Sound objects (the current one is highlight
 play button or a double-click listens to it (again stops it). Right-click a sound to
 play it, give it to the selected Sound objects, place a Sound object, copy its name, or
 duplicate it as a new ambient of your own (**Edit ambient...** for yours). **Import**
-and **New ambient** are File > Import's Sounds... and New ambient sound....
+is File > Import > Sounds...: pick sound files, and each becomes a recording that every
+sound field lists.
 
 ### Scripts
 
@@ -588,9 +608,9 @@ search field. **Listen** plays the copy as it stands. **Save** adds it to the le
 puts it in the field you opened the list from.
 
 Your ambients are marked "this level's ambient" in sound lists. Right-click one and pick
-**Edit ambient...**, or use **File > Ambient sounds**, to change or delete it. **File >
-Import > New ambient sound...** starts one from scratch. They're kept in the project's `ambients.json`, and Build defines
-them in the level, so they need Arklite in the game.
+**Edit ambient...**, or use **File > Ambient sounds**, to change or delete it. They're
+kept in the project's `ambients.json`, and Build defines them in the level, so they need
+Arklite in the game.
 
 ## Fog
 
@@ -763,12 +783,14 @@ no tool active:
 | Ctrl+drag | Paint select (Ctrl+Shift, with no face selected: faces; started on a decal, only decals join) |
 | Shift+drag with faces selected | Paint more faces into the selection |
 | Ctrl+Shift+drag with faces selected | Cut them in two with a line parallel to the edge nearest the mouse, through every selected face the line crosses; dragged out past the edge instead, it adds a new face on the same plane, its texture running on, and so does every other selected face's open edge at the same distance. The piece stops being a brush: its faces stay separate, but CSG and removing corners no longer work on it. With Multisurface snapping on (tool bar, Edit menu), the line snaps to another selected face's parallel edge when it comes within 10 pixels of it, shown in cyan |
-| Drag with nothing selected | Draw a brush in the chosen shape. 2D: its depth comes from the last selection. 3D: on the surface under the mouse, one grid step high; Alt changes the height, Shift makes it square, Shift+Alt a cube. |
+| Drag with nothing selected | Draw a brush in the chosen shape. 2D: its depth comes from the last selection (just inside the view's slice when that would hide all of it). 3D: on the surface under the mouse, one grid step high; Alt changes the height, Shift makes it square, Shift+Alt a cube. |
 | Shift+drag a selected brush's face | Extrude it, along with the other selected brushes' faces on the same plane (Ctrl: split off a new brush, Alt: move the face, Ctrl+Alt: stamp a new brush) |
 | Drag a volume's face handle | Resize a sound or trigger volume (a trigger volume turns with its object) |
 | Right click | View menu: create objects there, select all of a type, select faces with the same properties, reveal a texture, Separate, hide, isolate |
 | Ctrl+wheel (3D) | Select the next thing behind / in front |
 | Ctrl+Alt+wheel | Grid size |
+| Drag a slice slider knob (right edge of the Top, Front and Side views, any tool) | Slice the view: the top knob hides what's in front of it, the bottom knob what's behind it; what's hidden takes no clicks (Shift: 4× finer; click elsewhere on the slider: the nearer knob comes there; wheel: the nearer knob a grid step) |
+| Right-click a slice slider | On a knob: put it back at its end; elsewhere: a menu with Reset (both knobs, as a double-click) |
 
 **Separate** (right-click menu, Edit): selected pieces fall apart into one piece per face;
 selected faces leave their piece together as one new piece. Those pieces stop being
@@ -826,7 +848,7 @@ Keys:
 | Edit | Objects are edited as XML. Geometry is edited in Catwalk's own model. Furniture, doors, consoles, turrets and triggers own their geometry, which moves, duplicates and deletes with them. |
 | Build (F7) | Objects are compiled with `OniSplit -create`. If the geometry changed, Catwalk writes it as `.dae` files grouped by flags and script id, plus a level XML; `OniSplit -create:level` rebuilds the environment (collision, octree, AI rooms); Catwalk then puts the object links back into the binary. The game's own textures are left out (Arklite loads them from the player's game). Everything is packed into `AE/GameDataFolder/CustomLevels/<project>/`. |
 | Build, empty level | `OniSplit -create:level` makes the whole level from `geometry.json`: environment, ONLV and the textures used. AI rooms are generated, one per walkable floor face. Objects are compiled as above. It is packed as `level50_Final.dat` (Custom Game mounts it under a free number). |
-| Play (F5) | Build, then start the game (Oni.exe through Wine, with `-noswitch -debugfiles`, or your script) with `ARKLITE_AUTOSTART=<project>`, `ARKLITE_SAVEPOINT=<n>` and, with a spawn point chosen, `ARKLITE_SPAWN=<object id>`. Its output goes to the project's `build/game.log`. |
+| Play (F5) | Build, then start the game (Oni.exe through Wine, with `-noswitch -debugfiles`, or your script) with `ARKLITE_AUTOSTART=<project>`, `ARKLITE_SAVEPOINT=<n>`, `ARKLITE_DEBUG_KEYS=1` and, with a spawn point chosen, `ARKLITE_SPAWN=<object id>`. Its output goes to the project's `build/game.log`. |
 
 Starting at a save point uses the map's own saved game for that save point, made
 when you reached it while playing the map, or else your saved game from the original
@@ -843,6 +865,18 @@ right-click a player placement (a character with the IsPlayer flag) and choose
 that placement instead of the one Arklite picks at random on a map with two or more.
 Only the first spawn of each load goes there: respawns pick as usual, and a save point's
 script can still move her.
+
+While a level started with Play runs, played alone, these keys help you get around it:
+
+| Key | What |
+|---|---|
+| PageDown / PageUp | Konoko goes to the next / previous player placement (in the Spawn dropdown's order), facing its way. The first press goes on from the placement nearest her |
+| V | Fly: the movement keys take her where the camera looks, jump and crouch straight up and down, the walk key slowly. Walls, floors and ceilings stop her |
+| Shift+V | Fly through everything |
+| The same key again | She lands: she falls from where she is, unhurt. V and Shift+V switch between the two |
+
+A line at the top of the screen shows the mode, and the placement she went to. A movement
+key you hold as she starts flying waits until you let it go.
 
 ## Logs and crash reports
 

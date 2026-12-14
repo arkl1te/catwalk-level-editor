@@ -169,6 +169,8 @@ proc frame(a: App) =
   a.drawAmbientEditor()
   a.drawToolbar()
   a.floatSpan = (0, 0)
+  a.sliceHot = -1                       # drawSliceBars sets them again, with the views
+  a.polyCountRect = rect(0, 0, 0, 0)
   if a.proj == nil:
     a.drawWelcome(rect(0, top, usz.x, mainH))
   else:
@@ -339,7 +341,7 @@ proc main() =
   let forceMcp = "--mcp-server" in args
   args.keepItIf(it != "--mcp-server")
   let a = App(cfg: loadConfig(), mcpForced: forceMcp, gridIndex: GridKeyBase + 3, snap: true, multiSnap: true, clipAtEnd: true, showGrid: true,
-              hoverView: -1, maximized: -1, layout: pl1, previewParts: {ppLights, ppSounds, ppParticles, ppFog},
+              hoverView: -1, maximized: -1, slice2D: NoSlices, sliceFar2D: NoFarSlices, sliceHot: -1, sliceClick: (0.0, -1, 0'f32), layout: pl1, previewParts: {ppLights, ppSounds, ppParticles, ppFog},
               previewSoundVolume: 1, previewMusicVolume: 1, dock: defaultDock(), toolBarColumns: ToolBarMaxCols, toolBarButton: ToolBarDefaultButton,
               opts: ViewOptions(mode: rmDynamicLight, models: true, sky: true), showDirections: true, showGizmos: true,
               showEditorOnly: true, notesRange: DefaultNotesRange, editorOnlyParts: {EditorOnlyPart.low .. EditorOnlyPart.high}, lastTime: epochTime(), zoom2D: 0.5, flySpeed: StartFlySpeed, texThumb: DefaultTexThumb, entityPreview: 0.75, newTexLevel: 1, soundOpen: {SoundGroup.sgLoop}, codeFontSize: DefaultCodeFontSize, scriptSoundVolume: 1.0,

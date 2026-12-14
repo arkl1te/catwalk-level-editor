@@ -1,5 +1,5 @@
-## The project's own ambient sounds (File > Import > New ambient sound, File > Ambient
-## sounds, or "Duplicate as new ambient..." on a sound list): each is an OSBD ambient with its own sound
+## The project's own ambient sounds ("Duplicate as new ambient..." on a sound list, edited
+## from File > Ambient sounds or "Edit ambient..."): each is an OSBD ambient with its own sound
 ## groups, kept in the project's ambients.json. Build writes them as OSBD
 ## <name>.amb and <name>_<track>.grp (Arklite links a level's ambients to their
 ## groups, as for rec_ sounds). A group's permutations name SNDD recordings: level

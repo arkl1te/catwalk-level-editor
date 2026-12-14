@@ -191,6 +191,11 @@ type
     akEnableBelow = "EnableBelow", akEnableNow = "EnableNow", akDisableNow = "DisableNow",
     akStopIfSlow = "StopIfSlow"
 
+const NotIfStopped = {akMoveLine, akMoveGravity, akMoveSpiral, akMoveResistance, akMoveDrift,
+                      akSetVelocity, akSpiralTangent, akKillBeyondPoint}
+  ## What the game skips once a particle is stopped (P3cActionTemplate_NotIfStopped).
+
+type
   Action = object
     kind: ActKind
     idx: int                     ## Index in the class's whole action list.
@@ -565,7 +570,9 @@ type
     life: float32                ## Seconds left; 0 = no limit.
     fade, fadeTime: float32      ## Fading out when fadeTime > 0.
     hidden, dead, dying, orientToVel: bool
-    snapped: bool                ## A decal moved onto the surface behind it (sprites).
+    stopped: bool                ## StickToWall or a slow Bounce stopped it (P3cParticleFlag_Stopped):
+                                 ## no more moves, KillBeyondPoint or wall checks.
+    snapped: bool               ## A decal moved onto the surface behind it (sprites).
     wallless: bool               ## ...or with none in reach: the game makes no decal (EPrNewDecal).
     looked: bool                 ## A decal's look was rolled: P3rCreateDecal reads Scale, YScale,
     lookScale: Vec2              ## Alpha and Tint once, when it makes the decal, and the decal keeps
@@ -882,6 +889,7 @@ proc run(s: ParticleSim, p: Particle, ev: int): bool =
   for a in p.cls.events[ev]:
     if p.dead: return true
     if ev == evUpdate and p.disabled[a.idx]: continue
+    if p.stopped and a.kind in NotIfStopped: continue
     template tgt(i: int): untyped = p.vars[a.tgt[i]]
     template hasTgt(i: int): bool = a.tgt.len > i and a.tgt[i] >= 0 and a.tgt[i] < p.vars.len
     case a.kind
@@ -1063,12 +1071,15 @@ proc run(s: ParticleSim, p: Particle, ev: int): bool =
       if p.hit:
         p.pos = p.hitPos
         p.vel = vec3(0, 0, 0)
+        if p.cls.hasVelocity: p.stopped = true
     of akBounce:
       if p.hit:
         let n = p.hitNrm
         p.vel = (p.vel - n * 2 * dot(p.vel, n)) * s.f(a.p[0], p, 1)
         p.pos = p.hitPos + n * 0.05
-        if p.vel.length < 1: p.vel = vec3(0, 0, 0)
+        if p.vel.length < 1:
+          p.vel = vec3(0, 0, 0)
+          p.stopped = true
     of akChop:
       s.kill(p)
       return true
@@ -1142,7 +1153,7 @@ proc tick(s: ParticleSim, p: Particle) =
     if s.run(p, evBrokenLink): return
   if p.orientToVel and p.cls.hasOrientation and p.cls.hasVelocity and p.vel.length > 1e-6:
     p.ax = frame(p.vel, p.ax[2])
-  if p.cls.collideWalls and p.cls.hasVelocity and (p.pos - p.prev).length > 1e-5:
+  if p.cls.collideWalls and p.cls.hasVelocity and not p.stopped and (p.pos - p.prev).length > 1e-5:
     let (hit, at, n) = s.firstHit(p.prev, p.pos)
     if hit:
       p.hit = true

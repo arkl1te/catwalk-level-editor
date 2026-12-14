@@ -71,10 +71,16 @@ proc toPlane*(kind: ViewKind, p: Vec3): Vec2 =
   let a = kind.axes
   vec2(p.dot(a.right), p.dot(a.up))
 
+proc depth*(kind: ViewKind, p: Vec3): float32 =
+  ## How far toward the viewer of a 2D view p lies (its slice's cuts are depths).
+  p.dot(kind.axes.toViewer)
+
 const
   Depth2D = 100000'f32
   DefaultNear3D* = 2'f32   ## Oni's own near plane (ONcMotoko_NearPlane).
   Far3D* = 40000'f32
+  SliceGap* = 0.01'f32     ## What lies this little outside a 2D view's slice still
+                           ## shows: a floor right on one of its cuts stays.
 
 var near3D* = DefaultNear3D   ## The 3D views' near clip (Overlays > Camera, cfg.nearClip).
 

@@ -16,6 +16,10 @@ import ambients, credits
 
 const
   GridSizes* = [0.125'f32, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256]
+  NoSlices*: array[ViewKind, float32] = [vk3D: Inf.float32, vkTop: Inf.float32,
+                                         vkFront: Inf.float32, vkSide: Inf.float32]
+  NoFarSlices*: array[ViewKind, float32] = [vk3D: -Inf.float32, vkTop: -Inf.float32,
+                                            vkFront: -Inf.float32, vkSide: -Inf.float32]
   GridKeyBase* = 3                  ## GridSizes index that number key 2 selects (grid 1); keys 2–9 = grid 1–128.
   GridHalfIndex* = GridKeyBase - 1  ## Grid 0.5, selected by key 1.
   MinFlySpeed* = 1'f32
@@ -126,6 +130,7 @@ type
     editorOnly*: bool                  ## Opened on a view's Editor-only button.
     photo*: bool                       ## Opened on a 3D view's Take Photo button.
     bake*: bool                        ## Opened on a view's Bake Light button.
+    slice*: bool                       ## Opened on a view's slice slider, off its knobs.
     panes*: bool                       ## Opened on a view's pane layouts button.
     classAdd*: string                  ## Opened on a class's + button: "+" for an event, else the event an action goes in.
     classParentsOf*: string            ## Opened on a breadcrumb: the class whose other parents it lists.
@@ -223,6 +228,9 @@ type
     texHold*: TexHold                  ## Move / rotate / scale with UV lock off.
     placed*: LevelObject               ## Entity browser drag: the new object.
     preset*: Preset                    ## Entity browser drag: what it places.
+    placeRef*: (Vec3, Vec3)            ## ...in a 2D view, on this box's far side: the latest
+                                       ## selection's bounds when the drag began (taken then: the
+                                       ## new object is the selection while it's dragged).
     paintDecals*: bool                 ## Paint selection that started on a decal: only decals join.
     placeTurn*: float32                ## ...a decal's turn about its normal (degrees), set with Alt.
     placeHeld*: bool                   ## ...Alt is down: the decal stays at placeAt and turns.
@@ -415,6 +423,7 @@ type
     width*: float32                 ## Widest value and note.
     anchor*: Rect                   ## The field.
     left*: float32                  ## How far left the list may grow (the field row's start).
+    right*: float32                 ## How far right it may grow (the panel's edge; 0: the field's).
     pick*: proc(v: string)          ## Commits a picked value.
     sound*: LevelObject             ## A Sound object's Class: rows get a preview button.
     soundField*: bool               ## A class's sound: the same, played at full volume.
@@ -423,8 +432,8 @@ type
     command*: proc()                ## Runs its command row (Import sound...).
 
   AmbientEdit* = ref object
-    ## The ambient sound editor (File > Import > New ambient sound, File > Ambient sounds,
-    ## or Duplicate as new ambient).
+    ## The ambient sound editor (Duplicate as new ambient, Edit ambient or File > Ambient
+    ## sounds).
     amb*: CustomAmbient
     original*: string               ## The project's ambient being edited ("" = a new one).
     track*: AmbTrack                ## The track whose sounds show.
@@ -526,6 +535,19 @@ type
     maximized*: int
     focus2D*: Vec3                  ## Linked 2D views: shared point and zoom.
     zoom2D*: float32
+    slice2D*: array[ViewKind, float32]  ## Each 2D view kind's slice (the slider at its right
+                                    ## edge, its top knob): the depth (camera.depth) past
+                                    ## which, toward the viewer, nothing shows or takes
+                                    ## clicks; Inf = none. Not kept: a level opens with none.
+    sliceFar2D*: array[ViewKind, float32]  ## ...and its far cut (the bottom knob): nothing
+                                    ## farther than this depth shows; -Inf = none.
+    sliceHot*: int                  ## The view whose slice slider the mouse is over or drags, else -1.
+    sliceDrag*: tuple[far: bool, y, lastY: float32]  ## Dragging a slice slider's knob: which
+                                    ## one, where it is on the bar as the mouse moved it so
+                                    ## far (Shift moves it a quarter as far), the mouse's last height.
+    sliceClick*: tuple[time: float, view: int, y: float32]  ## The last press on a slider (a
+                                    ## second one there soon after shows everything).
+    polyCountRect*: Rect            ## Where the poly count was drawn this frame (empty: not shown).
     flySpeed*: float32              ## 3D fly speed (units/s); wheel changes it while flying.
     winPos*, winSize*: IVec2        ## Window outer corner and content size when not maximized
     winMaximized*: bool             ## (winSize 0 = none saved yet).
@@ -3085,6 +3107,8 @@ proc loadProject*(a: App, p: Project) =
   a.clearSelection()
   a.groups.setLen 0
   a.openGroups.setLen 0
+  a.slice2D = NoSlices
+  a.sliceFar2D = NoFarSlices
   a.selRecorded = SelState(lastFace: -1)
   a.selSeenPush = a.pushCount
   a.densities.clear()
@@ -3570,6 +3594,8 @@ proc updateCamAnim*(a: App) =
   (an.shownFocus, an.shownZoom) = (a.focus2D, a.zoom2D)
   if raw >= 1: an.on = false
 
+proc sliceRange*(a: App, kind: ViewKind): (float32, float32)
+
 proc frameSelection*(a: App, extra: seq[Vec3] = @[]) =
   ## Frames the selection, and the points extra with it (places with no object).
   var (ok, lo, hi) = a.selectionBounds
@@ -3580,6 +3606,27 @@ proc frameSelection*(a: App, extra: seq[Vec3] = @[]) =
   if not ok:
     a.animateCameras(proc() = a.frameAll())
     return
+  # A 2D view's slice that hides all of it moves until all of it shows: the
+  # near cut out to its near side, or the far cut back to its far side (a
+  # cut left at the level's end is gone, as the slider has it).
+  var moved: seq[string]
+  for k in vkTop .. vkSide:
+    let (c, f) = (a.slice2D[k], a.sliceFar2D[k])
+    let (d0, d1) = (k.depth(lo), k.depth(hi))
+    let (nearSide, farSide) = (max(d0, d1), min(d0, d1))
+    if farSide > c + SliceGap:
+      var d = nearSide
+      if a.snap: d = ceil(d / a.grid - 1e-4) * a.grid
+      a.slice2D[k] = if d >= a.sliceRange(k)[1] - 1e-4: Inf.float32 else: d
+    elif nearSide < f - SliceGap:
+      var d = farSide
+      if a.snap: d = floor(d / a.grid + 1e-4) * a.grid
+      a.sliceFar2D[k] = if d <= a.sliceRange(k)[0] + 1e-4: -Inf.float32 else: d
+    else: continue
+    moved.add ($k).split(' ')[0]
+  if moved.len > 0:
+    a.say "Moved the " & moved.join(" and ") & (if moved.len > 1: " views' slices" else: " view's slice") &
+          " so the selection shows"
   let (pos, yaw, pitch) = a.focusView(lo, hi, extra)
   a.animateCameras(proc() =
     a.frameBox(lo, hi)
@@ -3607,19 +3654,130 @@ proc viewRay*(a: App, vi: int, mouse: Vec2): Ray =
   let b = a.views[vi].viewBody
   a.views[vi].cam.ray(mouse.x - b.x, mouse.y - b.y, b.w, b.h)
 
+# --- 2D view slices ---------------------------------------------------------------------------
+# A Top, Front or Side view can be sliced (the slider at its right edge, two
+# knobs): what lies in front of its near cut (toward the viewer) or behind its
+# far cut isn't drawn there and can't be clicked there, so what's behind
+# something, or between two depths, can be seen and picked. The 3D views
+# never slice.
+
+proc sliceCut*(a: App, vi: int): float32 =
+  ## View vi's near cut as a depth (camera.depth), Inf when it has none.
+  let k = a.views[vi].cam.kind
+  if k == vk3D: Inf.float32 else: a.slice2D[k]
+
+proc sliceFarCut*(a: App, vi: int): float32 =
+  ## View vi's far cut, -Inf when it has none.
+  let k = a.views[vi].cam.kind
+  if k == vk3D: -Inf.float32 else: a.sliceFar2D[k]
+
+proc isSliced*(a: App, vi: int): bool = a.sliceCut(vi) < Inf or a.sliceFarCut(vi) > -Inf
+
+proc slicedBox*(a: App, vi: int, lo, hi: Vec3): bool =
+  ## All of the box lo..hi (or the segment between two points, given as their
+  ## corner-wise min and max) lies outside view vi's slice: in front of its
+  ## near cut or behind its far cut. (A 2D view looks along a world axis, so
+  ## lo and hi hold the nearest and farthest depth.)
+  if not a.isSliced(vi): return false
+  let k = a.views[vi].cam.kind
+  let (d0, d1) = (k.depth(lo), k.depth(hi))
+  min(d0, d1) > a.sliceCut(vi) + SliceGap or max(d0, d1) < a.sliceFarCut(vi) - SliceGap
+
+proc sliced*(a: App, vi: int, p: Vec3): bool =
+  ## p lies outside view vi's slice: hidden there.
+  a.slicedBox(vi, p, p)
+
+proc slicedSeg*(a: App, vi: int, p, q: Vec3): bool =
+  ## The segment p..q lies wholly outside view vi's slice (none of it shows).
+  a.slicedBox(vi, min(p, q), max(p, q))
+
+proc pickRay*(a: App, vi: int, mouse: Vec2): Ray =
+  ## viewRay for what a click hits: in a view with a near cut it starts on
+  ## the cut, so what's in front of it lies behind the ray and nothing hits
+  ## it; hits past pickFar are behind the far cut. (Drags keep viewRay: a ray
+  ## from the cut would miss planes in front of it.)
+  result = a.viewRay(vi, mouse)
+  let c = a.sliceCut(vi)
+  if c < Inf:
+    let t = a.views[vi].cam.kind.axes.toViewer
+    result.origin = result.origin - t * (result.origin.dot(t) - (c + SliceGap))
+
+proc pickFar*(a: App, vi: int, r: Ray): float32 =
+  ## How far along pick ray r (pickRay, which runs away from the viewer)
+  ## view vi's far cut lies: farther hits are hidden. Inf without one.
+  let f = a.sliceFarCut(vi)
+  if f == -Inf: return Inf.float32
+  a.views[vi].cam.kind.depth(r.origin) - (f - SliceGap)
+
+proc intoSlice*(a: App, vi: int, lo, hi: Vec3): Vec3 =
+  ## How far to move something new whose box is lo..hi (a point: lo = hi),
+  ## made in view vi at a depth taken from elsewhere (the latest selection),
+  ## so the view's slice doesn't hide all of it: nothing unless all of it lies
+  ## outside the slice; then along the view until it ends on the near cut
+  ## (from in front) or starts on the far cut (from behind), in whole grid
+  ## steps while snapping.
+  if not a.slicedBox(vi, lo, hi): return
+  let k = a.views[vi].cam.kind
+  let (d0, d1) = (k.depth(lo), k.depth(hi))
+  let inFront = min(d0, d1) > a.slice2D[k] + SliceGap
+  var s = if inFront: max(d0, d1) - a.slice2D[k] else: a.sliceFar2D[k] - min(d0, d1)
+  if a.snap: s = ceil(s / a.grid - 1e-4) * a.grid
+  k.axes.toViewer * (if inFront: -s else: s)
+
+proc objSliced*(a: App, vi: int, o: LevelObject): bool =
+  ## Object o lies wholly outside view vi's slice (by what clicks hit).
+  if not a.isSliced(vi): return false
+  let (lo, hi) = if o.isDecal: a.decalBounds(o) else: o.pickBox
+  a.slicedBox(vi, lo, hi)
+
+var levelBoxMemo: tuple[geo: Geometry, version: int, stamp: (int, int, int, int, pointer),
+                        ok: bool, lo, hi: Vec3]
+
+proc levelBox*(a: App): (bool, Vec3, Vec3) =
+  ## The box around the level's faces and objects (what the slice sliders
+  ## span), worked out again only once either changes.
+  let stamp = (a.pushCount, a.undoStack.len, a.redoStack.len, a.objects.len, cast[pointer](a.proj))
+  let version = if a.geo != nil: a.geo.version else: -1
+  template m: untyped = levelBoxMemo
+  if m.geo == a.geo and m.version == version and m.stamp == stamp: return (m.ok, m.lo, m.hi)
+  var (lo, hi) = if a.geo != nil: a.geo.bounds else: (vec3(Inf.float32), vec3(-Inf.float32))
+  for o in a.objects:
+    let (l, h) = o.pickBox
+    lo = min(lo, l)
+    hi = max(hi, h)
+  levelBoxMemo = (a.geo, version, stamp, lo.x <= hi.x, lo, hi)
+  (lo.x <= hi.x, lo, hi)
+
+proc sliceRange*(a: App, kind: ViewKind): (float32, float32) =
+  ## The depths a 2D view's slice slider runs over: the level's, nearest the
+  ## viewer at its top (no slice there).
+  let (ok, lo, hi) = a.levelBox
+  if not ok: return (-256'f32, 256'f32)
+  let (d0, d1) = (kind.depth(lo), kind.depth(hi))
+  result = (min(d0, d1), max(d0, d1))
+  if result[1] - result[0] < 1: result = (result[0] - 8, result[1] + 8)
+
+proc selectionSliced*(a: App, vi: int): bool =
+  ## The whole selection lies outside view vi's slice: its handles, size
+  ## and outlines don't show there either.
+  if not a.isSliced(vi): return false
+  let (ok, lo, hi) = a.selectionBounds
+  ok and a.slicedBox(vi, lo, hi)
+
 proc pickAt*(a: App, vi: int, mouse: Vec2, geometryToo = true): Hit =
-  ## Nearest object or geometry face under the mouse. Faces owned by an object
-  ## pick the object.
-  let r = a.viewRay(vi, mouse)
+  ## Nearest object or geometry face under the mouse (between a 2D view's
+  ## slice's cuts). Faces owned by an object pick the object.
+  let r = a.pickRay(vi, mouse)
+  let far = a.pickFar(vi, r)
   result = Hit(kind: hkNone, t: Inf.float32, face: -1)
   for o in a.objects:
     if not a.viewPickable(o): continue
     let t = if o.isDecal: a.decalPickRay(o, r, thick = a.views[vi].cam.kind != vk3D) else: o.pickRay(r)
-    if t >= 0 and t < result.t:
+    if t >= 0 and t <= far and t < result.t:
       result = Hit(kind: hkObject, obj: o, t: t, face: -1)
   if geometryToo and a.geometryVisible:
     let (fi, t) = a.geo.pickFace(r, a.facePickable(vi, r))
-    if fi >= 0 and t < result.t:
+    if fi >= 0 and t <= far and t < result.t:
       let owner = a.ownerOf(a.geo.faces[fi].objectId)
       if owner != nil:
         if a.pickable(owner): result = Hit(kind: hkObject, obj: owner, t: t, face: fi)

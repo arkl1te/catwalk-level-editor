@@ -74,6 +74,7 @@ type
     uLevelSolid, uLevelViewRight, uLevelViewUp, uLevelCamPos: GLint
     uLevelNormalPass, uLevelObjectId, uLevelNormals, uLevelNormOrigin, uLevelNormPixel: GLint
     uLevelNormStep, uLevelCurvature, uModelSpace, uModelMat: GLint
+    uModelDraw, uLevelClip, uFlatClip: GLint   ## Models' world matrix for the 2D slices; the slices' planes.
     uOniLit, uNormalMat, uOniDir, uOniColor, uOniAmbient: GLint
     uFlatMvp: GLint
     layers: array[Layer, MeshLayer]
@@ -94,6 +95,10 @@ type
     overlayTris*: seq[FlatVert]    ## Fills drawn on top (tool feedback), under overlayLines.
     overlayLines*: seq[FlatVert]   ## Drawn on top (selection outlines, tool feedback).
     gridLines*: seq[FlatVert]      ## Per 2D view, as triangles (lines with a width); drawn behind everything.
+    capGeo: Geometry               ## A sliced 2D view's caps (drawView): the geometry setGeometry
+    capFaces: array[3, seq[int]]   ## uploaded and its faces as drawn (shown, Invisible, markers),
+    capGen: int                    ## bumped with each upload,
+    capCache: array[ViewKind, tuple[gen: int, near, far: float32, lines: array[3, seq[FlatVert]]]]  ## and the caps.
     fullbright: bool               ## Vertex colors ignored (set per view from its RenderMode).
     decalsUnlit: bool              ## Decals drawn without their walls' light (ViewOptions, per view).
     showTint: bool                 ## With fullbright: faces in their tint instead of white (Unlit).
@@ -237,6 +242,9 @@ uniform float uOniColor[2];
 uniform float uOniAmbient;
 uniform int uModelSpace;    // 1: a model's draws (uModelMat, uNormalMat to world space).
 uniform mat4 uModelMat;
+uniform int uModelDraw;     // 1 while models draw: aPos is in the model's space, uModelMat takes it out.
+uniform vec4 uClip[2];      // A 2D view's slice: what's drawn keeps the side of each plane
+                            // (world space) it's positive on (on while GL_CLIP_DISTANCEi is).
 out vec2 vUv;
 out vec4 vCol;
 out vec3 vTint;
@@ -257,6 +265,9 @@ void main() {
     vWorldNrm = aNrm;
   }
   gl_Position = uMvp * vec4(aPos, 1.0);
+  vec4 world = uModelDraw == 1 ? uModelMat * vec4(aPos, 1.0) : vec4(aPos, 1.0);
+  gl_ClipDistance[0] = dot(uClip[0], world);
+  gl_ClipDistance[1] = dot(uClip[1], world);
   vDepth = gl_Position.w;   // Distance along the view (perspective w).
   vUv = aUv;
   vCol = aCol;
@@ -299,7 +310,7 @@ uniform float uGridThickness; // Line width in pixels.
 uniform float uBrightness;  // TrenchBroom's render/Brightness.
 in vec3 vWorld;
 in vec3 vWorldNrm;
-uniform int uSolid;         // Solid mode: Blender's Workbench studio lighting (studioLight).
+uniform int uSolid;         // Solid mode: the look of Blender's Solid view (solidLight).
 uniform vec3 uViewRight;    // The camera's axes in the world (Blender's view space x and y).
 uniform vec3 uViewUp;
 uniform vec3 uCamPos;
@@ -399,114 +410,105 @@ vec3 skyGrade(vec3 c) {
   return b;
 }
 
-// Solid mode: Blender 5.1's Workbench in its default Solid shading (Studio
-// lighting, "Default" studio light, specular on, World Space Lighting off), from
-// workbench_world_light_lib.glsl. Its four lights are the factory solid lights
-// (Preferences > Lights), in view space: x right, y up, z toward the viewer.
-// The material is Blender's default: 0.8 gray, metallic 0, roughness 0.4, which
-// Material::pack_data square-roots ("Disney" roughness) and the prepass packs in
-// 5 bits: int(sqrt(0.4) * 31) / 31 = 19 / 31. Checked against Workbench renders of
-// a plane at 12 angles (tmp/solidview): within 1/255 everywhere.
-const vec3 SolidLightDir[4] = vec3[4](
+// Solid mode: plain gray faces with the look of Blender's default Solid view
+// (Studio lighting, its "Default" studio light, specular on, World Space
+// Lighting off), matched to its renders. Four lights hang fixed to the camera
+// (directions in camera space: x right, y up, z toward the viewer). Each one
+// lights the surface some way round past its edge (its wrap), and gives a
+// highlight that turns into a soft mirror image of the light the more it wraps.
+// The surface is Blender's default material, 0.8 gray and not metallic, at
+// the gloss its renders show (12/31).
+//
+// The lights are Blender's factory Solid lights (Preferences > Lights), each
+// one's numbers worked out ahead: LightDiffuse is its diffuse color times the
+// strength its wrap leaves it, as the renders measure it; LightShine is how
+// tight its highlight is (2^(10 * gloss * (1 - wrap) + 1)), LightShineGain how
+// much brighter a tight one peaks (shine / 8 + 1); the mirror image wraps by
+// LightGlowWrap, at LightGlowGain, and takes LightGlowMix (wrap squared) of
+// the highlight's place.
+const vec3 LightDir[4] = vec3[4](
   vec3(-0.352546, 0.170931, -0.920051), vec3(-0.408163, 0.346939, 0.844415),
   vec3(0.521739, 0.826087, 0.212999), vec3(0.624519, -0.562067, -0.542269));
-const vec4 SolidLightWrap = vec4(0.526620, 0.0, 0.478261, 0.2);   // Each light's Smooth.
-const vec3 SolidLightDiffuse[4] = vec3[4](
-  vec3(0.033103), vec3(0.521083, 0.538226, 0.538226),
-  vec3(0.038403, 0.034357, 0.049530), vec3(0.090838, 0.082080, 0.072255));
-const vec3 SolidLightSpecular[4] = vec3[4](
+const float LightWrap[4] = float[4](0.526620, 0.0, 0.478261, 0.2);
+const vec3 LightDiffuse[4] = vec3[4](
+  vec3(0.014098), vec3(0.486917, 0.502936, 0.502936),
+  vec3(0.017053, 0.015257, 0.021994), vec3(0.064898, 0.058641, 0.051621));
+const vec3 LightSpecular[4] = vec3[4](
   vec3(0.266761), vec3(0.599030),
   vec3(0.106102, 0.125981, 0.158523), vec3(0.106535, 0.084771, 0.066080));
-const vec3 SolidBase = vec3(0.8);         // Linear, as Blender's colors are.
-const float SolidRoughness = 19.0 / 31.0;
+const float LightShine[4] = float[4](7.122772, 29.262229, 8.109623, 17.110075);
+const float LightShineGain[4] = float[4](1.890346, 4.657779, 2.013703, 3.138759);
+const float LightGlowWrap[4] = float[4](0.816756, 0.612903, 0.798037, 0.690323);
+const float LightGlowGain[4] = float[4](0.304641, 0.392035, 0.313100, 0.360068);
+const float LightGlowMix[4] = float[4](0.277329, 0.0, 0.228734, 0.04);
+const float SolidGray = 0.8;           // Linear, as Blender's colors are.
+const float SolidGloss = 12.0 / 31.0;
 
-vec4 fastRcp(vec4 v) {
-  // Blender's fast_rcp: an approximate 1/v, as its wrapped lighting uses it.
-  return intBitsToFloat(0x7eef370b - floatBitsToInt(v));
-}
-
-vec4 wrappedLighting(vec4 nl, vec4 w) {
-  vec4 w1 = w + 1.0;
-  return clamp((nl + w) * fastRcp(w1 * w1), 0.0, 1.0);
-}
-
-vec3 viewLight(int i) {
-  // A light's direction from view space to the world (the view's axes are orthonormal).
-  vec3 d = SolidLightDir[i];
+vec3 fromCamera(vec3 d) {
+  // A camera-space direction in the world (the camera's axes are orthonormal).
   return d.x * uViewRight + d.y * uViewUp + d.z * cross(uViewRight, uViewUp);
 }
 
-vec3 studioLight(vec3 base, vec3 N, vec3 I) {
-  // get_world_lighting, roughness SolidRoughness, metallic 0, specular on, no ambient.
-  float roughness = SolidRoughness;
-  vec4 wrap = SolidLightWrap;
-  vec3 R = -reflect(I, N);
-  vec4 specAngle, specNL, wrapNL, diffNL;
-  for (int i = 0; i < 4; i++) {
-    vec3 L = viewLight(i);
-    wrapNL[i] = dot(L, R);
-    specAngle[i] = clamp(dot(normalize(L + I), N), 0.0, 1.0);
-    specNL[i] = clamp(dot(L, N), 0.0, 1.0);
-    diffNL[i] = dot(L, N);
-  }
-  vec4 gloss = vec4(1.0 - roughness) * (1.0 - wrap);
-  vec4 shininess = exp2(10.0 * gloss + 1.0);
-  vec4 specLight = pow(specAngle, shininess) * specNL * (shininess * 0.125 + 1.0);
-  vec4 envLight = wrappedLighting(wrapNL, mix(wrap, vec4(1.0), roughness));
-  specLight = mix(specLight, envLight, wrap * wrap);
-  vec3 specular = vec3(0.0);
+vec3 solidLight(vec3 N, vec3 V) {
+  // The linear color of the gray surface with normal N, seen from V (the
+  // unit vector toward the camera).
+  vec3 mirror = reflect(-V, N);
   vec3 diffuse = vec3(0.0);
-  vec4 diffLight = wrappedLighting(diffNL, wrap);
+  vec3 shine = vec3(0.0);
   for (int i = 0; i < 4; i++) {
-    specular += specLight[i] * SolidLightSpecular[i];
-    diffuse += diffLight[i] * SolidLightDiffuse[i];
+    vec3 L = fromCamera(LightDir[i]);
+    float facing = dot(N, L);
+    diffuse += max(facing + LightWrap[i], 0.0) * LightDiffuse[i];
+    float spot = pow(max(dot(N, normalize(L + V)), 0.0), LightShine[i]) * max(facing, 0.0) *
+                 LightShineGain[i];
+    float glow = max(dot(mirror, L) + LightGlowWrap[i], 0.0) * LightGlowGain[i];
+    shine += mix(spot, glow, LightGlowMix[i]) * LightSpecular[i];
   }
-  float NV = clamp(dot(N, I), 0.0, 1.0);
-  vec3 specColor = mix(vec3(0.05), vec3(1.0), exp2(-8.35 * NV) * (1.0 - roughness));
-  specular *= specColor;
-  float specEnergy = dot(specColor, vec3(0.33333));
-  return diffuse * base * (1.0 - specEnergy) + specular;
+  // Seen edge-on, the surface reflects more and lights less.
+  float sheen = 0.05 + 0.95 * SolidGloss * exp2(-8.35 * max(dot(N, V), 0.0));
+  return diffuse * SolidGray * (1.0 - sheen) + shine * sheen;
 }
 
 vec3 facingNormal() {
-  // The shading normal turned to the side the view sees (Blender's normal_encode
-  // with gl_FrontFacing). By the triangle's own plane, not its winding: models
-  // can be mirrored, and two-sided faces show both sides.
+  // The shading normal turned to the side the camera sees, as Blender's Solid
+  // view shades both sides. By the triangle's own plane, not its winding:
+  // models can be mirrored, and two-sided faces show both sides.
   vec3 n = normalize(vWorldNrm);
   vec3 g = cross(dFdx(vWorld), dFdy(vWorld));
   if (dot(g, uCamPos - vWorld) < 0.0) g = -g;
   return dot(n, g) < 0.0 ? -n : n;
 }
 
-float softClamp(float curvature, float control) {
-  if (curvature < 0.5 / control) return curvature * (1.0 - curvature * control);
-  return 0.25 / control;
+float bend(float x, float k) {
+  // Rises with x, levelling off at 1/(4k), which it reaches at x = 1/(2k).
+  float t = min(x, 0.5 / k);
+  return t - k * t * t;
 }
 
 float curvature() {
-  // Blender's Screen Space cavity (workbench_curvature.bsl.hh) at its defaults
-  // (Ridge 1, Valley 1): how the view's normals turn across this pixel. No
-  // occlusion: that is its World Space cavity, which Solid leaves off.
+  // The edge shading of Blender's Solid view (its Screen Space cavity at Ridge
+  // 1, Valley 1), matched to its renders: where the normals the camera sees
+  // spread apart across this pixel (an outer edge) it brightens, where they
+  // close in (an inner corner) it darkens. None across an outline (another
+  // object or the background on one side). No occlusion: Solid leaves that off.
   if (uCurvature != 1) return 0.0;
-  vec2 uv = (gl_FragCoord.xy - uNormOrigin) * uNormPixel;
-  vec2 o = uNormPixel * uNormStep;
-  vec4 up = texture(uNormals, uv + vec2(0.0, o.y));
-  vec4 down = texture(uNormals, uv - vec2(0.0, o.y));
-  vec4 right = texture(uNormals, uv + vec2(o.x, 0.0));
-  vec4 left = texture(uNormals, uv - vec2(o.x, 0.0));
-  if (up.a != down.a || right.a != left.a) return 0.0;   // Object outlines.
-  if (up.a == right.a && right.a == 0.0) return 0.0;     // The background.
-  float diff = (dot(up.xyz, uViewUp) - dot(down.xyz, uViewUp)) +
-               (dot(right.xyz, uViewRight) - dot(left.xyz, uViewRight));
-  // curvature_ridge = 0.5 / ridge^2, curvature_valley = 0.7 / valley^2.
-  if (diff < 0.0) return -2.0 * softClamp(-diff, 0.7);
-  return 2.0 * softClamp(diff, 0.5);
+  vec2 at = (gl_FragCoord.xy - uNormOrigin) * uNormPixel;
+  vec2 off = uNormPixel * uNormStep;
+  vec4 l = texture(uNormals, at - vec2(off.x, 0.0));
+  vec4 r = texture(uNormals, at + vec2(off.x, 0.0));
+  vec4 d = texture(uNormals, at - vec2(0.0, off.y));
+  vec4 u = texture(uNormals, at + vec2(0.0, off.y));
+  if (l.a != r.a || d.a != u.a || l.a + d.a == 0.0) return 0.0;
+  float spread = dot(r.xyz - l.xyz, uViewRight) + dot(u.xyz - d.xyz, uViewUp);
+  return spread >= 0.0 ? 2.0 * bend(spread, 0.5) : -2.0 * bend(-spread, 0.7);
 }
 
-vec3 linearToSrgb(vec3 c) {
-  // Blender's Standard view transform (Solid mode skips Filmic/AgX).
+vec3 toSrgb(vec3 c) {
+  // The sRGB curve: Blender's Standard view transform, which Solid uses.
   c = clamp(c, 0.0, 1.0);
-  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+  vec3 dark = c * 12.92;
+  vec3 light = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+  return mix(dark, light, step(0.0031308, c));
 }
 
 void main() {
@@ -520,9 +522,9 @@ void main() {
   fragColor = vec4(min(t.rgb * lit * uBrightness, vec3(1.0)), uBlend == 1 ? t.a : 1.0) * uTint;
   if (uSkyBlend >= 0) fragColor.rgb = skyGrade(fragColor.rgb);
   if (uSolid == 1) {
-    vec3 c = studioLight(SolidBase, facingNormal(), normalize(uCamPos - vWorld));
+    vec3 c = solidLight(facingNormal(), normalize(uCamPos - vWorld));
     c *= clamp(1.0 + curvature(), 0.0, 4.0);
-    fragColor.rgb = min(linearToSrgb(c) * uBrightness, vec3(1.0)) * uTint.rgb;
+    fragColor.rgb = min(toSrgb(c) * uBrightness, vec3(1.0)) * uTint.rgb;
   }
   if (uFog == 1) fragColor.rgb = mix(uFogColor, fragColor.rgb, oniFog(vDepth));
   if (uGrid == 1)
@@ -583,9 +585,12 @@ void main() {
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec4 aCol;
 uniform mat4 uMvp;
+uniform vec4 uClip[2];      // A 2D view's slice, as the level's (aPos is in the world).
 out vec4 vCol;
 void main() {
   gl_Position = uMvp * vec4(aPos, 1.0);
+  gl_ClipDistance[0] = dot(uClip[0], vec4(aPos, 1.0));
+  gl_ClipDistance[1] = dot(uClip[1], vec4(aPos, 1.0));
   vCol = aCol;
 }
 """
@@ -700,6 +705,8 @@ proc newRenderer*(): Renderer =
   result.uLevelCurvature = glGetUniformLocation(result.levelProg, "uCurvature")
   result.uModelSpace = glGetUniformLocation(result.levelProg, "uModelSpace")
   result.uModelMat = glGetUniformLocation(result.levelProg, "uModelMat")
+  result.uModelDraw = glGetUniformLocation(result.levelProg, "uModelDraw")
+  result.uLevelClip = glGetUniformLocation(result.levelProg, "uClip")
   result.uOniLit = glGetUniformLocation(result.levelProg, "uOniLit")
   result.uNormalMat = glGetUniformLocation(result.levelProg, "uNormalMat")
   result.uOniDir = glGetUniformLocation(result.levelProg, "uOniDir")
@@ -711,6 +718,7 @@ proc newRenderer*(): Renderer =
   result.uLevelLocked = glGetUniformLocation(result.levelProg, "uLocked")
   result.flatProg = link(flatVs, flatFs)
   result.uFlatMvp = glGetUniformLocation(result.flatProg, "uMvp")
+  result.uFlatClip = glGetUniformLocation(result.flatProg, "uClip")
   result.spriteProg = link(spriteVs, spriteFs)
   result.uSpriteMvp = glGetUniformLocation(result.spriteProg, "uMvp")
   result.uSpriteTex = glGetUniformLocation(result.spriteProg, "uTex")
@@ -1115,6 +1123,10 @@ proc setGeometry*(r: Renderer, g: Geometry, texturePath: proc(name: string): str
     if alphaOf[f.texture]: seeThrough.incl f.piece
   let buried = g.sharedSides(invis, hidden, solid, seeThrough)
   if buried.len > 0: invis.keepItIf(it notin buried)
+  r.capGeo = g
+  r.capFaces = [newSeq[int](), invis, marks]
+  for faces in byTex.values: r.capFaces[0].add faces
+  inc r.capGen
   r.liveVerts.setLen 0
   r.liveShown = false
   proc live(r: Renderer, layer: Layer, index, fi, c: int) =
@@ -1528,6 +1540,7 @@ proc drawModels(r: Renderer, mvp: M4, is3D, textured: bool) =
   var lastUseTex, lastAlpha = -1
   # Solid mode lights them in the world (and the prepass writes their normals).
   glUniform1i(r.uModelSpace, (if lit: 1 else: 0))
+  glUniform1i(r.uModelDraw, 1)   # A 2D view's slice cuts them in the world (uModelMat).
   for ii, inst in r.modelInstances:
     if r.photo and inst.noPhoto: continue
     let key = r.model(inst.path, inst.base, inst.image)
@@ -1535,11 +1548,11 @@ proc drawModels(r: Renderer, mvp: M4, is3D, textured: bool) =
     if m.vao == 0: continue
     var full = mul(mvp, inst.transform)
     glUniformMatrix4fv(r.uLevelMvp, 1, GL_FALSE, full[0].addr)
+    var mm = inst.transform
+    glUniformMatrix4fv(r.uModelMat, 1, GL_FALSE, mm[0].addr)
     if lit:
       var nm = normalMatrix(inst.transform)
       glUniformMatrix3fv(r.uNormalMat, 1, GL_FALSE, nm[0].addr)
-      var mm = inst.transform
-      glUniformMatrix4fv(r.uModelMat, 1, GL_FALSE, mm[0].addr)
     if r.normalPass: glUniform1f(r.uLevelObjectId, float32(ii + 2))   # Each its own object.
     if r.photo: glUniform4f(r.uLevelTint, 1, 1, 1, 1)   # not the selected ones' red
     elif is3D: glUniform4f(r.uLevelTint, inst.tint.x, inst.tint.y, inst.tint.z, inst.tint.w)
@@ -1562,6 +1575,7 @@ proc drawModels(r: Renderer, mvp: M4, is3D, textured: bool) =
   if not is3D: glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
   glUniform1i(r.uOniLit, 0)   # The level and the sky share the program.
   glUniform1i(r.uModelSpace, 0)
+  glUniform1i(r.uModelDraw, 0)
   glBindVertexArray(0)
 
 proc drawFlat(r: Renderer, verts: seq[FlatVert], mode: GLenum, mvp: M4) =
@@ -1849,6 +1863,73 @@ proc drawCompass(r: Renderer, cam: Camera, x, glY: int32) =
     v.add FlatVert(pos: axis, col: col)
   r.drawFlat(v, GL_LINES, mul(proj, view))
 
+# --- 2D slice caps ---------------------------------------------------------------------------
+# The 2D views draw outlines, so a face or a box going through a sliced
+# view's cuts, its edges all outside them, would vanish there. What's drawn
+# as outlines of flat shapes (the level's faces, boxes, faceOutline,
+# polyOutline) also gets a cap where each cut goes through it: the outline of
+# what the cut leaves.
+
+var capRecord* = false   ## While on (viewtools.buildOverlays), wireBox, faceOutline and
+                         ## polyOutline remember their shapes in capPolys for the caps.
+var capPolys*: seq[tuple[poly: seq[Vec3], col: array[4, uint8]]]
+
+proc sectionLines(buf: var seq[FlatVert], poly: openArray[Vec3], t: Vec3, d: float32,
+                  col: array[4, uint8]) =
+  ## Where the plane of the points at depth d along t crosses the flat
+  ## polygon poly: its segments (one for a convex polygon).
+  var pts: seq[Vec3]
+  for k in 0 ..< poly.len:
+    let (p, q) = (poly[k], poly[(k + 1) mod poly.len])
+    let (dp, dq) = (p.dot(t) - d, q.dot(t) - d)
+    if (dp >= 0) != (dq >= 0): pts.add p + (q - p) * (dp / (dp - dq))
+  if pts.len < 2: return
+  if pts.len > 2:
+    # A concave polygon: the crossings in order along the line, in pairs.
+    let dir = pts[^1] - pts[0]
+    pts.sort(proc(a, b: Vec3): int = cmp(a.dot(dir), b.dot(dir)))
+  var k = 0
+  while k + 1 < pts.len:
+    if (pts[k + 1] - pts[k]).length > 1e-4:
+      buf.add FlatVert(pos: pts[k], col: col)
+      buf.add FlatVert(pos: pts[k + 1], col: col)
+    k += 2
+
+proc capLines(buf: var seq[FlatVert], poly: openArray[Vec3], t: Vec3, near, far: float32,
+              col: array[4, uint8]) =
+  ## poly's caps at the cuts that are set (near Inf, far -Inf: none).
+  for d in [near, far]:
+    if d == Inf or d == -Inf: continue
+    buf.sectionLines(poly, t, d, col)
+
+proc boxFaces(corners: array[8, Vec3]): array[6, array[4, Vec3]] =
+  ## A box's sides, from boxCorners' (and wireBox's) order.
+  const faces = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]
+  for i, f in faces:
+    for j in 0 .. 3: result[i][j] = corners[f[j]]
+
+proc geometryCaps(r: Renderer, kind: ViewKind, near, far: float32): array[3, seq[FlatVert]] =
+  ## The level's caps in a sliced 2D view, for its shown, Invisible and marker
+  ## faces, in their wireframes' colors there; worked out again only when the
+  ## geometry or the cuts change.
+  template c: untyped = r.capCache[kind]
+  if c.gen == r.capGen and c.near == near and c.far == far: return c.lines
+  let g = r.capGeo
+  if g != nil:
+    let t = kind.axes.toViewer
+    const cols = [[128'u8, 135, 153, 255], [140'u8, 242, 255, 178], [255'u8, 140, 38, 153]]
+    for li, faces in r.capFaces:
+      for fi in faces:
+        let f = g.faces[fi]
+        var (lo, hi) = (Inf.float32, -Inf.float32)
+        for v in f.verts:
+          let d = g.points[v].dot(t)
+          lo = min(lo, d)
+          hi = max(hi, d)
+        if (lo < near and hi > near) or (lo < far and hi > far):
+          result[li].capLines(f.verts.mapIt(g.points[it]), t, near, far, cols[li])
+  c = (r.capGen, near, far, result)
+
 proc alongRays(mvp: M4, cam: Camera, h: int32, dir: float32): M4 =
   ## mvp with what it draws moved along the view rays, away from the camera
   ## (dir 1) or toward it (dir -1), by a share of its distance: the same spot
@@ -1859,8 +1940,10 @@ proc alongRays(mvp: M4, cam: Camera, h: int32, dir: float32): M4 =
   mul(mvp, [k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, c.x, c.y, c.z, 1])
 
 proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
-               bg: Vec4, opts: ViewOptions) =
+               bg: Vec4, opts: ViewOptions, slice = (Inf.float32, -Inf.float32)) =
   ## Renders one map view. (x, y) is the top-left corner in framebuffer pixels.
+  ## slice (2D views): the near and far depths (camera.depth) what's drawn in
+  ## the world is cut at (Inf, -Inf: none), but the grid: it lies behind all.
   let glY = fbHeight - y - h
   let grid3D = r.grid3D
   if r.photo: r.grid3D = 0
@@ -1898,6 +1981,24 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
   if not is3D and r.gridLines.len > 0:
     glDisable(GL_DEPTH_TEST)
     r.drawFlat(r.gridLines, GL_TRIANGLES, mvp)
+  # A 2D view's slice: from here on the level's and the flat shaders keep
+  # what lies between its cuts, worked out in the world (exact at any depth),
+  # each plane's positive side kept; a cut that isn't set keeps everything.
+  let sliced = not is3D and (slice[0] < Inf or slice[1] > -Inf)
+  if sliced:
+    let t = cam.kind.axes.toViewer
+    var planes = [0'f32, 0, 0, 1, 0, 0, 0, 1]
+    if slice[0] < Inf: planes[0 .. 3] = [-t.x, -t.y, -t.z, slice[0] + SliceGap]
+    if slice[1] > -Inf: planes[4 .. 7] = [t.x, t.y, t.z, SliceGap - slice[1]]
+    glUseProgram(r.levelProg)
+    glUniform4fv(r.uLevelClip, 2, planes[0].addr)
+    glUseProgram(r.flatProg)
+    glUniform4fv(r.uFlatClip, 2, planes[0].addr)
+    glEnable(GL_CLIP_DISTANCE0)
+    glEnable(GL_CLIP_DISTANCE1)
+  defer:
+    glDisable(GL_CLIP_DISTANCE0)
+    glDisable(GL_CLIP_DISTANCE1)
   if is3D and opts.sky and textured:
     r.drawSky(cam, w, h)
   glEnable(GL_DEPTH_TEST)
@@ -1945,6 +2046,12 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
     else:
       wireLayer(lGeometry, lGeometryEdges,
                 (if is3D: vec4(0.75, 0.8, 0.9, 1) else: vec4(0.5, 0.53, 0.6, 1)), false)
+    if sliced:
+      # Where the cuts go through the level's faces (2D views draw outlines).
+      let caps = r.geometryCaps(cam.kind, slice[0], slice[1])
+      r.drawFlat(caps[0], GL_LINES, mvp)
+      r.drawFlat(caps[1], GL_LINES, mvp)
+      if opts.markers: r.drawFlat(caps[2], GL_LINES, mvp)
     glEnable(GL_DEPTH_TEST)
 
   if opts.models and r.modelInstances.len > 0:
@@ -2023,6 +2130,12 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
   r.drawFlat(r.faceTris, GL_TRIANGLES, mvp)
   r.drawFlat(r.tris, GL_TRIANGLES, frontMvp)
   glDepthMask(GL_TRUE)
+  if sliced and capPolys.len > 0:
+    # Where the cuts go through the boxes and outlines drawn over the level.
+    let t = cam.kind.axes.toViewer
+    var caps: seq[FlatVert]
+    for (poly, col) in capPolys: caps.capLines(poly, t, slice[0], slice[1], col)
+    r.drawFlat(caps, GL_LINES, mvp)
   r.drawFlat(r.lines, GL_LINES, frontMvp)
   r.drawFlat(r.arrowTris(cam, h.float32, false), GL_TRIANGLES, frontMvp)
   glDisable(GL_DEPTH_TEST)
@@ -2030,6 +2143,9 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
   r.drawFlat(r.overlayLines, GL_LINES, mvp)
   r.drawFlat(r.arrowTris(cam, h.float32, true), GL_TRIANGLES, mvp)
 
+  # The compass draws in its own space.
+  glDisable(GL_CLIP_DISTANCE0)
+  glDisable(GL_CLIP_DISTANCE1)
   r.drawCompass(cam, x + 6, glY + 6)
   glDisable(GL_SCISSOR_TEST)
   glDisable(GL_DEPTH_TEST)
@@ -2123,6 +2239,15 @@ proc wireBox*(buf: var seq[FlatVert], corners: array[8, Vec3], col: array[4, uin
   const edges = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7),
                  (0, 4), (1, 5), (2, 6), (3, 7)]
   for (a, b) in edges: buf.line(corners[a], corners[b], col)
+  if capRecord:
+    for f in boxFaces(corners): capPolys.add (@f, col)
+
+proc polyOutline*(buf: var seq[FlatVert], poly: openArray[Vec3], col: array[4, uint8]) =
+  ## A flat polygon's outline (a line when it has two points).
+  if poly.len == 2: buf.line(poly[0], poly[1], col)
+  elif poly.len > 2:
+    for k in 0 ..< poly.len: buf.line(poly[k], poly[(k + 1) mod poly.len], col)
+    if capRecord: capPolys.add (@poly, col)
 
 proc solidBox*(buf: var seq[FlatVert], k: array[8, Vec3], col: array[4, uint8]) =
   const faces = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]
@@ -2199,3 +2324,4 @@ proc faceFill*(buf: var seq[FlatVert], g: Geometry, f: Face, col: array[4, uint8
 proc faceOutline*(buf: var seq[FlatVert], g: Geometry, f: Face, col: array[4, uint8]) =
   for k in 0 ..< f.verts.len:
     buf.line(g.points[f.verts[k]], g.points[f.verts[(k + 1) mod f.verts.len]], col)
+  if capRecord and f.verts.len >= 3: capPolys.add (f.verts.mapIt(g.points[it]), col)

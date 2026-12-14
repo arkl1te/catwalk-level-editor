@@ -3251,7 +3251,8 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
 
 proc launchStep*(c: Config, p: Project, spawn = 0): Step =
   ## Starts the game straight into the project's level; at the player placement with object id
-  ## spawn when not 0 (Arklite, ARKLITE_SPAWN).
+  ## spawn when not 0 (Arklite, ARKLITE_SPAWN). Arklite's debug keys are on (ARKLITE_DEBUG_KEYS):
+  ## PageDown/PageUp the next/previous player placement, V fly, Shift+V noclip.
   let savePoint = p.gameSavePoint
   action("Starting Oni", proc() =
     if c.game.len == 0:
@@ -3264,6 +3265,7 @@ proc launchStep*(c: Config, p: Project, spawn = 0): Step =
     env["ARKLITE_SAVEPOINT"] = $savePoint
     if spawn > 0: env["ARKLITE_SPAWN"] = $spawn
     else: env.del "ARKLITE_SPAWN"
+    env["ARKLITE_DEBUG_KEYS"] = "1"
     # The game's output (Wine's crash address and backtrace) goes to build/game.log.
     createDir(p.buildDir)
     let log = p.buildDir / "game.log"

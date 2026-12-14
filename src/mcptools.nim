@@ -73,6 +73,11 @@ proc viewJson(a: App, i: int): JsonNode =
   else:
     result["center"] = %[round3(c.center.x), round3(c.center.y)]
     result["zoom"] = %round3(c.zoom)
+    let (cut, far) = (a.slice2D[c.kind], a.sliceFar2D[c.kind])
+    let (axis, sign) = c.kind.sliceAxis
+    result["slice"] = if cut == Inf: newJNull() else: %round3(cut * sign + 0)
+    result["slice_far"] = if far == -Inf: newJNull() else: %round3(far * sign + 0)
+    result["slice_axis"] = %axis
 
 proc status(a: App): JsonNode =
   result = %*{"project": nil, "busy": a.busy, "tool": $a.tool, "grid": a.grid, "snap": a.snap,
@@ -423,6 +428,18 @@ proc setCamera(a: App, j: JsonNode): JsonNode =
   if j.hasKey("zoom"):
     c.zoom = j["zoom"].getFloat.float32
     a.zoom2D = c.zoom
+  if j.hasKey("slice") or j.hasKey("slice_far"):
+    if c.kind == vk3D: fail "Only Top, Front and Side views have a slice"
+    let sign = c.kind.sliceAxis[1]
+    var (near, far) = (a.slice2D[c.kind], a.sliceFar2D[c.kind])
+    for (key, isFar) in [("slice", false), ("slice_far", true)]:
+      if not j.hasKey(key): continue
+      let n = j[key]
+      if n.kind == JNull: (if isFar: far = -Inf else: near = Inf)
+      elif n.kind in {JInt, JFloat}: (if isFar: far = n.getFloat.float32 * sign else: near = n.getFloat.float32 * sign)
+      else: fail key & " must be a number or null"
+    if near < far: fail "slice and slice_far leave nothing between them (slice is the cut nearer the viewer)"
+    (a.slice2D[c.kind], a.sliceFar2D[c.kind]) = (near, far)
   a.viewJson(vi)
 
 proc screenshotTool(a: App, id, j: JsonNode, reqId: int) =

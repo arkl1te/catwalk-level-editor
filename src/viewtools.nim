@@ -164,16 +164,17 @@ proc projectedArea(a: App, vi: int, lo, hi: Vec3): float32 =
   abs(d.dot(ax.right)) * abs(d.dot(ax.up))
 
 proc candidates*(a: App, vi: int, mouse: Vec2): seq[Cand] =
-  ## Everything under the mouse, nearest first.
+  ## Everything under the mouse, nearest first (none outside a 2D view's slice).
   if a.proj == nil: return
-  let r = a.viewRay(vi, mouse)
+  let r = a.pickRay(vi, mouse)
+  let far = a.pickFar(vi, r)
   var byObj: Table[LevelObject, int]
   for o in a.objects:
     if not a.viewPickable(o): continue
     let decal = o.isDecal
     let (lo, hi) = if decal: a.decalBounds(o) else: o.pickBox
     let t = if decal: a.decalPickRay(o, r, thick = not a.is3D(vi)) else: o.pickRay(r, (lo, hi))
-    if t >= 0:
+    if t >= 0 and t <= far:
       byObj[o] = result.len
       result.add Cand(obj: o, piece: -1, face: -1, t: t, area: a.projectedArea(vi, lo, hi))
   if a.geometryVisible:
@@ -193,7 +194,7 @@ proc candidates*(a: App, vi: int, mouse: Vec2): seq[Cand] =
       for k in 1 ..< f.verts.len - 1:
         let tt = r.rayTriangle(p0, a.geo.points[f.verts[k]], a.geo.points[f.verts[k + 1]])
         if tt >= 0 and tt < t: t = tt
-      if t == Inf.float32: continue
+      if t == Inf.float32 or t > far: continue
       let owner = a.ownerOf(f.objectId)
       if owner != nil:
         if not a.pickable(owner): continue
@@ -250,9 +251,9 @@ proc faceUnder*(a: App, vi: int, mouse: Vec2, locked = false): (int, Vec3) =
   ## a locked Geometry layer), for the clip tool, as in TrenchBroom.
   result = (-1, vec3(0, 0, 0))
   if not (if locked: a.geometryVisible else: a.geometryEditable): return
-  let r = a.viewRay(vi, mouse)
+  let r = a.pickRay(vi, mouse)
   let (fi, t) = a.geo.pickFace(r, a.facePickable(vi, r, locked))
-  if fi >= 0: result = (fi, r.origin + r.dir * t)
+  if fi >= 0 and t <= a.pickFar(vi, r): result = (fi, r.origin + r.dir * t)
 
 proc isSelected(a: App, c: Cand): bool =
   if c.obj != nil: c.obj.selected else: c.piece in a.selPieces
@@ -317,9 +318,33 @@ proc updateLastSelection*(a: App) =
   let (ok, lo, hi) = a.selectionBounds
   if ok: a.lastSel = (true, lo, hi)
 
-proc referenceBounds(a: App): (Vec3, Vec3) =
+proc referenceBounds*(a: App): (Vec3, Vec3) =
   if a.lastSel.ok: (a.lastSel.lo, a.lastSel.hi)
   else: (vec3(a.focus2D.x, 0, a.focus2D.z), vec3(a.focus2D.x, a.brushHeight.float32, a.focus2D.z))
+
+proc onReference*(a: App, vi: int, o: LevelObject, p, refLo, refHi: Vec3): Vec3 =
+  ## p moved along 2D view vi's depth to where object o, put there, sits on
+  ## the far side of the box refLo..refHi (the latest selection: its bottom in
+  ## the Top view) with its own box flush against it, as TrenchBroom's
+  ## CreateEntityTool places a point entity in a 2D view. The depth isn't
+  ## snapped, as there, so objects placed one after another stay level. When
+  ## the view's slice would hide all of it, into the slice.
+  let k = a.views[vi].cam.kind
+  if k == vk3D: return p
+  let t = k.axes.toViewer
+  let (lo, hi) = o.pickBox
+  let farOff = min(k.depth(lo), k.depth(hi)) - k.depth(o.pos)
+  let far = min(k.depth(refLo), k.depth(refHi))
+  result = p - t * (k.depth(p) - (far - farOff))
+  let d = result - o.pos
+  result = result + a.intoSlice(vi, lo + d, hi + d)
+
+proc referenceBounds(a: App, vi: int): (Vec3, Vec3) =
+  ## The depth a brush drawn in 2D view vi takes: referenceBounds, moved
+  ## into the view's slice when that would hide all of it.
+  let (lo, hi) = a.referenceBounds
+  let d = a.intoSlice(vi, lo, hi)
+  (lo + d, hi + d)
 
 # --- handles (vertex / edge / face tools) ---------------------------------------------------
 
@@ -376,9 +401,21 @@ proc handles*(a: App): seq[Handle] =
         result.add Handle(id: id, pos: c / ps.len.float32, corners: ps)
   handleCache = (a.frameNo, a.geo.version, selKey, a.tool, result)
 
+proc handleSliced(a: App, vi: int, h: Handle): bool =
+  ## All of what handle h moves (its corner, edge or face) lies outside view
+  ## vi's slice: hidden there, as the view cuts the rest of a brush.
+  if h.corners.len == 0 or not a.isSliced(vi): return false
+  var (lo, hi) = (h.corners[0], h.corners[0])
+  for c in h.corners:
+    lo = min(lo, c)
+    hi = max(hi, c)
+  a.slicedBox(vi, lo, hi)
+
 proc handleAt*(a: App, vi: int, mouse: Vec2): string =
+  ## The handle under the mouse; none a 2D view's slice hides.
   var best = HandleRadius
   for h in a.handles:
+    if a.handleSliced(vi, h): continue
     let (ok, p) = a.toScreen(vi, h.pos)
     if not ok: continue
     let d = (p - mouse).length
@@ -562,7 +599,8 @@ proc segDist(p, a, b: Vec2): float32 =
   (p - (a + d * t)).length
 
 proc rotateHandleAt(a: App, vi: int, m: Vec2): string =
-  ## "center", "ring0".."ring2" or "".
+  ## "center", "ring0".."ring2" or "". None where a slice hides the whole selection.
+  if a.selectionSliced(vi): return
   let (ok, c) = a.toScreen(vi, a.rotCenter)
   if not ok: return
   if (m - c).length < 8: return "center"
@@ -584,9 +622,9 @@ proc rotateHandleAt(a: App, vi: int, m: Vec2): string =
 
 proc scaleHandles(a: App, vi: int): seq[tuple[sides: Vec3, pos: Vec3]] =
   ## Corners, edge middles and side middles of the selection bounds. 2D views
-  ## only get the ones on their view plane.
+  ## only get the ones on their view plane; none where a slice hides it all.
   let (ok, lo, hi) = a.selectionBounds
-  if not ok: return
+  if not ok or a.slicedBox(vi, lo, hi): return
   let c = (lo + hi) / 2
   let half = (hi - lo) / 2
   let cam = a.views[vi].cam
@@ -611,7 +649,7 @@ proc scaleHandleAt(a: App, vi: int, m: Vec2): (bool, Vec3) =
   if result[0] or a.is3D(vi): return
   # 2D: anywhere along a side of the box works too.
   let (ok, lo, hi) = a.selectionBounds
-  if not ok: return
+  if not ok or a.slicedBox(vi, lo, hi): return
   let ax = a.views[vi].cam.kind.axes
   let (r, u) = (axisIndex(ax.right), axisIndex(ax.up))
   let (o1, p1) = a.toScreen(vi, lo)
@@ -652,7 +690,9 @@ proc gizmoLength(a: App, vi: int, c: Vec3): float32 =
   GizmoArrowPx * 2 * d * tan(cam.fovY / 2) / max(b.h, 1)
 
 proc gizmoArrows(a: App, vi: int): seq[tuple[axis: int, base, tip: Vec2]] =
-  ## The arrows on screen. One pointing (nearly) at the viewer is left out.
+  ## The arrows on screen. One pointing (nearly) at the viewer is left out;
+  ## all of them where a slice hides the whole selection.
+  if a.selectionSliced(vi): return
   let c = a.gizmoCenter
   let (ok, p) = a.toScreen(vi, c)
   if not ok: return
@@ -664,7 +704,8 @@ proc gizmoArrows(a: App, vi: int): seq[tuple[axis: int, base, tip: Vec2]] =
 
 proc gizmoSquares(a: App, vi: int): seq[tuple[normal: int, quad: array[4, Vec2]]] =
   ## The squares between each pair of arrows, by the axis their plane faces.
-  ## One seen (nearly) edge-on is left out.
+  ## One seen (nearly) edge-on is left out; all where a slice hides the selection.
+  if a.selectionSliced(vi): return
   let c = a.gizmoCenter
   let l = a.gizmoLength(vi, c)
   let axes = a.gizmoAxes
@@ -747,7 +788,9 @@ proc objScaleAxes(a: App): array[3, Vec3] =
     result[k] = (m * e).normalize
 
 proc objScaleHandles(a: App, vi: int): seq[tuple[axis: int, base, tip: Vec2]] =
-  ## The handles on screen; one pointing (nearly) at the viewer is left out.
+  ## The handles on screen; one pointing (nearly) at the viewer is left out,
+  ## all of them where a slice hides the whole selection.
+  if a.selectionSliced(vi): return
   let c = a.objScaleCenter
   let (ok, p) = a.toScreen(vi, c)
   if not ok: return
@@ -759,7 +802,7 @@ proc objScaleHandles(a: App, vi: int): seq[tuple[axis: int, base, tip: Vec2]] =
 
 proc objScaleAt(a: App, vi: int, m: Vec2): string =
   ## "scale0".."scale2" (a handle), "scaleAll" (the middle square) or "".
-  if not a.objScaleShown: return
+  if not a.objScaleShown or a.selectionSliced(vi): return
   let (ok, c) = a.toScreen(vi, a.objScaleCenter)
   if ok and abs(m.x - c.x) <= 8 and abs(m.y - c.y) <= 8: return "scaleAll"
   var best = 8'f32
@@ -775,7 +818,8 @@ proc objScaleAt(a: App, vi: int, m: Vec2): string =
 
 proc boxHandles(a: App, vi: int): seq[tuple[obj: LevelObject, face: int, pos: Vec3]] =
   ## face = axis * 2 + 0 (the Min side) or 1 (the Max side), in the volume's
-  ## own axes. 2D views leave out the two faces they see head-on.
+  ## own axes. 2D views leave out the two faces they see head-on, and a
+  ## volume their slice hides all of.
   if a.tool != toolSelect: return
   let cam = a.views[vi].cam
   var toViewer = vec3(0, 0, 0)
@@ -785,6 +829,14 @@ proc boxHandles(a: App, vi: int): seq[tuple[obj: LevelObject, face: int, pos: Ve
     let (has, lo, hi) = o.volumeRange
     if not has: continue
     let turn = o.volumeTurn
+    if a.isSliced(vi):
+      var (wlo, whi) = (vec3(Inf.float32), vec3(-Inf.float32))
+      for k in 0 .. 7:
+        let w = o.pos + turn * vec3(if (k and 1) == 0: lo.x else: hi.x, if (k and 2) == 0: lo.y else: hi.y,
+                                    if (k and 4) == 0: lo.z else: hi.z)
+        wlo = min(wlo, w)
+        whi = max(whi, w)
+      if a.slicedBox(vi, wlo, whi): continue
     let c = (lo + hi) / 2
     for f in 0 .. 5:
       let ax = f div 2
@@ -863,10 +915,12 @@ proc rectBoxFaces(a: App, r: Rect): seq[tuple[obj: LevelObject, face: int]] =
     if ok and q.inside(r): result.add (o, f)
 
 proc rectObjects(a: App, r: Rect): seq[LevelObject] =
-  ## Entities whose pick box, on screen, overlaps r.
+  ## Entities whose pick box, on screen, overlaps r (not those wholly in
+  ## front of the view's slice).
   for o in a.objects:
     if not a.viewPickable(o): continue
     let (lo, hi) = if o.isDecal: a.decalBounds(o) else: o.pickBox
+    if a.slicedBox(a.drag.view, lo, hi): continue
     var (slo, shi) = (vec2(Inf.float32), vec2(-Inf.float32))
     var any = false
     for k in 0 .. 7:
@@ -916,10 +970,12 @@ proc extrudePickAt*(a: App, vi: int, m: Vec2): ExtrudePick =
   ## far (TrenchBroom's ExtrudeTool). A horizon edge joins a face seen from the
   ## front and one that isn't; in 2D views, where the mouse is over the selection,
   ## only an edge within a few pixels counts, as the mouse there moves the piece.
+  ## Nothing outside a 2D view's slice counts.
   result.face = -1
   if a.geo == nil or a.selPieces.len == 0: return
   let cam = a.views[vi].cam
-  let r = a.viewRay(vi, m)
+  let r = a.pickRay(vi, m)
+  let far = a.pickFar(vi, r)
   var cands: seq[int]
   for i, f in a.geo.faces:
     if f.piece in a.selPieces and f.objectId == -1 and f.verts.len >= 3: cands.add i
@@ -931,7 +987,7 @@ proc extrudePickAt*(a: App, vi: int, m: Vec2): ExtrudePick =
     let p0 = a.geo.points[f.verts[0]]
     for k in 1 ..< f.verts.len - 1:
       let t = r.rayTriangle(p0, a.geo.points[f.verts[k]], a.geo.points[f.verts[k + 1]])
-      if t >= 0 and t < bestT:
+      if t >= 0 and t <= far and t < bestT:
         bestT = t
         result.face = fi
   if result.face >= 0:
@@ -972,6 +1028,7 @@ proc extrudePickAt*(a: App, vi: int, m: Vec2): ExtrudePick =
             (drag, refFace) = (if di > dj: (fs[i], fs[j]) else: (fs[j], fs[i]))
     if drag < 0: continue
     let (p, q) = ends[key]
+    if a.slicedSeg(vi, p, q): continue
     let (rd, onRay, _) = r.raySegClosest(p, q)
     var d: float32
     if over:
@@ -999,7 +1056,8 @@ proc cutEdgeAt*(a: App, vi: int, m: Vec2): (int, Vec3, Vec3) =
   ## selected face. Face -1 when there's none, so the drag paints.
   result[0] = -1
   if a.geo == nil or a.selFaces.len == 0 or a.hasNodeSelection or a.tool != toolSelect: return
-  let r = a.viewRay(vi, m)
+  let r = a.pickRay(vi, m)
+  let far = a.pickFar(vi, r)
   var under = -1
   var bestT = Inf.float32
   for fi in a.selFaces:
@@ -1008,7 +1066,7 @@ proc cutEdgeAt*(a: App, vi: int, m: Vec2): (int, Vec3, Vec3) =
     let p0 = a.geo.points[f.verts[0]]
     for k in 1 ..< f.verts.len - 1:
       let t = r.rayTriangle(p0, a.geo.points[f.verts[k]], a.geo.points[f.verts[k + 1]])
-      if t >= 0 and t < bestT:
+      if t >= 0 and t <= far and t < bestT:
         bestT = t
         under = fi
   var best = Inf.float32
@@ -1018,6 +1076,7 @@ proc cutEdgeAt*(a: App, vi: int, m: Vec2): (int, Vec3, Vec3) =
     if f.objectId != -1 or f.verts.len < 3: continue
     for k in 0 ..< f.verts.len:
       let (p, q) = (a.geo.points[f.verts[k]], a.geo.points[f.verts[(k + 1) mod f.verts.len]])
+      if a.slicedSeg(vi, p, q): continue
       let (o1, p1) = a.toScreen(vi, p)
       let (o2, p2) = a.toScreen(vi, q)
       if not (o1 and o2) or (q - p).length < 1e-3: continue
@@ -1430,6 +1489,11 @@ proc buildOverlays*(a: App) =
   r.overlayLines.setLen 0
   r.modelInstances.setLen 0
   r.arrows.setLen 0
+  # Boxes and outlines drawn from here on are remembered for the 2D views'
+  # slice caps (render.capPolys).
+  capPolys.setLen 0
+  capRecord = true
+  defer: capRecord = false
   # After an in-place duplicate the selection's lines start white and fade back.
   let flash = clamp(1 - (epochTime() - a.dupFlashAt) / DupFlashTime, 0, 1)
   proc sel(c: array[4, uint8]): array[4, uint8] =
@@ -1619,9 +1683,7 @@ proc buildOverlays*(a: App) =
     let (lo, hi) = a.drawExtent
     let (parts, _) = a.shapeParts(lo, hi, a.drag.axis)
     for polys in parts.solids & parts.surfaces.mapIt(@[it]):
-      for poly in polys:
-        for k in 0 ..< poly.len:
-          r.overlayLines.line(poly[k], poly[(k + 1) mod poly.len], rgba(255, 70, 70))
+      for poly in polys: r.overlayLines.polyOutline(poly, rgba(255, 70, 70))
   of dkMove, dkHandles, dkGizmo:
     if a.drag.moved:
       r.overlayLines.line(a.drag.startWorld, a.drag.startWorld + a.drag.lastDelta, rgba(255, 220, 40))
@@ -1633,8 +1695,7 @@ proc buildOverlays*(a: App) =
     if cps.len > 2:
       r.overlayLines.line(cps[1].pos, cps[2].pos, rgba(255, 150, 40))
       r.overlayLines.line(cps[2].pos, cps[0].pos, rgba(255, 150, 40))
-    for k, p in a.clipFace:
-      r.overlayLines.line(p, a.clipFace[(k + 1) mod a.clipFace.len], rgba(255, 150, 40))
+    r.overlayLines.polyOutline(a.clipFace, rgba(255, 150, 40))
     for k in 1 ..< a.clipFace.len - 1:
       for c in [0, k, k + 1]: r.faceTris.add FlatVert(pos: a.clipFace[c], col: rgba(255, 150, 40, 70))
     let pv = a.clipPreview
@@ -1649,10 +1710,7 @@ proc buildOverlays*(a: App) =
     # handle color (its corners are handles, drawViewOverlays), and with Shift
     # held, the polygon under the mouse filled to show it can be raised.
     let s = a.assembleShape
-    for poly in s.polys:
-      if poly.len == 2: r.overlayLines.line(poly[0], poly[1], HandleCol)
-      elif poly.len > 2:
-        for k in 0 ..< poly.len: r.overlayLines.line(poly[k], poly[(k + 1) mod poly.len], HandleCol)
+    for poly in s.polys: r.overlayLines.polyOutline(poly, HandleCol)
     if s.polygon and a.drag.kind == dkNone and a.hoverView >= 0 and a.mods.only(s = true) and
        a.polygonUnder(a.hoverView, a.ui.mouse, s)[0]:
       let o = s.polys[0]
@@ -1783,7 +1841,7 @@ proc drawViews*(a: App) =
     a.buildGrid(i, b)
     let bg = if v.cam.kind == vk3D: View3DBackground else: vec4(0.08, 0.085, 0.095, 1)
     a.rend.drawView(v.cam, int32(b.x * s), int32(b.y * s), int32(b.w * s), int32(b.h * s),
-                    fb.y, bg, opts)
+                    fb.y, bg, opts, (a.sliceCut(i), a.sliceFarCut(i)))
   endViews(fb.x, fb.y)
 
 # --- UI-layer drawing helpers ------------------------------------------------------------------
@@ -1863,6 +1921,55 @@ proc fmtNum*(v: float32): string =
   s.trimZeros()
   if s.endsWith("."): s.setLen(s.len - 1)
   s
+
+proc sliceAxis*(kind: ViewKind): (string, float32) =
+  ## The world axis a 2D view's slice is measured on, and the sign that turns
+  ## its depth into that axis' coordinate (Side looks along +X: depth = -X).
+  let t = kind.axes.toViewer
+  let k = axisIndex(t)
+  (["X", "Y", "Z"][k], (if t[k] < 0: -1'f32 else: 1'f32))
+
+proc sliceLabel*(kind: ViewKind, cut: float32): string =
+  ## A slice as its axis and world coordinate: "Y 120".
+  let (axis, sign) = kind.sliceAxis
+  axis & " " & fmtNum(cut * sign + 0'f32)   # + 0: -0 shows as 0
+
+proc drawSliceMark(a: App, vi: int) =
+  ## While a 2D view's slice slider is hovered or dragged: where that slice's
+  ## cuts go through the other 2D views, as dashed lines, with what they hide
+  ## tinted.
+  let hv = a.sliceHot
+  if hv notin 0 .. 3 or hv == vi: return
+  let (hk, k) = (a.views[hv].cam.kind, a.views[vi].cam.kind)
+  if hk == vk3D or k == vk3D or hk == k: return
+  let ui = a.ui
+  let b = a.views[vi].viewBody
+  let t = hk.axes.toViewer
+  let ax = k.axes
+  let tint = pm(140, 177, 255, 30)
+  let col = pm(140, 177, 255, 230)
+  let view = ($hk).split(' ')[0]
+  for (c, far) in [(a.slice2D[hk], false), (a.sliceFar2D[hk], true)]:
+    if c == Inf or c == -Inf: continue
+    let (ok, s) = a.toScreen(vi, t * c)
+    if not ok: continue
+    # The near cut hides what lies toward t from it, the far cut the rest.
+    let way = if far: -t else: t
+    let name = view & (if far: " far cut: " else: " slice: ") & sliceLabel(hk, c)
+    if abs(t.dot(ax.right)) > 0.5:
+      let x = clamp(s.x, b.x, b.x + b.w)
+      let hidden = if way.dot(ax.right) > 0: rect(x, b.y, b.x + b.w - x, b.h) else: rect(b.x, b.y, x - b.x, b.h)
+      if hidden.w > 0: ui.rect(hidden, tint)
+      if s.x >= b.x and s.x <= b.x + b.w:
+        ui.dashedLine(vec2(s.x, b.y), vec2(s.x, b.y + b.h), col, 8, 5, 1.5)
+        ui.chip(name, vec2(s.x, b.y + (if far: 54'f32 else: 30'f32)), pm(20, 22, 26, 225), col)
+    else:
+      let y = clamp(s.y, b.y, b.y + b.h)
+      let hidden = if way.dot(ax.up) > 0: rect(b.x, b.y, b.w, y - b.y) else: rect(b.x, y, b.w, b.y + b.h - y)
+      if hidden.h > 0: ui.rect(hidden, tint)
+      if s.y >= b.y and s.y <= b.y + b.h:
+        ui.dashedLine(vec2(b.x, s.y), vec2(b.x + b.w, s.y), col, 8, 5, 1.5)
+        ui.chip(name, vec2(b.x + b.w / 2, s.y + (if far: 12'f32 else: -12'f32)), pm(20, 22, 26, 225), col)
 
 proc fmtVec*(v: Vec3): string = &"{fmtNum(v.x)} {fmtNum(v.y)} {fmtNum(v.z)}"
 
@@ -2139,7 +2246,7 @@ proc drawSoundAreas(a: App, vi: int) =
   let body = a.views[vi].viewBody
   let cam = a.views[vi].cam
   for o in a.objects:
-    if o.tag != "SNDG" or not a.visible(o) or not a.entityGizmo(o): continue
+    if o.tag != "SNDG" or not a.visible(o) or not a.entityGizmo(o) or a.objSliced(vi, o): continue
     let (box, lo, hi) = o.extentBox
     let center = if box: (lo + hi) / 2 else: o.pos
     let (ok, p) = a.toScreen(vi, center)
@@ -2235,16 +2342,18 @@ proc drawViewOverlays*(a: App) =
     if hot: ui.border(b, pm(157, 140, 255, 140))
     if a.proj == nil: continue
     ui.pushClip(b)
+    a.drawSliceMark(i)
     let is3D = v.cam.kind == vk3D
     # Size of the selection: always in 2D, in 3D while hovering it or dragging.
     if sok and a.tool notin {toolVertex, toolEdge, toolFace} and not a.objScaleShown and
        (not is3D or a.drag.kind in {dkMove, dkScale, dkGizmo} or
-        (hot and a.hoveringSelection(i))):
+        (hot and a.hoveringSelection(i))) and not a.slicedBox(i, slo, shi):
       a.sizeLabels(i, slo, shi)
     # Handles of the vertex/edge/face tools.
     if a.tool in {toolVertex, toolEdge, toolFace}:
       let col = if a.tool == toolVertex: pm(255, 220, 40) else: pm(255, 220, 40)
       for hd in a.handles:
+        if a.handleSliced(i, hd): continue
         let (ok, p) = a.toScreen(i, hd.pos)
         if not ok: continue
         let sel = hd.id in a.selHandles
@@ -2253,7 +2362,7 @@ proc drawViewOverlays*(a: App) =
           ui.uiCircle(p, 7, pm(255, 60, 60), 1.5)
           ui.chip(fmtVec(hd.pos), p + vec2(0, -18), pm(200, 30, 30, 235), colWhite)
     # Rotate tool handle.
-    if a.tool == toolRotate and sok:
+    if a.tool == toolRotate and sok and not a.slicedBox(i, slo, shi):
       let (ok, c) = a.toScreen(i, a.rotCenter)
       if ok:
         if is3D:
@@ -2315,7 +2424,7 @@ proc drawViewOverlays*(a: App) =
           ui.uiCircle(c, 5, pm(255, 220, 40), filled = true)
           if dragging and a.drag.view == i: ui.chip(fmtVec(a.arrayEnd), c + vec2(0, -22))
     # Furniture scale gizmo.
-    if a.objScaleShown:
+    if a.objScaleShown and not a.slicedBox(i, slo, shi):
       let dragging = a.drag.kind == dkScaleObj
       let all = dragging and (a.drag.scaleAxes == vec3(1, 1, 1) or a.mods.s)
       for (axis, p, q) in a.objScaleHandles(i):
@@ -2455,6 +2564,7 @@ proc drawViewOverlays*(a: App) =
       a.sizeLabels(i, lo, hi)
     else: discard
     for bi, (lo, hi, name, col) in boxes & dashed:
+      if a.slicedBox(i, lo, hi): continue
       let dash = bi >= boxes.len
       var k: array[8, (bool, Vec2)]
       for c in 0 .. 7:
@@ -2480,7 +2590,7 @@ proc drawViewOverlays*(a: App) =
       var n = 0
       for o in a.objects:
         if not (o.selected or o == a.hoverObj or (a.showObjectNames and a.entityGizmo(o))) or
-           not a.visible(o): continue
+           not a.visible(o) or a.objSliced(i, o): continue
         let (ok, p) = a.toScreen(i, o.pos)
         if ok and p.inside(b): ui.text(o.label, p + vec2(8, -18), colText, FontSmall)
         inc n
@@ -2631,6 +2741,39 @@ proc toolHintRect*(a: App): Rect =
   if w <= 0: return
   rect(a.toolRowLeft, b.y + 8 + ToolRowH + 4, w, ToolHintH)
 
+const
+  SliceBarW* = 22'f32      ## A 2D view's slice slider: as wide as what takes the mouse,
+  SliceKnobH* = 10'f32     ## its knob's height,
+  SliceBarMinH = 80'f32    ## and the least height it shows at.
+
+proc sliceBarRect*(a: App, vi: int): Rect =
+  ## Where 2D view vi's slice slider goes (panels.nim drawSliceBars): down
+  ## its right edge, under the tool options row, its hint and the poly count
+  ## where they reach that far, above the particle panel. Empty for 3D views
+  ## and views too small for it.
+  if a.proj == nil or vi notin 0 .. 3 or a.views[vi].rect.w < 2 or a.views[vi].cam.kind == vk3D: return
+  let b = a.views[vi].viewBody
+  let x = b.x + b.w - 8 - SliceBarW
+  var top = b.y + 8
+  var bottom = b.y + b.h - 8
+  # The floating rows over this view's top-right (only this view's reach
+  # down its right edge).
+  proc overColumn(r: Rect): bool =
+    r.w > 0 and r.x < x + SliceBarW and r.x + r.w > x and r.y < b.y + b.h and r.y + r.h > b.y
+  for r in [a.toolRowRect, a.toolHintRect, a.polyCountRect]:
+    if overColumn(r) and r.y < b.y + b.h / 2: top = max(top, r.y + r.h + 6)
+  let pp = a.particlePanelRect
+  if overColumn(pp): bottom = min(bottom, pp.y - 6)
+  if bottom - top < SliceBarMinH or b.w < SliceBarW + 80: return
+  rect(x, top, SliceBarW, bottom - top)
+
+proc overSliceBar*(a: App, m: Vec2): bool =
+  ## The mouse is over a slice slider, or one is being dragged.
+  if a.ui.activeId.startsWith("slice."): return true
+  for vi in 0 .. 3:
+    let r = a.sliceBarRect(vi)
+    if r.w > 0 and m.inside(r): return true
+
 proc drawParticlePanel*(a: App) =
   ## The selected Particle objects' Play, Stop and Loop.
   let r = a.particlePanelRect
@@ -2739,10 +2882,10 @@ proc setSpinAnchor*(a: App, p: Vec3) =
 
 proc spinAnchorAt*(a: App, vi: int, m: Vec2): (bool, Vec3) =
   ## Where a click puts the spin anchor: the corner nearest the mouse within
-  ## SpinSnapPx, of the selected faces, their pieces and the face under the
-  ## mouse (a rail's inner corner); else in 3D on the face under the mouse,
-  ## snapped to the grid on its plane, or in 2D on the view plane through the
-  ## selected faces, snapped.
+  ## SpinSnapPx (none a 2D view's slice hides), of the selected faces, their
+  ## pieces and the face under the mouse (a rail's inner corner); else in 3D
+  ## on the face under the mouse, snapped to the grid on its plane, or in 2D
+  ## on the view plane through the selected faces, snapped.
   if a.geo == nil: return
   let g = a.geo
   let faces = a.spinFaceList
@@ -2760,7 +2903,7 @@ proc spinAnchorAt*(a: App, vi: int, m: Vec2): (bool, Vec3) =
   var seen: HashSet[int32]
   for fi in cands:
     for v in g.faces[fi].verts:
-      if seen.containsOrIncl(v): continue
+      if seen.containsOrIncl(v) or a.sliced(vi, g.points[v]): continue
       let (ok, s) = a.toScreen(vi, g.points[v])
       if ok and (s - m).length <= best:
         best = (s - m).length
@@ -2966,9 +3109,10 @@ proc setArrayEnd*(a: App, p: Vec3) =
 
 proc arrayEndAt*(a: App, vi: int, m: Vec2): (bool, Vec3) =
   ## Where a click puts Array's end point: the corner nearest the mouse within
-  ## SpinSnapPx, of the selection and of the piece under the mouse; else in 3D
-  ## on the face under the mouse, snapped to the grid on its plane, or in 2D
-  ## on the view plane through the selection's base, snapped.
+  ## SpinSnapPx (none a 2D view's slice hides), of the selection and of the
+  ## piece under the mouse; else in 3D on the face under the mouse, snapped to
+  ## the grid on its plane, or in 2D on the view plane through the
+  ## selection's base, snapped.
   if a.geo != nil:
     let g = a.geo
     let (hit, hp) = a.faceUnder(vi, m)
@@ -2983,7 +3127,7 @@ proc arrayEndAt*(a: App, vi: int, m: Vec2): (bool, Vec3) =
     var seen: HashSet[int32]
     for fi in cands:
       for v in g.faces[fi].verts:
-        if seen.containsOrIncl(v): continue
+        if seen.containsOrIncl(v) or a.sliced(vi, g.points[v]): continue
         let (ok, s) = a.toScreen(vi, g.points[v])
         if ok and (s - m).length <= best:
           best = (s - m).length
@@ -4297,7 +4441,7 @@ proc startDraw(a: App, vi: int, m: Vec2) =
       let (ok, q) = r.planeHit(vec3(0, a.focus2D.y, 0), vec3(0, 1, 0))
       start = if ok and (q - r.origin).length < 4000: q else: r.origin + r.dir * 256
   else:
-    let (lo, _) = a.referenceBounds
+    let (lo, _) = a.referenceBounds(vi)
     start = a.pointOnView(vi, m, lo)
   a.drag = Drag(kind: dkDraw, view: vi, startMouse: m, startWorld: start, startTime: epochTime(),
                 face: -1, piece: -1)
@@ -4809,7 +4953,7 @@ proc updateDraw(a: App, m: Vec2) =
         if lo[i] < v.cam.pos[i]: hi[i] = lo[i] + g else: lo[i] = hi[i] - g
   else:
     let k = axisIndex(v.cam.kind.axes.toViewer)
-    let (rlo, rhi) = a.referenceBounds
+    let (rlo, rhi) = a.referenceBounds(a.drag.view)
     lo[k] = rlo[k]
     hi[k] = max(rhi[k], rlo[k] + g)
     for i in 0 .. 2:
@@ -5413,9 +5557,11 @@ proc updateDrag(a: App, m: Vec2) =
           (a.drag.placeAt, a.drag.placeHit, a.drag.placeN, a.drag.placeUp) = (p, p - n, n, up0)
         return
     else:
-      let (_, rhi) = a.referenceBounds
-      p = a.pointOnView(vi, m, rhi)
-    p = a.snapV(p)
+      # Under the mouse on the view's plane (snapped there), on the far side of
+      # the latest selection as the drag began (onReference).
+      let (lo, hi) = a.drag.placeRef
+      p = a.onReference(vi, o, a.snapV(a.pointOnView(vi, m, o.pos)), lo, hi)
+    if a.is3D(vi): p = a.snapV(p)
     if p != o.pos: a.setPose(o, p, o.rot)
   of dkLook, dkOrbit, dkPan, dkNone, dkIgnore: discard
 
@@ -5441,6 +5587,7 @@ proc endDrag(a: App, m: Vec2) =
     let hi = vec2(max(p0.x, m.x), max(p0.y, m.y)) - b.xy
     var inside: seq[string]
     for h in a.handles:
+      if a.handleSliced(d.view, h): continue
       let (ok, p) = v.cam.project(h.pos, b.w, b.h)
       if ok and p.x >= lo.x and p.x <= hi.x and p.y >= lo.y and p.y <= hi.y: inside.add h.id
     if not a.window.ctrl: a.selHandles.clear()
@@ -5515,7 +5662,7 @@ proc handleViews*(a: App, dt: float32) =
   let m = ui.mouse
   let blocked = ui.captured or a.modalOpen or a.menuSys.isOpen or a.splitDrag.len > 0 or
                 m.inside(a.particlePanelRect) or m.inside(a.toolBarArea) or m.inside(a.toolRowRect) or
-                m.inside(a.toolHintRect)
+                m.inside(a.toolHintRect) or a.overSliceBar(m)
   a.hoverView = if blocked: -1 else: a.viewAt(m)
   if a.drag.kind == dkPlace: a.hoverView = if blocked and a.menuSys.contextOpen: -1 else: a.viewAt(m)
   elif a.drag.kind != dkNone: a.hoverView = a.drag.view
@@ -5624,7 +5771,7 @@ proc handleViews*(a: App, dt: float32) =
       var point = fp
       if fi < 0:
         point = if a.is3D(p.view): a.viewRay(p.view, m).origin + a.viewRay(p.view, m).dir * 256
-                else: a.pointOnView(p.view, m, a.referenceBounds[1])
+                else: a.pointOnView(p.view, m, a.referenceBounds(p.view)[1])
       # The group under the click, looking past the selection (it can't be
       # the group the selection joins, and it often sits in front of it).
       var groupHit = 0'i32
@@ -5787,7 +5934,8 @@ proc handleViews*(a: App, dt: float32) =
 proc startPlacing*(a: App, p: Preset) =
   ## A drag from the entity browser: the object appears once the mouse is
   ## over a view and follows it until the button is released.
-  a.drag = Drag(kind: dkPlace, view: -1, preset: p, startTime: epochTime(), face: -1, piece: -1)
+  a.drag = Drag(kind: dkPlace, view: -1, preset: p, startTime: epochTime(), face: -1, piece: -1,
+                placeRef: a.referenceBounds)
 
 # --- keyboard --------------------------------------------------------------------------------
 

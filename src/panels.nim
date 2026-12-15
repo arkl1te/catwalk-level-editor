@@ -1268,6 +1268,16 @@ proc startLoad*(a: App, key, title: string, make: proc(): Job, onDone: proc() = 
   if onDone != nil: l.done.add onDone
   a.loads.add l
 
+const
+  LoadLineHold = 2.0   ## Seconds a finished load's line says done at full strength,
+  LoadLineGone = 3.0   ## then fading out, gone at this many.
+
+proc loadEnded(a: App, l: Load, failed: bool) =
+  ## Its loading line in the view says done (or failed), then fades out.
+  let now = epochTime()
+  a.loadsEnded.add (l.loadName, now, failed)
+  a.animUntil = max(a.animUntil, now + LoadLineGone)   # frames keep coming for the fade
+
 proc pollLoads*(a: App) =
   ## Advances the first load. While a job the user started runs (a new
   ## project's textures, Build) loads wait, so that it has the machine: none
@@ -1289,12 +1299,14 @@ proc pollLoads*(a: App) =
   of jsRunning: discard
   of jsDone:
     a.loads.delete(0)
+    a.loadEnded(l, failed = false)
     let lines = a.log.len + a.logDropped
     for d in l.done: d()
     if a.log.len + a.logDropped == lines:
       a.say &"{l.title}: done in {max(1, int(epochTime() - l.job.started + 0.5))} s"
   of jsFailed:
     a.loads.delete(0)
+    a.loadEnded(l, failed = true)
     a.buildAfterLoad = 0   # Build, if it waited for this, will say what's missing.
     a.say(l.title & ": " & l.job.error, true)
     for line in l.job.logTail(8).splitLines: a.say("  " & line, true)
@@ -1322,6 +1334,18 @@ proc loadingBar(a: App, r: Rect, key: string) =
               FontSmall, h = CenterAlign)
     return
 
+proc loadSounds(a: App, then: proc() = nil) =
+  ## Level 0's sounds, extracted in the background; then runs after.
+  let c = a.cfg
+  a.startLoad("sounds", "Reading level 0's sounds", proc(): Job =
+    soundCacheJob(c, soundDir().parentDir / "sounds.log"), then)
+
+proc loadParticles(a: App, then: proc() = nil) =
+  a.particleAutoBuild = true
+  let c = a.cfg
+  a.startLoad("particles", "Reading level 0's particles", proc(): Job =
+    particleCacheJob(c, particleDir() / "particles.log"), then)
+
 proc libraryLoading*(a: App): Load =
   ## The library build or the levels being added to it, if either is queued.
   for l in a.loads:
@@ -1344,6 +1368,11 @@ proc build*(a: App, play: bool) =
     # The project of that name builds to the same CustomLevels folder.
     a.say(&"A project is named {a.proj.folder}, the folder this preview builds to: rename it to build or play the preview", true)
     return
+  # Recordings the level plays (rec_ sounds, its own ambients' tracks) come
+  # from level 0's sounds: read them now if nothing has yet, and wait for them.
+  if not hasSoundCache() and not a.loading("sounds") and
+     (a.proj.usedRecordings.len > 0 or loadAmbients(a.proj.ambientsPath).len > 0):
+    a.loadSounds()
   let waits = a.buildWaits
   if waits != nil:
     # Starts by itself once that's made (if the level is still open).
@@ -1615,18 +1644,6 @@ proc autoExtractSky*(a: App) =
     a.startLoad("sky", "Reading level 0's skies", proc(): Job =
       skyCacheJob(c, skyDir().parentDir / "sky.log"))
 
-proc loadSounds(a: App, then: proc() = nil) =
-  ## Level 0's sounds, extracted in the background; then runs after.
-  let c = a.cfg
-  a.startLoad("sounds", "Reading level 0's sounds", proc(): Job =
-    soundCacheJob(c, soundDir().parentDir / "sounds.log"), then)
-
-proc loadParticles(a: App, then: proc() = nil) =
-  a.particleAutoBuild = true
-  let c = a.cfg
-  a.startLoad("particles", "Reading level 0's particles", proc(): Job =
-    particleCacheJob(c, particleDir() / "particles.log"), then)
-
 var autoLoadAt: float
 
 proc autoLoad*(a: App) =
@@ -1640,8 +1657,17 @@ proc autoLoad*(a: App) =
   autoLoadAt = now
   a.autoBuildPreviews()
   a.autoExtractSky()
-  if not hasParticleCache() and not a.particleAutoBuild: a.loadParticles()
-  if not hasSoundCache() and not a.soundAutoBuild:
+  # Level 0's particles and sounds, as they take most of the first minute: with
+  # Settings > General's Preload, or for a level with Particle objects (decals
+  # too: their classes and pictures are in level 0's particles) or Sound objects.
+  # Else they're read when first needed (Realtime preview, a sound's preview, the
+  # Classes page's particles, Build).
+  let preload = a.cfg.preloadLevel0
+  if not hasParticleCache() and not a.particleAutoBuild and
+     (preload or a.objects.anyIt(it.tag == "PART")):
+    a.loadParticles()
+  if not hasSoundCache() and not a.soundAutoBuild and
+     (preload or a.objects.anyIt(it.tag == "SNDG")):
     a.soundAutoBuild = true
     a.loadSounds()
 
@@ -2276,6 +2302,50 @@ proc drawPolyCount(a: App) =
     for (dx, col) in [(1'f32, colShadow), (0'f32, colText)]:
       ui.text(l, vec2(right - w + dx, y + dx), col)
       ui.text(v, vec2(right - vw + dx, y + dx), col)
+    y += lineH
+
+proc faded(c: ColorRGBX, f: float32): ColorRGBX =
+  ## A premultiplied color at f of its opacity.
+  rgbx(uint8(c.r.float32 * f), uint8(c.g.float32 * f), uint8(c.b.float32 * f), uint8(c.a.float32 * f))
+
+proc drawLoadLines(a: App) =
+  ## What loads in the background, in the view the Poly count goes in, at its
+  ## place (under it while it's shown): "Loading particles.....30%" (waiting
+  ## before its turn), then "Loading particles.....done" for LoadLineHold
+  ## seconds, fading out until LoadLineGone. Only text, so clicks go through.
+  a.loadLinesRect = rect(0, 0, 0, 0)
+  let now = epochTime()
+  a.loadsEnded.keepItIf(now - it.at < LoadLineGone)
+  if a.proj == nil or (a.loads.len == 0 and a.loadsEnded.len == 0): return
+  var lines: seq[tuple[text: string, col: ColorRGBX, f: float32]]
+  for l in a.loads:
+    lines.add ("Loading " & l.loadName & "....." & (if l.job == nil: "waiting" else: $l.loadPercent & "%"),
+               colText, 1'f32)
+  for e in a.loadsEnded:
+    let f = clamp(float32(LoadLineGone - (now - e.at)), 0, 1)   # 1 until LoadLineHold, then down to 0
+    lines.add ("Loading " & e.name & "....." & (if e.failed: "failed" else: "done"),
+               (if e.failed: colError else: colText), f)
+  var view = -1
+  for i in 0 .. 3:
+    if a.views[i].rect.w < 2: continue
+    if view < 0 or a.views[i].cam.kind == vk3D and a.views[view].cam.kind != vk3D: view = i
+  if view < 0: return
+  let ui = a.ui
+  let b = a.views[view].viewBody
+  let lineH = ui.textSize("Ag").y + 2
+  var w = 0'f32
+  for l in lines: w = max(w, ui.textSize(l.text).x)
+  let right = b.x + b.w - 12
+  var y = b.y + 10
+  for r in [a.toolRowRect, a.toolHintRect]:
+    if r.w > 0 and r.x + r.w > right - w and r.x < right and r.y + r.h + 6 > y: y = r.y + r.h + 6
+  if a.polyCountRect.w > 0: y = a.polyCountRect.y + a.polyCountRect.h + lineH / 2
+  if w + 24 > b.w or y + lineH * lines.len.float32 > b.y + b.h: return
+  a.loadLinesRect = rect(right - w, y, w, lineH * lines.len.float32)
+  for l in lines:
+    let x = right - ui.textSize(l.text).x
+    ui.text(l.text, vec2(x + 1, y + 1), colShadow.faded(l.f))
+    ui.text(l.text, vec2(x, y), l.col.faded(l.f))
     y += lineH
 
 proc drawSliceBars(a: App) =
@@ -10023,6 +10093,7 @@ proc drawDockNode(a: App, n: DockNode) =
     a.drawToolOptions()
     a.drawToolsBar()
     a.drawPolyCount()
+    a.drawLoadLines()
     a.drawSliceBars()
     if popover[1] > popover[0]: ui.sk.raiseVertices(popover[0], popover[1])
     a.floatSpan = (mark, ui.sk.vertexMark)
@@ -10838,6 +10909,9 @@ proc drawSettings*(a: App) =
     y += 34
     note("Lets Claude Code drive the open editor, from this computer only. Saved as " &
          "\"mcpEnabled\" in " & configPath() & ".")
+    section("Level 0")
+    check("preload", "Preload its sounds and particles", e.preloadLevel0)
+    note("Off: read once a level has them or something needs them.")
 
   let by = box.y + box.h - 46
   if a.settingsPage > 0 and

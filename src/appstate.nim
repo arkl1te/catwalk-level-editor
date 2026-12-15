@@ -548,6 +548,7 @@ type
     sliceClick*: tuple[time: float, view: int, y: float32]  ## The last press on a slider (a
                                     ## second one there soon after shows everything).
     polyCountRect*: Rect            ## Where the poly count was drawn this frame (empty: not shown).
+    loadLinesRect*: Rect            ## Where the loading lines (under the poly count) were drawn this frame.
     flySpeed*: float32              ## 3D fly speed (units/s); wheel changes it while flying.
     winPos*, winSize*: IVec2        ## Window outer corner and content size when not maximized
     winMaximized*: bool             ## (winSize 0 = none saved yet).
@@ -618,6 +619,8 @@ type
     job*: Job                       ## The job the user started (Build, a new project...).
     jobDone*: proc()
     loads*: seq[Load]               ## Caches being made while the user works: the first runs.
+    loadsEnded*: seq[tuple[name: string, at: float, failed: bool]]  ## Loads that ended in the last
+                                    ## LoadLineGone seconds: their loading line says done, fading.
     soundAutoBuild*: bool           ## Level 0's sounds were extracted (or tried) unasked.
     buildAfterLoad*: int            ## Build (1) or Play (2) pressed while a load it needs ran.
     menuSys*: MenuSystem            ## Menu bar and context menu popups (their own windows).
@@ -993,11 +996,30 @@ proc loading*(a: App, key: string): bool =
   for l in a.loads:
     if l.key == key: return true
 
+proc loadPercent*(l: Load): int =
+  ## How far along it is, as its progress bar shows it (100 only once it's done).
+  if l.job == nil: 0 else: clamp(int(l.job.progress * 100), 0, 99)
+
 proc loadState*(l: Load): string =
-  ## "Building the entity library (12/31)", or "... (waiting)" before it starts.
+  ## "Building the entity library 38% (12/31)", or "... (waiting)" before it starts.
   if l.job == nil: return l.title & " (waiting)"
   let (done, all) = l.job.progressCount
-  &"{l.title} ({done}/{all})"
+  &"{l.title} {l.loadPercent}% ({done}/{all})"
+
+proc loadName*(l: Load): string =
+  ## What the view's loading lines call it: "Loading <name>.....30%".
+  case l.key
+  of "library": "entity library"
+  of "sky": "skies"
+  of "sounds": "sounds"
+  of "particles": "particles"
+  of "classes": "character classes"
+  else:
+    if l.key.startsWith("library "): "levels " & l.key["library ".len .. ^1].split(' ').join(", ") &
+                                     " into the entity library"
+    elif l.key.startsWith("texrefresh:"): "texture " & l.key["texrefresh:".len .. ^1]
+    elif l.key.startsWith("texsource:"): "textures from " & l.key["texsource:".len .. ^1].lastPathPart
+    else: l.title
 
 proc loadingText*(a: App, key: string): string =
   for l in a.loads:

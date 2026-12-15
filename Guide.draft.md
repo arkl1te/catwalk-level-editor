@@ -360,10 +360,16 @@ follow, and so do a game level's AI rooms when you build. The views keep showing
 spot.
 
 The first time a level is open, Catwalk loads what it takes from the game in the
-background while you work: the entity library, then level 0's skies, particles and
-sounds, one at a time (about a minute in all, once per computer). The status bar shows
-what is loading, with a bar and its progress (done/total); the Entity Browser and the
-Classes page show theirs too. Realtime preview is greyed out until its sounds and
+background while you work: the entity library, then level 0's skies, one at a time (once
+per computer). Level 0's particles and sounds are read as soon as a level with Particle
+objects (decals too) or Sound objects is open, else the first time something needs them:
+Realtime preview, a sound's preview, the Classes page's particles, or Build when the level
+plays a recording. Tick **Preload its sounds and particles** in View > Settings >
+General to have them read in the background with the rest instead. The status bar shows
+what is loading, with a bar and its progress (a percentage, done/total); the Entity Browser
+and the Classes page show theirs too. The 3D view's top right corner lists every load,
+under the Poly count when it's shown: "Loading particles.....30%", then "Loading
+particles.....done", which fades out after 2 seconds. Realtime preview is greyed out until its sounds and
 particles (it plays both unless you turn them off) are loaded, and Build or Play pressed while something it
 needs loads starts by itself once that's done. Loading pauses while a job you started
 (a new project, Build) runs.

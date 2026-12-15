@@ -62,6 +62,9 @@ type
     gridThickness*: float     ## Grid line width in pixels, in the 2D and 3D views.
     mcpEnabled*: bool         ## Start the MCP server (mcp.nim) with Catwalk.
     mcpPort*: int
+    preloadLevel0*: bool      ## Read level 0's sounds and particles in the background once a level is
+                              ## open; off: when something first needs them (about 50 s on Windows, where
+                              ## Defender scans the thousands of files OniSplit writes for them).
     importDirs*: Table[string, string]  ## Each import's file dialog opens where it last took
                                         ## its files (importDir); keyed by the import.
 
@@ -220,6 +223,7 @@ proc loadConfig*(): Config =
                                    MinGridThickness, MaxGridThickness)
       result.mcpEnabled = j{"mcpEnabled"}.getBool
       result.mcpPort = clamp(j{"mcpPort"}.getInt(result.mcpPort), 1024, 65535)
+      result.preloadLevel0 = j{"preloadLevel0"}.getBool
       let dirs = j{"importDirs"}
       if dirs != nil and dirs.kind == JObject:
         for k, v in dirs: result.importDirs[k] = v.getStr
@@ -238,7 +242,8 @@ proc save*(c: Config) =
     "panInvertY": c.panInvertY, "moveSpeed": c.moveSpeed, "invertWheel": c.invertWheel,
     "moveTowardCursor": c.moveTowardCursor, "showTriangles": c.showTriangles,
     "gridColor": c.gridColor, "gridColor3D": c.gridColor3D, "gridThickness": c.gridThickness,
-    "mcpEnabled": c.mcpEnabled, "mcpPort": c.mcpPort, "importDirs": c.importDirs}))
+    "mcpEnabled": c.mcpEnabled, "mcpPort": c.mcpPort, "preloadLevel0": c.preloadLevel0,
+    "importDirs": c.importDirs}))
 
 proc importDir*(c: Config, kind: string): string =
   ## Where an import's file dialog opens: the folder it last took files from, else home.
@@ -2715,7 +2720,7 @@ proc importSoundsJob*(c: Config, p: Project, files: seq[string],
   all.add action("Done", proc() = onDone(names[]))
   newJob("Importing sounds", p.logPath, all)
 
-proc usedRecordings(p: Project): HashSet[string] =
+proc usedRecordings*(p: Project): HashSet[string] =
   ## The rec_<name> sounds in the project's classes, objects, lights and scripts.
   var files: seq[string]
   for sub in [p.classesDir, p.objectsDir, p.dir / "IGMD"]:

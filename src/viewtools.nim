@@ -2760,7 +2760,7 @@ proc sliceBarRect*(a: App, vi: int): Rect =
   # down its right edge).
   proc overColumn(r: Rect): bool =
     r.w > 0 and r.x < x + SliceBarW and r.x + r.w > x and r.y < b.y + b.h and r.y + r.h > b.y
-  for r in [a.toolRowRect, a.toolHintRect, a.polyCountRect]:
+  for r in [a.toolRowRect, a.toolHintRect, a.polyCountRect, a.loadLinesRect]:
     if overColumn(r) and r.y < b.y + b.h / 2: top = max(top, r.y + r.h + 6)
   let pp = a.particlePanelRect
   if overColumn(pp): bottom = min(bottom, pp.y - 6)

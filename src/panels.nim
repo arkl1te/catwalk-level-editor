@@ -10818,7 +10818,8 @@ proc drawSettings*(a: App) =
     section("Paths")
     field("Oni AE folder (has Tools/OniSplit.exe and GameDataFolder)", e.aeDir)
     field("Projects folder", e.projectsDir)
-    field("Game: Oni.exe (Play starts it with Wine) or a script that starts it", e.game)
+    when defined(windows): field("Game: Oni.exe or a script that starts it", e.game)
+    else: field("Game: Oni.exe (Play starts it with Wine) or a script that starts it", e.game)
     section("Recent Projects")
     ui.textIn("Limit", rect(x, y, LabelW, 26), colText)
     var lim = e.recentLimit.float

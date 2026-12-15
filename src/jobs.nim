@@ -136,8 +136,21 @@ proc graph*(label: string, nodes: seq[Node]): Step =
       d.add k
     result.deps.add d
 
+proc keepOutOfSearchIndex(dir: string) =
+  ## Windows Search reads the files made in the user's folders (Documents, where
+  ## projects usually are) to index them, and deleting a file it's still reading
+  ## waits for it: level 1's 62 MB AKEV XML held a game level's import for 20 s.
+  ## A folder marked not content indexed passes that on to what's made in it.
+  when defined(windows):
+    const NotContentIndexed = 0x2000'i32   # FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+    let w = newWideCString(dir)
+    let attrs = getFileAttributesW(w)
+    if attrs != -1 and (attrs and NotContentIndexed) == 0:
+      discard setFileAttributesW(w, attrs or NotContentIndexed)
+
 proc newJob*(title, logPath: string, steps: seq[Step]): Job =
   createDir(logPath.parentDir)
+  keepOutOfSearchIndex(logPath.parentDir)
   writeFile(logPath, "")
   Job(title: title, steps: steps, logPath: logPath, started: epochTime())
 
